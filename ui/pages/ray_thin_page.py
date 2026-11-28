@@ -49,6 +49,27 @@ DEFAULT_INTERVAL_DEG = 0.5
 DEFAULT_RAY_COUNT = 3
 
 
+def parse_optional_positive(text: str, *, what: str = "value"):
+    """空串 -> None（明确的不限）；合法正数 -> float；其余抛 ValueError。
+
+    空和非法必须区分：空是"不限口径"这个已定义的状态，
+    非法文字是输入错误，不能悄悄退化成不限。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{what} must be a number or blank, got {raw!r}"
+                         ) from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(
+            f"{what} must be a finite positive number or blank, "
+            f"got {raw!r}")
+    return value
+
+
 class ThinLensPage(QWidget):
     def __init__(self) -> None:
         super().__init__()
@@ -302,24 +323,27 @@ class ThinLensPage(QWidget):
         self.table.blockSignals(False)
 
     def _sync_diameter_from_aperture(self, row: int) -> None:
-        """半口径 -> 直径。空表示不限，另一列也留空。"""
+        """半口径 -> 直径。空表示不限，另一列也留空。
+
+        非法文本**不动**另一列 —— 否则 abc 会让口径悄悄变成不限。
+        """
         item = self.table.item(row, 3)
-        raw = item.text().strip() if item else ""
+        raw = item.text() if item else ""
         try:
-            value = float(raw) if raw else None
+            value = parse_optional_positive(raw, what="Semi-aperture")
         except ValueError:
-            value = None
+            return
         text = "" if value is None else f"{value * 2:g}"
         self.table.setItem(row, 4, QTableWidgetItem(text))
 
     def _sync_aperture_from_diameter(self, row: int) -> None:
-        """直径 -> 半口径。"""
+        """直径 -> 半口径。非法文本不动另一列。"""
         item = self.table.item(row, 4)
-        raw = item.text().strip() if item else ""
+        raw = item.text() if item else ""
         try:
-            value = float(raw) if raw else None
+            value = parse_optional_positive(raw, what="Diameter")
         except ValueError:
-            value = None
+            return
         text = "" if value is None else f"{value / 2:g}"
         self.table.setItem(row, 3, QTableWidgetItem(text))
 
@@ -443,14 +467,24 @@ class ThinLensPage(QWidget):
                 raise ValueError(
                     f"Row {row + 1}: spacing/focal is not a number "
                     f"({exc}).") from exc
-            # 索引 3 是半口径；索引 4 是派生的直径，不参与模型
-            aperture_text = cell(3)
+            # 两列都校验：非法 Diameter 不能被当成"不限"放过去
             try:
-                aperture = float(aperture_text) if aperture_text else None
+                aperture = parse_optional_positive(
+                    cell(3), what=f"Row {row + 1} semi-aperture")
             except ValueError as exc:
+                raise ValueError(str(exc)) from exc
+            try:
+                diameter = parse_optional_positive(
+                    cell(4), what=f"Row {row + 1} diameter")
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
+            # 两列都填了却对不上：以半口径为准，提示用户
+            if (aperture is not None and diameter is not None
+                    and abs(diameter - 2.0 * aperture) > 1e-9):
                 raise ValueError(
-                    f"Row {row + 1}: aperture is not a number "
-                    f"({exc}).") from exc
+                    f"Row {row + 1}: semi-aperture {aperture:g} and "
+                    f"diameter {diameter:g} disagree (diameter should be "
+                    f"2 x semi-aperture).")
             lenses.append(thin.LensSpec(label, focal, aperture, distance))
 
         text = self.object_distance.text().strip().lower()
