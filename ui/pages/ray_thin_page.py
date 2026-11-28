@@ -333,7 +333,9 @@ class ThinLensPage(QWidget):
             value = parse_optional_positive(raw, what="Semi-aperture")
         except ValueError:
             return
-        text = "" if value is None else f"{value * 2:g}"
+        # repr 保证往返：float(repr(x)) == x。用 :g 只有 6 位有效数字，
+        # 25.12345 会被舍入成 12.5617 那一侧，反算就和原值对不上。
+        text = "" if value is None else repr(float(value) * 2.0)
         self.table.setItem(row, 4, QTableWidgetItem(text))
 
     def _sync_aperture_from_diameter(self, row: int) -> None:
@@ -344,7 +346,7 @@ class ThinLensPage(QWidget):
             value = parse_optional_positive(raw, what="Diameter")
         except ValueError:
             return
-        text = "" if value is None else f"{value / 2:g}"
+        text = "" if value is None else repr(float(value) / 2.0)
         self.table.setItem(row, 3, QTableWidgetItem(text))
 
     def _on_lens_cell_changed(self, item) -> None:
@@ -478,13 +480,16 @@ class ThinLensPage(QWidget):
                     cell(4), what=f"Row {row + 1} diameter")
             except ValueError as exc:
                 raise ValueError(str(exc)) from exc
-            # 两列都填了却对不上：以半口径为准，提示用户
-            if (aperture is not None and diameter is not None
-                    and abs(diameter - 2.0 * aperture) > 1e-9):
-                raise ValueError(
-                    f"Row {row + 1}: semi-aperture {aperture:g} and "
-                    f"diameter {diameter:g} disagree (diameter should be "
-                    f"2 x semi-aperture).")
+            # 两列都填了却对不上。用相对容差：2*semi 本身有 1 ulp 的
+            # 浮点误差，绝对 1e-9 在大数值上不成立。
+            if aperture is not None and diameter is not None:
+                expected = 2.0 * aperture
+                tolerance = 1e-12 * max(1.0, abs(expected), abs(diameter))
+                if abs(diameter - expected) > tolerance:
+                    raise ValueError(
+                        f"Row {row + 1}: semi-aperture {aperture!r} and "
+                        f"diameter {diameter!r} disagree (diameter should "
+                        f"be 2 x semi-aperture).")
             lenses.append(thin.LensSpec(label, focal, aperture, distance))
 
         text = self.object_distance.text().strip().lower()

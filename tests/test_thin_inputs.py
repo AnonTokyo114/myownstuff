@@ -76,8 +76,10 @@ class TestDiameterSyncInPage(unittest.TestCase):
     def test_default_is_consistent(self):
         page = self._page()
         try:
-            self.assertEqual(page.table.item(0, 3).text(), "12.5")
-            self.assertEqual(page.table.item(0, 4).text(), "25")
+            self.assertAlmostEqual(
+                float(page.table.item(0, 3).text()), 12.5, places=12)
+            self.assertAlmostEqual(
+                float(page.table.item(0, 4).text()), 25.0, places=12)
         finally:
             page.cleanup()
 
@@ -86,7 +88,8 @@ class TestDiameterSyncInPage(unittest.TestCase):
         try:
             page.table.item(0, 4).setText("10")
             self.app.processEvents()
-            self.assertEqual(page.table.item(0, 3).text(), "5")
+            self.assertAlmostEqual(
+                float(page.table.item(0, 3).text()), 5.0, places=12)
         finally:
             page.cleanup()
 
@@ -96,12 +99,14 @@ class TestDiameterSyncInPage(unittest.TestCase):
         try:
             page.table.item(0, 4).setText("2")
             self.app.processEvents()
-            self.assertEqual(page.table.item(0, 3).text(), "1")
+            self.assertAlmostEqual(
+                float(page.table.item(0, 3).text()), 1.0, places=12)
 
             page.table.item(0, 4).setText("abc")
             self.app.processEvents()
-            self.assertEqual(page.table.item(0, 3).text(), "1",
-                             "非法直径不应清空半口径")
+            self.assertAlmostEqual(
+                float(page.table.item(0, 3).text()), 1.0, places=12,
+                msg="非法直径不应清空半口径")
             self.assertIn("Cannot compute", page.summary.text())
         finally:
             page.cleanup()
@@ -111,14 +116,54 @@ class TestDiameterSyncInPage(unittest.TestCase):
         try:
             page.table.item(0, 3).setText("5")
             self.app.processEvents()
-            self.assertEqual(page.table.item(0, 4).text(), "10")
+            self.assertAlmostEqual(
+                float(page.table.item(0, 4).text()), 10.0, places=12)
 
             page.table.item(0, 3).setText("oops")
             self.app.processEvents()
-            self.assertEqual(page.table.item(0, 4).text(), "10")
+            self.assertAlmostEqual(
+                float(page.table.item(0, 4).text()), 10.0, places=12)
             self.assertIn("Cannot compute", page.summary.text())
         finally:
             page.cleanup()
+
+    def test_multi_digit_inputs_round_trip(self):
+        """无论从哪一列输入，另一列都要能精确还原到同一对数值。"""
+        cases = [
+            (4, "25.12345"),
+            (3, "12.34567"),
+            (4, "24.9999"),
+            (4, "25.4"),
+            (3, "0.000123456"),
+            (4, "1.23456789"),
+        ]
+        for column, value in cases:
+            with self.subTest(column=column, value=value):
+                page = self._page()
+                try:
+                    page.table.item(0, column).setText(value)
+                    self.app.processEvents()
+
+                    semi_text = page.table.item(0, 3).text()
+                    diam_text = page.table.item(0, 4).text()
+                    semi = float(semi_text) if semi_text else None
+                    diam = float(diam_text) if diam_text else None
+
+                    self.assertIsNotNone(semi)
+                    self.assertIsNotNone(diam)
+                    # 两列严格一致
+                    self.assertAlmostEqual(
+                        diam, 2.0 * semi, places=12,
+                        msg=f"semi={semi_text!r} diam={diam_text!r}")
+                    # 用户输入的那个值本身必须被保住
+                    entered = float(value)
+                    self.assertAlmostEqual(
+                        entered, diam if column == 4 else semi,
+                        places=15)
+                    # 并且仍然可以计算
+                    self.assertNotIn("Cannot compute", page.summary.text())
+                finally:
+                    page.cleanup()
 
     def test_clearing_means_unlimited(self):
         """明确清空才是"不限" —— 两列一起空。"""
