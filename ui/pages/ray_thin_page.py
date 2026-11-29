@@ -49,6 +49,26 @@ DEFAULT_INTERVAL_DEG = 0.5
 DEFAULT_RAY_COUNT = 3
 
 
+def parse_optional_any(text: str, *, what: str = "value"):
+    """空串 -> None；有限数（可负）-> float；其余抛 ValueError。
+
+    像距可以是负的（虚像侧），所以这里不要求正数，
+    但仍然拒绝 inf/nan —— 它们进不了绘图坐标。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{what} must be a number or blank, got {raw!r}"
+                         ) from exc
+    if not math.isfinite(value):
+        raise ValueError(
+            f"{what} must be finite or blank, got {raw!r}")
+    return value
+
+
 def parse_optional_positive(text: str, *, what: str = "value"):
     """空串 -> None（明确的不限）；合法正数 -> float；其余抛 ValueError。
 
@@ -114,6 +134,17 @@ class ThinLensPage(QWidget):
         self.interval.setToolTip("Angular spacing between rays of one fan.")
         row1.addWidget(self.interval)
         row1.addWidget(QLabel("deg"))
+
+        row1.addSpacing(14)
+        row1.addWidget(QLabel("Image gap"))
+        self.image_gap = QLineEdit("")
+        self.image_gap.setFixedWidth(90)
+        self.image_gap.setPlaceholderText("auto")
+        self.image_gap.setToolTip(
+            "Distance from the last lens to the image plane, in mm. "
+            "Leave blank to use the paraxial best focus.")
+        row1.addWidget(self.image_gap)
+        row1.addWidget(QLabel("mm"))
 
         self.compute_btn = QPushButton("Compute")
         self.compute_btn.setObjectName("primary")
@@ -240,6 +271,8 @@ class ThinLensPage(QWidget):
 
         # ---- 信号 ----
         self.compute_btn.clicked.connect(self.recompute)
+        self.image_gap.returnPressed.connect(self.recompute)
+        self.image_gap.editingFinished.connect(self.recompute)
         self.object_distance.returnPressed.connect(self._on_object_distance)
         self.object_distance.editingFinished.connect(self._on_object_distance)
         self.interval.valueChanged.connect(lambda _v: self.recompute())
@@ -454,6 +487,11 @@ class ThinLensPage(QWidget):
         self.fan_table.blockSignals(False)
 
     # ------------------------------------------------------------------
+    def _manual_image_gap(self) -> float | None:
+        """空 -> None（用最佳像距）；非法 -> 抛 ValueError。"""
+        return parse_optional_any(self.image_gap.text(),
+                                  what="Image gap")
+
     def _read_system(self) -> thin.ThinSystem:
         lenses = []
         for row in range(self.table.rowCount()):
@@ -509,6 +547,7 @@ class ThinLensPage(QWidget):
         try:
             system = self._read_system()
             system.validate()
+            manual_gap = self._manual_image_gap()
             gap = thin.image_distance(system)
             mag = thin.magnification(system)
             image_z = thin.image_plane_z(system)
@@ -539,24 +578,30 @@ class ThinLensPage(QWidget):
         profile = None
         profile_error = None
         try:
-            profile = thin.sample_fans(system, fans, self.interval.value())
+            profile = thin.sample_fans(system, fans, self.interval.value(),
+                                       image_gap=manual_gap)
         except Exception as exc:                 # noqa: BLE001
             profile_error = str(exc)
 
-        self._render_summary(system, gap, mag, image_z, profile,
-                             profile_error)
-        self._render(system, image_z, profile)
+        used_z = (system.lens_z()[-1] + manual_gap
+                  if manual_gap is not None else image_z)
+        self._render_summary(system, gap, mag, used_z, profile,
+                             profile_error, manual_gap)
+        self._render(system, used_z, profile)
 
     # ------------------------------------------------------------------
     def _render_summary(self, system, gap, mag, image_z, profile,
-                        profile_error) -> None:
+                        profile_error, manual_gap=None) -> None:
         parts = []
         if math.isfinite(gap):
-            parts.append(f"image distance = {gap:.4f} mm")
+            parts.append(f"best image distance = {gap:.4f} mm")
         else:
             parts.append("<b>no finite image</b> (afocal: output collimated)")
 
-        if image_z is not None:
+        if manual_gap is not None and image_z is not None:
+            parts.append(f"image plane z = {image_z:.3f} mm "
+                         f"(manual, gap {manual_gap:g} mm)")
+        elif image_z is not None:
             parts.append(f"image plane z = {image_z:.3f} mm")
 
         if mag is not None:
