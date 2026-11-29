@@ -599,13 +599,15 @@ class ThinLensPage(QWidget):
             parts.append("<b>no finite image</b> (afocal: output collimated)")
 
         if manual_gap is not None and image_z is not None:
-            parts.append(f"image plane z = {image_z:.3f} mm "
+            # 手动选的是**观察面**，不一定在共轭上
+            parts.append(f"observation plane z = {image_z:.3f} mm "
                          f"(manual, gap {manual_gap:g} mm)")
         elif image_z is not None:
             parts.append(f"image plane z = {image_z:.3f} mm")
 
         if mag is not None:
-            parts.append(f"magnification = {mag:.5f}")
+            # 这个值属于最佳共轭像面，不是手动观察面的倍率
+            parts.append(f"best-focus magnification = {mag:.5f}")
         elif system.object_at_infinity:
             parts.append("magnification = n/a (parallel incidence)")
         else:
@@ -635,8 +637,10 @@ class ThinLensPage(QWidget):
                         f"({group['n_reached']}/{group['n_requested']} rays "
                         f"reached; need 2 for an RMS)")
                     continue
+                where = ("centroid" if manual_gap is not None
+                         else "image")
                 lines.append(
-                    f"{head}: image {group['centroid']:+.6f} mm, "
+                    f"{head}: {where} {group['centroid']:+.6f} mm, "
                     f"RMS {group['rms'] * 1000:.4f} µm, "
                     f"PV {group['pv'] * 1000:.4f} µm, "
                     f"{group['n_reached']}/{group['n_requested']} rays")
