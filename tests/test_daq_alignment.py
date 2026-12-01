@@ -82,23 +82,32 @@ class AlignmentButtonTest(unittest.TestCase):
         self.assertAlmostEqual(self.dev.last_applied, self.voltage, places=6)
 
     def test_live_update_on_submits_once(self):
-        """Live update 打开时也只能写一次。"""
+        """Live update 打开时也只能写一次 —— 而且必须是 0.95 V。
+
+        打开 Live 本身会立刻提交一次自动输出（写当前控件电压）。
+        必须先等它结束：否则 alignment 按钮还处于禁用状态，click() 是
+        空操作，call_count 会数到那次 live 写入，看起来"通过"，
+        其实一个 0.95 V 都没输出。
+        """
         p = self.panel
         p.live_cb.setChecked(True)
+        self.wait()                       # 等 live 的自动写入结束
+        self.assertTrue(p.alignment_btn.isEnabled())
         with patch.object(self.dev, "write_voltage",
                           wraps=self.dev.write_voltage) as writer:
             p.alignment_btn.click()
             self.wait()
-            self.assertEqual(writer.call_count, 1)
+            writer.assert_called_once_with(self.voltage)
 
     def test_live_update_off_submits_once(self):
         p = self.panel
         p.live_cb.setChecked(False)
+        self.wait()
         with patch.object(self.dev, "write_voltage",
                           wraps=self.dev.write_voltage) as writer:
             p.alignment_btn.click()
             self.wait()
-            self.assertEqual(writer.call_count, 1)
+            writer.assert_called_once_with(self.voltage)
 
     def test_disabled_when_not_connected(self):
         p = self.panel
