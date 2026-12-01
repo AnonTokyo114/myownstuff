@@ -85,8 +85,12 @@ class DaqPage(QWidget):
         analog_layout = QHBoxLayout(analog)
         analog_layout.setContentsMargins(10, 10, 10, 10)
         analog_layout.setSpacing(12)
-        self.analog_a = AnalogChannelPanel("Analog output A", "Dev1/ao2")
-        self.analog_b = AnalogChannelPanel("Analog output B", "Dev1/ao3")
+        self.analog_a = AnalogChannelPanel(
+            "Analog output A", "Dev1/ao2", channel_validator=
+            lambda channel: self._validate_analog_channel(self.analog_a, channel))
+        self.analog_b = AnalogChannelPanel(
+            "Analog output B", "Dev1/ao3", channel_validator=
+            lambda channel: self._validate_analog_channel(self.analog_b, channel))
         for panel in (self.analog_a, self.analog_b):
             panel.log_line.connect(self._append_log)
             # 顶部对齐：面板按内容高度，不然两路会被拉到整个标签页那么高，
@@ -172,6 +176,17 @@ class DaqPage(QWidget):
 
     def _append_log(self, text: str) -> None:
         self.log.append(text)
+
+    def _validate_analog_channel(self, panel, channel: str) -> None:
+        """A second panel must not zero or take over the other's terminal."""
+        for other in (self.analog_a, self.analog_b):
+            if other is panel or other.device is None:
+                continue
+            claimed = (other.device.channel, other._pending_channel)
+            if any(value and value.lstrip("/").casefold() == channel.casefold()
+                   for value in claimed):
+                raise ValueError(f"{channel} is already assigned to {other.title}. "
+                                 "Choose another AO channel.")
 
     def _default_entries(self, resource: str) -> list:
         return [

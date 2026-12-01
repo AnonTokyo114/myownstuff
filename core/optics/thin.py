@@ -504,6 +504,9 @@ def sample_fans(system: ThinSystem, fans: list[ObjectFan],
                 "path": result["path"],
                 "blocked_at": result["blocked_at"],
                 "y_image": result["y_image"],
+                # Used by the GUI to preview propagation beyond the last lens
+                # when there is no finite image; this does not create one.
+                "exit_angle": result["angle_image"],
             })
 
         reached = [r for r in rays if r["blocked_at"] is None]

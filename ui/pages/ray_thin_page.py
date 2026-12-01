@@ -47,6 +47,19 @@ DEFAULTS = [
 DEFAULT_CENTRE_DEG = 0.0
 DEFAULT_INTERVAL_DEG = 0.5
 DEFAULT_RAY_COUNT = 3
+DEFAULT_EXIT_PREVIEW_MM = 40.0
+
+
+def _display_ray_path(ray: dict, exit_preview: float | None = None) -> list:
+    """Copy the physical path and optionally add a display-only exit segment."""
+    path = list(ray["path"])
+    angle = ray.get("exit_angle")
+    if (exit_preview is not None and path
+            and ray["blocked_at"] is None and ray["y_image"] is None
+            and angle is not None):
+        z, y = path[-1]
+        path.append((z + exit_preview, y + exit_preview * angle))
+    return path
 
 
 def parse_optional_any(text: str, *, what: str = "value"):
@@ -189,6 +202,21 @@ class ThinLensPage(QWidget):
         self.link_spacing.setToolTip(
             "When on, changing one spacing updates the other.")
         row2.addWidget(self.link_spacing)
+
+        row2.addSpacing(14)
+        row2.addWidget(QLabel("Exit preview"))
+        self.exit_preview = QDoubleSpinBox()
+        self.exit_preview.setRange(0.001, 1e6)
+        self.exit_preview.setDecimals(3)
+        self.exit_preview.setSingleStep(10.0)
+        self.exit_preview.setValue(DEFAULT_EXIT_PREVIEW_MM)
+        self.exit_preview.setFixedWidth(90)
+        self.exit_preview.setToolTip(
+            "Display distance beyond the last lens when no finite image "
+            "exists and Image gap is auto. Does not define an observation "
+            "plane or contribute to spot statistics.")
+        row2.addWidget(self.exit_preview)
+        row2.addWidget(QLabel("mm"))
         row2.addStretch(1)
         outer.addLayout(row2)
 
@@ -276,6 +304,7 @@ class ThinLensPage(QWidget):
         self.object_distance.returnPressed.connect(self._on_object_distance)
         self.object_distance.editingFinished.connect(self._on_object_distance)
         self.interval.valueChanged.connect(lambda _v: self.recompute())
+        self.exit_preview.valueChanged.connect(lambda _v: self.recompute())
         self.centre_y.valueChanged.connect(self._on_layout_changed)
         self.d12.valueChanged.connect(self._on_d12)
         self.d23.valueChanged.connect(self._on_d23)
@@ -585,13 +614,17 @@ class ThinLensPage(QWidget):
 
         used_z = (system.lens_z()[-1] + manual_gap
                   if manual_gap is not None else image_z)
+        preview_active = manual_gap is None and image_z is None
+        self.exit_preview.setEnabled(preview_active)
+        exit_preview = self.exit_preview.value() if preview_active else None
         self._render_summary(system, gap, mag, used_z, profile,
-                             profile_error, manual_gap)
-        self._render(system, used_z, profile)
+                             profile_error, manual_gap, exit_preview)
+        self._render(system, used_z, profile, exit_preview)
 
     # ------------------------------------------------------------------
     def _render_summary(self, system, gap, mag, image_z, profile,
-                        profile_error, manual_gap=None) -> None:
+                        profile_error, manual_gap=None,
+                        exit_preview=None) -> None:
         parts = []
         if math.isfinite(gap):
             parts.append(f"best image distance = {gap:.4f} mm")
@@ -604,6 +637,8 @@ class ThinLensPage(QWidget):
                          f"(manual, gap {manual_gap:g} mm)")
         elif image_z is not None:
             parts.append(f"image plane z = {image_z:.3f} mm")
+        if exit_preview is not None:
+            parts.append(f"exit preview = {exit_preview:g} mm (display only)")
 
         if mag is not None:
             # 这个值属于最佳共轭像面，不是手动观察面的倍率
@@ -650,13 +685,18 @@ class ThinLensPage(QWidget):
         self.summary.setText("<br>".join(lines))
 
     # ------------------------------------------------------------------
-    def _render(self, system, image_z, profile) -> None:
+    def _render(self, system, image_z, profile, exit_preview=None) -> None:
         self.figure.clear()
         ax = self.figure.add_subplot(111)
 
         positions = system.lens_z()
         radii = [lens.aperture for lens in system.lenses]
         default_half = max((r for r in radii if r is not None), default=10.0)
+        plot_rays = [
+            (group["colour"], ray, _display_ray_path(ray, exit_preview))
+            for group in (profile["groups"] if profile is not None else [])
+            for ray in group["rays"]
+        ]
 
         zs: list[float] = [0.0, *positions]
         ys: list[float] = [0.0]
@@ -666,12 +706,10 @@ class ThinLensPage(QWidget):
         if image_z is not None:
             zs.append(image_z)
 
-        if profile is not None:
-            for group in profile["groups"]:
-                for ray in group["rays"]:
-                    for z, y in ray["path"]:
-                        zs.append(z)
-                        ys.append(y)
+        for _colour, _ray, path in plot_rays:
+            for z, y in path:
+                zs.append(z)
+                ys.append(y)
 
         z_min = min(zs)
         z_max = max(zs)
@@ -703,30 +741,26 @@ class ThinLensPage(QWidget):
 
         # 光线：和摘要用同一组；每个物点一个颜色
         virtual = image_z is not None and image_z < positions[-1] - 1e-9
-        if profile is not None:
-            for group in profile["groups"]:
-                colour = group["colour"]
-                for ray in group["rays"]:
-                    path = ray["path"]
-                    blocked = ray["blocked_at"] is not None
-                    if len(path) >= 2:
-                        if virtual and not blocked:
-                            ax.plot([p[0] for p in path[:-1]],
-                                    [p[1] for p in path[:-1]],
-                                    color=colour, linewidth=0.8, alpha=0.75)
-                            ax.plot([path[-2][0], path[-1][0]],
-                                    [path[-2][1], path[-1][1]],
-                                    color=colour, linewidth=0.8, alpha=0.5,
-                                    linestyle="--")
-                        else:
-                            ax.plot([p[0] for p in path],
-                                    [p[1] for p in path],
-                                    color=colour, linewidth=0.8,
-                                    alpha=0.75,
-                                    linestyle="-" if not blocked else ":")
-                    if blocked and path:
-                        ax.plot([path[-1][0]], [path[-1][1]], marker="x",
-                                color="#b3261e", markersize=5)
+        for colour, ray, path in plot_rays:
+            blocked = ray["blocked_at"] is not None
+            if len(path) >= 2:
+                if virtual and not blocked:
+                    ax.plot([p[0] for p in path[:-1]],
+                            [p[1] for p in path[:-1]],
+                            color=colour, linewidth=0.8, alpha=0.75)
+                    ax.plot([path[-2][0], path[-1][0]],
+                            [path[-2][1], path[-1][1]],
+                            color=colour, linewidth=0.8, alpha=0.5,
+                            linestyle="--")
+                else:
+                    ax.plot([p[0] for p in path],
+                            [p[1] for p in path],
+                            color=colour, linewidth=0.8,
+                            alpha=0.75,
+                            linestyle="-" if not blocked else ":")
+            if blocked and path:
+                ax.plot([path[-1][0]], [path[-1][1]], marker="x",
+                        color="#b3261e", markersize=5)
 
         ax.set_xlim(z_min - pad, z_max + pad)
         ax.set_ylim(-y_abs, y_abs)

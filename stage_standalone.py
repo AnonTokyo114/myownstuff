@@ -28,6 +28,7 @@ from abc import ABC, abstractmethod
 import logging
 import threading
 from typing import Callable
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1082,6 +1083,7 @@ class ASI_lx_4000:
 #  NI-DAQ 模拟输出（Stage 页面不直接用，但设备注册表引用它）   （源：core/nidaq.py）
 # ====================================================================
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from typing import Callable
@@ -1104,6 +1106,16 @@ except Exception:                                    # pragma: no cover
 
 class NIError(RuntimeError):
     """NI-DAQ 相关的可读错误。"""
+
+
+def normalize_ao_channel(channel: str, resource: str) -> str:
+    """Accept one AO terminal on the connected device, never a range/list."""
+    match = re.fullmatch(r"/?([^/]+)/ao(0|[1-9][0-9]*)",
+                         str(channel).strip(), re.IGNORECASE)
+    if match is None or match[1].casefold() != resource.casefold():
+        raise ValueError(f"Choose a single AO channel on {resource}, "
+                         f"for example {resource}/ao0.")
+    return f"{resource}/ao{match[2]}"
 
 
 @dataclass(frozen=True)
@@ -1215,12 +1227,13 @@ class NIDaqDevice:
 
     def close(self):
         """停止输出并释放 task。"""
-        self.stop()
-        try:
-            self.transport.close()
-        except Exception:                            # noqa: BLE001
-            pass
-        self._connected = False
+        with self._lock:
+            self.stop()
+            try:
+                self.transport.close()
+            except Exception:                        # noqa: BLE001
+                pass
+            self._connected = False
 
     # ------------------------------------------------------------------
     # 安全警告（纯逻辑，便于测试）
@@ -1248,25 +1261,27 @@ class NIDaqDevice:
             raise ValueError(f"Not a valid voltage: {volts!r}") from exc
         return min(max(value, self.V_MIN), self.V_MAX)
 
-    def _ensure_task(self):
-        if self._task is not None:
-            return self._task
+    def _new_task(self, channel: str):
         try:
             task = nidaqmx.Task()
         except Exception as exc:                     # noqa: BLE001
             raise NIError(f"could not create DAQ task: {exc}") from exc
         try:
             task.ao_channels.add_ao_voltage_chan(
-                self.channel, min_val=self.V_MIN, max_val=self.V_MAX)
-        except DaqError as exc:
+                channel, min_val=self.V_MIN, max_val=self.V_MAX)
+        except Exception as exc:
             try:
                 task.close()
             except Exception:                        # noqa: BLE001
                 pass
-            raise NIError(f"could not add channel {self.channel!r}: {exc}") from exc
-        self._task = task
-        self._log(f"Opened DAQ task on {self.channel}")
+            raise NIError(f"could not add channel {channel!r}: {exc}") from exc
+        self._log(f"Opened DAQ task on {channel}")
         return task
+
+    def _ensure_task(self):
+        if self._task is None:
+            self._task = self._new_task(self.channel)
+        return self._task
 
     def _close_task(self) -> None:
         if self._task is not None:
@@ -1283,19 +1298,73 @@ class NIDaqDevice:
         调用方应当先检查 needs_warning() 并取得用户确认。
         返回实际写入的电压（已夹到范围内）。
         """
-        if not self._connected:
-            raise NIError("NI-DAQ device is not connected")
         value = self.clamp(volts)
         with self._lock:
+            if not self._connected:
+                raise NIError("NI-DAQ device is not connected")
             task = self._ensure_task()
             try:
                 task.write(value)
-            except DaqError as exc:
+            except Exception as exc:
+                self.last_applied = None
                 self._close_task()
                 raise NIError(f"write failed: {exc}") from exc
-        self.last_applied = value
-        self._log(f"Output {value:.3f} V on {self.channel}")
+            self.last_applied = value
+            self._log(f"Output {value:.3f} V on {self.channel}")
         return value
+
+    def switch_channel(self, channel: str) -> str:
+        """Rebind at zero, without carrying a previous voltage to a new port.
+
+        A successful DAQmx write confirms the command, not a measured readback.
+        Keep the old binding on failure; never hide an unsuccessful zero write.
+        """
+        channel = normalize_ao_channel(channel, self.resource)
+        with self._lock:
+            if not self._connected:
+                raise NIError("NI-DAQ device is not connected")
+            if self.last_applied != 0.0:
+                raise NIError("Set the current output to 0 V successfully "
+                              "before switching channels.")
+            if channel.casefold() == self.channel.lstrip("/").casefold():
+                return self.channel
+
+            # Even a newly connected device must actually write zero here.
+            self.write_voltage(0.0)
+            try:
+                self._task.close()
+            except Exception as exc:
+                raise NIError(f"could not release {self.channel}; "
+                              f"channel was not changed: {exc}") from exc
+            self._task = None
+            self.warned = False
+
+            task = None
+            try:
+                task = self._new_task(channel)
+                task.write(0.0)
+            except Exception as exc:
+                # 清理失败也要记下来：目标 task 建好了但初始化失败，
+                # 如果连 close() 都失败，资源可能没释放干净。
+                # 吞掉它会让日志看起来像"只错了一次"，掩盖泄漏。
+                cleanup_error = None
+                if task is not None:
+                    try:
+                        task.close()
+                    except Exception as close_exc:   # noqa: BLE001
+                        cleanup_error = close_exc
+                detail = str(exc)
+                if cleanup_error is not None:
+                    detail += (f"; releasing the failed task also failed: "
+                               f"{cleanup_error}")
+                raise NIError(f"could not initialize {channel} at 0 V; "
+                              f"{self.channel} remains selected at 0 V: "
+                              f"{detail}") from exc
+            old_channel = self.channel
+            self._task = task
+            self.channel = channel
+            self._log(f"AO channel changed: {old_channel} -> {channel} (0 V)")
+            return channel
 
     def stop(self) -> StopResult:
         """驱动 0 V，然后释放 task。
@@ -1331,12 +1400,12 @@ class NIDaqDevice:
                 zeroed = True
             released = self._task is None
 
-        if zeroed:
-            self.last_applied = 0.0
-            self.warned = False
-        else:
-            # 保持未知，直到有一次**成功的硬件写零**为止
-            self.last_applied = None
+            if zeroed:
+                self.last_applied = 0.0
+                self.warned = False
+            else:
+                # 保持未知，直到有一次**成功的硬件写零**为止
+                self.last_applied = None
         return StopResult(zeroed=zeroed, released=released, error=error)
 
     def status_text(self) -> str:
@@ -1344,7 +1413,7 @@ class NIDaqDevice:
             return "Idle (not connected)"
         if self.last_applied is None:
             return (f"Output state UNKNOWN on {self.channel} — "
-                    "zeroing failed, check the hardware")
+                    "a write or zeroing failed, check the hardware")
         if self._task is None:
             return "Idle (output not running)"
         return f"Outputting {self.last_applied:.3f} V on {self.channel}"
@@ -1369,6 +1438,7 @@ class PlaceholderDaq:
         self.resource = getattr(transport, "resource", "Dev1")
         self.channel = channel or f"{self.resource}/ao2"
         self._log_cb = log_callback
+        self._lock = threading.RLock()
         self._connected = False
         self.last_applied = 0.0
         self.warned = False
@@ -1391,9 +1461,10 @@ class PlaceholderDaq:
         return self
 
     def close(self):
-        self.stop()
-        self._connected = False
-        self._log("Placeholder DAQ disconnected.")
+        with self._lock:
+            self.stop()
+            self._connected = False
+            self._log("Placeholder DAQ disconnected.")
 
     def needs_warning(self, volts: float) -> bool:
         return volts >= self.WARN_THRESHOLD and not self.warned
@@ -1413,18 +1484,34 @@ class PlaceholderDaq:
         return min(max(value, self.V_MIN), self.V_MAX)
 
     def write_voltage(self, volts: float) -> float:
-        if not self._connected:
-            raise NIError("Placeholder DAQ is not connected")
-        value = self.clamp(volts)
-        self.last_applied = value
-        self._log(f"Placeholder output {value:.3f} V on {self.channel}")
-        return value
+        with self._lock:
+            if not self._connected:
+                raise NIError("Placeholder DAQ is not connected")
+            value = self.clamp(volts)
+            self.last_applied = value
+            self._log(f"Placeholder output {value:.3f} V on {self.channel}")
+            return value
+
+    def switch_channel(self, channel: str) -> str:
+        channel = normalize_ao_channel(channel, self.resource)
+        with self._lock:
+            if not self._connected:
+                raise NIError("Placeholder DAQ is not connected")
+            if self.last_applied != 0.0:
+                raise NIError("Set the current output to 0 V successfully "
+                              "before switching channels.")
+            self.channel = channel
+            self.last_applied = 0.0
+            self.warned = False
+            self._log(f"Placeholder channel changed to {channel} (0 V)")
+            return channel
 
     def stop(self) -> StopResult:
-        self.last_applied = 0.0
-        self.warned = False
-        self._log("Placeholder output set to 0 V")
-        return StopResult(zeroed=True, released=True)
+        with self._lock:
+            self.last_applied = 0.0
+            self.warned = False
+            self._log("Placeholder output set to 0 V")
+            return StopResult(zeroed=True, released=True)
 
     def status_text(self) -> str:
         if not self._connected:

@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.nidaq import normalize_ao_channel
 from ui.workers import DeviceTaskSession, run_async
 
 # 实时曲线是可选功能：没装 matplotlib 时面板照样能读数和存 CSV
@@ -44,6 +45,11 @@ except Exception:                                    # noqa: BLE001
     HAS_PLOT = False
 
 
+#: 调光路时的一键输出。0.95 V 是用户当前这台激光起振阈值附近的值，
+#: 换激光或换设备时应当重新确认，不要当成通用安全功率。
+ALIGNMENT_VOLTAGE = 0.95
+
+
 # ======================================================================
 # 一路 DC 输出
 # ======================================================================
@@ -53,13 +59,17 @@ class AnalogChannelPanel(QFrame):
     log_line = Signal(str)
 
     def __init__(self, title: str, default_channel: str,
-                 parent: QWidget | None = None) -> None:
+                 parent: QWidget | None = None, *, channel_validator=None) -> None:
         super().__init__(parent)
         self.setObjectName("formBox")
         self.title = title
         self._device = None
         self._busy = False
         self._applying = False
+        self._session = 0
+        self._tasks = DeviceTaskSession(self)
+        self._pending_channel = None
+        self._channel_validator = channel_validator
 
         grid = QGridLayout(self)
         grid.setContentsMargins(12, 10, 12, 10)
@@ -67,15 +77,20 @@ class AnalogChannelPanel(QFrame):
 
         head = QLabel(title)
         head.setObjectName("fieldLabel")
-        grid.addWidget(head, 0, 0, 1, 4)
+        grid.addWidget(head, 0, 0, 1, 3)
 
         grid.addWidget(QLabel("Channel:"), 1, 0)
         self.channel_edit = QLineEdit(default_channel)
         self.channel_edit.setMinimumWidth(140)
         grid.addWidget(self.channel_edit, 1, 1, 1, 2)
+        self.switch_channel_btn = QPushButton("Switch channel")
+        self.switch_channel_btn.setToolTip(
+            "Available at 0 V: zero and release the old channel, "
+            "then initialize the new channel at 0 V.")
+        grid.addWidget(self.switch_channel_btn, 1, 3)
         self.range_label = QLabel("0 – 5 V")
         self.range_label.setObjectName("pageSubtitle")
-        grid.addWidget(self.range_label, 1, 3)
+        grid.addWidget(self.range_label, 0, 3)
 
         grid.addWidget(QLabel("Voltage:"), 2, 0)
         self.volt_spin = QDoubleSpinBox()
@@ -100,8 +115,13 @@ class AnalogChannelPanel(QFrame):
         self.apply_btn.setObjectName("primary")
         self.stop_btn = QPushButton("Stop (0 V)")
         self.stop_btn.setObjectName("danger")
+        self.alignment_btn = QPushButton("alignment")
+        self.alignment_btn.setToolTip(
+            f"Output {ALIGNMENT_VOLTAGE:g} V DC on this panel's channel, "
+            f"in one click.")
         btn_row.addWidget(self.apply_btn)
         btn_row.addWidget(self.stop_btn)
+        btn_row.addWidget(self.alignment_btn)
         btn_row.addStretch(1)
         wrap = QWidget()
         wrap.setLayout(btn_row)
@@ -134,13 +154,20 @@ class AnalogChannelPanel(QFrame):
         self.live_cb.toggled.connect(self._on_live_toggled)
         self.apply_btn.clicked.connect(self.apply_output)
         self.stop_btn.clicked.connect(self.stop_output)
+        self.alignment_btn.clicked.connect(self.alignment)
+        self.channel_edit.textChanged.connect(self._update_controls)
+        self.switch_channel_btn.clicked.connect(self.switch_channel)
 
         self._update_controls()
 
     # ------------------------------------------------------------------
     def set_device(self, device) -> None:
         """由页面在连接/断开时调用。"""
+        self._session += 1
         self._device = device
+        self._busy = False
+        self._applying = False
+        self._pending_channel = None
         if device is not None:
             channel = getattr(device, "channel", None)
             if channel:
@@ -150,6 +177,57 @@ class AnalogChannelPanel(QFrame):
         self._update_controls()
         self._update_status()
         self._update_banner()
+
+    @property
+    def device(self):
+        return self._device
+
+    def _channel_is_pending(self) -> bool:
+        return (self._device is not None
+                and self.channel_edit.text().strip().lstrip("/").casefold()
+                != self._device.channel.lstrip("/").casefold())
+
+    def switch_channel(self) -> None:
+        dev = self._device
+        if dev is None or self._busy:
+            return
+        if getattr(dev, "last_applied", None) != 0.0:
+            self.log_line.emit("Set the current output to 0 V successfully "
+                               "before switching channels.")
+            return
+        try:
+            channel = normalize_ao_channel(self.channel_edit.text(), dev.resource)
+            if self._channel_validator is not None:
+                self._channel_validator(channel)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid AO channel", str(exc))
+            return
+        if channel.casefold() == dev.channel.lstrip("/").casefold():
+            self.channel_edit.setText(dev.channel)
+            return
+
+        self._pending_channel = channel
+        self._set_busy(True, f"{self.title}: switching to {channel} at 0 V…")
+
+        def done(selected) -> None:
+            self._pending_channel = None
+            self.channel_edit.setText(selected)
+            self._sync_voltage(0.0)
+            self._set_busy(False, f"{self.title}: switched to {selected}, "
+                                  "initialized at 0 V.")
+            self._update_status()
+
+        def failed(msg: str) -> None:
+            self._pending_channel = None
+            self.channel_edit.setText(dev.channel)
+            self._set_busy(False, f"{self.title}: channel switch failed: {msg}")
+            self._update_banner()
+            self._update_status()
+            QMessageBox.critical(self, f"{self.title}: channel switch failed", msg)
+
+        self._tasks.submit(lambda: dev.switch_channel(channel),
+                           on_done=done, on_failed=failed)
+
     # ------------------------------------------------------------------
     def _on_slider_changed(self, raw: int) -> None:
         self.volt_spin.blockSignals(True)
@@ -179,7 +257,7 @@ class AnalogChannelPanel(QFrame):
         dev = self._device
         if dev is not None and getattr(dev, "last_applied", 0.0) is None:
             self.warn_text.setText(
-                "OUTPUT STATE UNKNOWN — the last zeroing failed, so this "
+                "OUTPUT STATE UNKNOWN — the last write or zeroing failed, so this "
                 "channel may still be live. Check the hardware (or power down "
                 "the laser) before touching anything.")
             self.warn_banner.setVisible(True)
@@ -204,7 +282,7 @@ class AnalogChannelPanel(QFrame):
         status_fn = getattr(dev, "status_text", None)
         if callable(status_fn):
             try:
-                self.status_label.setText(status_fn())
+                self.status_label.setText(f"{dev.channel}: {status_fn()}")
                 return
             except Exception:                        # noqa: BLE001
                 pass
@@ -216,7 +294,7 @@ class AnalogChannelPanel(QFrame):
         question = getattr(dev, "PROTECTION_QUESTION",
                            "Did you wear proper protection?")
         threshold = getattr(dev, "WARN_THRESHOLD", 1.0)
-        text = (f"Outputting {volts:.3f} V on {self.channel_edit.text().strip()}.\n\n"
+        text = (f"Outputting {volts:.3f} V on {dev.channel}.\n\n"
                 f"{warn_text}\n\n"
                 f"Anything at or above {threshold:.1f} V can drive the laser "
                 f"beyond 10 mW.\n\n"
@@ -229,6 +307,20 @@ class AnalogChannelPanel(QFrame):
 
     # ------------------------------------------------------------------
     def apply_output(self) -> None:
+        """把控件里的电压写出去。"""
+        self._apply_volts(self.volt_spin.value())
+
+    def alignment(self) -> None:
+        """一键输出 ALIGNMENT_VOLTAGE，不再点 Apply。
+
+        直接走 _apply_volts，而不是先把 volt_spin 设成 0.95 再调
+        apply_output —— 后者在 Live update 打开时会先触发一次
+        live 写入，变成两次提交。
+        """
+        self._apply_volts(ALIGNMENT_VOLTAGE)
+
+    def _apply_volts(self, volts: float) -> None:
+        """Apply 和 alignment 共用的写入路径。"""
         if self._busy or self._applying:
             self.log_line.emit("Busy — wait for the current operation to finish.")
             return
@@ -237,8 +329,11 @@ class AnalogChannelPanel(QFrame):
             QMessageBox.information(self, "Not connected",
                                     "Connect to the DAQ device first.")
             return
+        if self._channel_is_pending():
+            self.log_line.emit("Switch channel or restore the current channel "
+                               "before applying output.")
+            return
 
-        volts = self.volt_spin.value()
         try:
             volts = dev.clamp(volts)
         except ValueError as exc:
@@ -259,7 +354,7 @@ class AnalogChannelPanel(QFrame):
         if hasattr(dev, "reset_warning"):
             dev.reset_warning(volts)
 
-        channel = self.channel_edit.text().strip() or getattr(dev, "channel", "")
+        channel = dev.channel
         self._applying = True
         self._set_busy(True, f"{self.title}: setting {volts:.3f} V on {channel}…")
 
@@ -280,9 +375,10 @@ class AnalogChannelPanel(QFrame):
             self._applying = False
             self._set_busy(False, f"{self.title}: output failed: {msg}")
             QMessageBox.critical(self, f"{self.title} failed", msg)
+            self._update_banner()
             self._update_status()
 
-        run_async(work, done, failed)
+        self._tasks.submit(work, on_done=done, on_failed=failed)
 
     def _restore_last_value(self) -> None:
         """拒绝安全确认时退回上一次**确认过**的值。
@@ -349,9 +445,11 @@ class AnalogChannelPanel(QFrame):
 
         def failed(msg: str) -> None:
             self._set_busy(False, f"{self.title}: stop failed: {msg}")
+            self._update_banner()
+            self._update_status()
 
         self._set_busy(True, f"{self.title}: stopping (0 V)…")
-        run_async(work, done, failed)
+        self._tasks.submit(work, on_done=done, on_failed=failed)
 
     # ------------------------------------------------------------------
     def _set_busy(self, busy: bool, message: str = "") -> None:
@@ -363,15 +461,22 @@ class AnalogChannelPanel(QFrame):
     def _update_controls(self) -> None:
         connected = self._device is not None
         idle = not self._busy
-        self.apply_btn.setEnabled(connected and idle)
+        zeroed = connected and getattr(self._device, "last_applied", None) == 0.0
+        pending = self._channel_is_pending()
+        self.apply_btn.setEnabled(connected and idle and not pending)
         self.stop_btn.setEnabled(connected)
+        # 和 Apply 同样的门槛：未连接、忙碌、通道待切换都不许写
+        self.alignment_btn.setEnabled(connected and idle and not pending)
         self.volt_spin.setEnabled(connected and idle)
         self.volt_slider.setEnabled(connected and idle)
         self.live_cb.setEnabled(connected and idle)
-        self.channel_edit.setEnabled(not connected and idle)
+        self.channel_edit.setEnabled(idle and (not connected or zeroed))
+        self.switch_channel_btn.setEnabled(idle and zeroed and pending)
 
     def interrupt(self) -> None:
         """页面关闭时调用：安静地把这一路归零。"""
+        self._session += 1
+        self._pending_channel = None
         dev = self._device
         if dev is None:
             return
