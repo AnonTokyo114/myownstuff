@@ -10,15 +10,21 @@
   f. 算平均与样本标准差，记录 N、时长和状态
   g. 立即落盘，进入下一点
 
-两条容易做错的边界：
+几条容易做错的边界，这里都显式处理：
 
   * **稳定判据必须有绝对容差底限**。近零功率时相对容差永远满足不了，
     只用相对误差会一直等到超时。
   * **正式采样的读数必须是稳定之后的新读数**。把稳定判断阶段的读数
     也算进平均值，等于把改电压之前的缓存读数混进结果。
+  * **暂停必须先归零，恢复必须重新开始这一点**。只把 pause 标志传进
+    读数循环、不归零也不重设电压，会让"1 V 的读数"和"手动调到 0.2 V
+    之后的读数"混进同一个平均值，而记录上还是 1 V。
+  * **正式采样期间失稳不能记成 ok**。数据显示变了就是数据变了。
+  * **原始数据和汇总必须用同一个点号**，否则重测同一电压时无法对应。
+  * **两个阶段都要按配置的读数节拍**。稳定判断阶段连续轰炸仪器，会在
+    极短的时间里填满窗口 —— 而那只是调用次数，不是独立的测量。
 
-横轴是**设定并成功下发的电压**，不是独立实测的端子电压 —— 没有 AI
-回读时不能声称后者。
+横轴是**设定并成功下发的电压**，不是独立实测的端子电压。
 """
 
 from __future__ import annotations
@@ -32,9 +38,11 @@ from typing import Any, Callable
 from core.experiments.results import ResultWriter
 from core.pm100d import MeterError, PowerMeter, PowerReading
 
-
 #: 读数无效时的退避间隔（秒）。太短会忙等，太长会拖慢超时判断。
 _INVALID_READ_BACKOFF_S = 0.01
+
+#: 暂停/取消轮询间隔
+_CONTROL_POLL_S = 0.02
 
 
 class RunError(RuntimeError):
@@ -43,6 +51,10 @@ class RunError(RuntimeError):
 
 class PointFailed(RuntimeError):
     """当前电压点失败（超时、读数持续无效等）。"""
+
+
+class _Paused(Exception):
+    """暂停信号：中断当前点的执行，由 run() 统一处理归零与恢复。"""
 
 
 # ----------------------------------------------------------------------
@@ -58,7 +70,7 @@ class StabilitySettings:
         |slope| * window_duration <= allowed_drift
 
     绝对容差留 None 时按 ``0`` 处理 —— 那是"没有底限"，近零功率会一直
-    不稳定。真实使用时应当按探头噪声设定，界面会提示补齐。
+    不稳定。真实使用时应当按探头噪声设定。
     """
 
     window_readings: int = 20
@@ -175,9 +187,11 @@ class PointResult:
     mean_power_w: float
     sd_power_w: float
     valid_n: int
-    status: str                 # "ok" / "failed" / "timeout" / "skipped"
+    status: str                 # ok / failed / timeout / unstable / skipped
     duration_s: float
     message: str = ""
+    #: 这一点被暂停重启过几次
+    restarts: int = 0
 
     def as_row(self) -> dict[str, Any]:
         return {
@@ -216,6 +230,10 @@ class LaserPowerRunner:
 
     所有 I/O 都在调用 ``run()`` 的那个线程里发生，执行器自己不创建线程；
     界面层负责把它放进后台任务。``cancel`` 和 ``pause`` 由界面控制。
+
+    暂停语义：``pause`` 置位后，当前点在下一个检查点中断、AO 归零、
+    未完成的原始数据保留；``pause`` 清除后，**重新设定本点电压、重建
+    稳定判断和超时计时、重新采满 N 个读数**，之前的半批采样作废。
     """
 
     def __init__(self, *, daq, meter: PowerMeter, writer: ResultWriter,
@@ -234,7 +252,6 @@ class LaserPowerRunner:
         self.cancel = threading.Event()
         self.pause = threading.Event()
         self.results: list[PointResult] = []
-        self._paused_at: int | None = None
         self._invalid_streak = 0
 
     # ------------------------------------------------------------------
@@ -246,7 +263,7 @@ class LaserPowerRunner:
                 if self.cancel.is_set():
                     self._status("已取消")
                     break
-                result = self._run_point(index, voltage)
+                result = self._run_point_with_pause(index, voltage)
                 self.results.append(result)
                 if self.on_point is not None:
                     self.on_point(result)
@@ -256,72 +273,96 @@ class LaserPowerRunner:
                         mean=result.mean_power_w, sd=result.sd_power_w,
                         n=result.valid_n, status=result.status,
                         duration=result.duration_s)
-                if result.status != "ok":
-                    self._status(
-                        f"第 {index} 点失败：{result.message}")
+                if result.status not in ("ok",):
+                    self._status(f"第 {index} 点失败：{result.message}")
                     break
         finally:
             self._zero_and_report()
         return self.results
 
     # ------------------------------------------------------------------
+    def _run_point_with_pause(self, index: int, voltage: float
+                              ) -> PointResult:
+        """跑一个点；遇到暂停就归零、等恢复、然后**重新开始这一点**。"""
+        restarts = 0
+        while True:
+            try:
+                result = self._run_point(index, voltage)
+                result.restarts = restarts
+                return result
+            except _Paused:
+                restarts += 1
+                self._zero_after_pause()
+                self._status(f"已暂停：第 {index} 点未完成，已归零")
+                self._wait_for_resume()
+                if self.cancel.is_set():
+                    return PointResult(index, voltage, 0.0, 0.0, 0,
+                                       "skipped", 0.0, "暂停后取消",
+                                       restarts)
+                self._status(f"恢复：重新开始第 {index} 点")
+
+    # ------------------------------------------------------------------
     def _run_point(self, index: int, voltage: float) -> PointResult:
         started = time.monotonic()
 
-        # a. 会话仍然有效？
         if self.cancel.is_set():
             return PointResult(index, voltage, 0.0, 0.0, 0, "skipped",
                                0.0, "已取消")
 
-        # b. 写电压，并记录**驱动返回**的实际下发值
-        applied = self._write_voltage(voltage)
+        applied = self._write_voltage(voltage, index)
         if applied is None:
             return PointResult(index, voltage, 0.0, 0.0, 0, "failed",
                                time.monotonic() - started, "写电压失败")
         voltage = applied
 
-        # c. 最低等待，期间允许 Stop
         if not self._sleep(self.stability.minimum_wait_s):
             return PointResult(index, voltage, 0.0, 0.0, 0, "skipped",
                                time.monotonic() - started, "已取消")
 
-        # d. 稳定判断
         try:
-            self._wait_stable(voltage)
+            self._wait_stable(voltage, index)
         except PointFailed as exc:
             return PointResult(index, voltage, 0.0, 0.0, 0, "timeout",
                                time.monotonic() - started, str(exc))
 
-        # e/f. 正式采样 —— 只收稳定之后的新读数
         try:
-            mean, sd, n = self._acquire(voltage)
+            mean, sd, n, unstable = self._acquire(voltage, index)
         except PointFailed as exc:
             return PointResult(index, voltage, 0.0, 0.0, 0, "failed",
                                time.monotonic() - started, str(exc))
+
+        if unstable:
+            # 数据在正式采样期间变了：保留数值，但状态不能是 ok
+            return PointResult(index, voltage, mean, sd, n, "unstable",
+                               time.monotonic() - started,
+                               "正式采样期间失稳")
 
         return PointResult(index, voltage, mean, sd, n, "ok",
                            time.monotonic() - started)
 
     # ------------------------------------------------------------------
-    def _write_voltage(self, voltage: float) -> float | None:
+    def _write_voltage(self, voltage: float, index: int) -> float | None:
         """写电压并返回驱动确认的实际值；失败返回 None（不冒充成功）。"""
+        self._check_control()
         try:
             applied = self.daq.write_voltage(voltage)
         except Exception as exc:                     # noqa: BLE001
             self._status(f"写 {voltage:g} V 失败：{exc}")
             if self.writer is not None:
-                self.writer.log(f"write failed for {voltage:g} V: {exc}")
+                self.writer.log(
+                    f"point {index}: write failed for {voltage:g} V: {exc}")
             return None
         applied = float(applied)
         if self.writer is not None:
-            self.writer.log(f"applied {applied:g} V (requested {voltage:g} V)")
-        # 让 placeholder 之类的模拟探头知道当前电压
+            self.writer.log(
+                f"point {index}: applied {applied:g} V "
+                f"(requested {voltage:g} V)")
         if hasattr(self.meter, "control_voltage"):
             self.meter.control_voltage = applied
         return applied
 
     # ------------------------------------------------------------------
-    def _wait_stable(self, voltage: float) -> None:
+    def _wait_stable(self, voltage: float, index: int) -> None:
         judge = StabilityJudge(self.stability)
         deadline = time.monotonic() + self.stability.timeout_s
         while True:
@@ -335,28 +376,32 @@ class LaserPowerRunner:
             reading = self._read()
             if reading is None:
                 # 读不到数据时不能空转：忙等会把 CPU 打满，也会在极短
-                # 时间里消耗掉大量重试次数（测试里"一直失败"就失效了）。
+                # 时间里消耗掉大量重试次数。
                 if not self._sleep(_INVALID_READ_BACKOFF_S):
                     raise PointFailed("已取消")
                 continue
             judge.add(reading.watts, reading.timestamp)
             self._emit(reading, voltage, "stability")
             if self.writer is not None:
-                self.writer.raw(point=0, voltage=voltage,
+                self.writer.raw(point=index, voltage=voltage,
                                 power=reading.watts, phase="stability")
-            if judge.ready and self._stable_long_enough():
+            if judge.ready:
                 return
-
-    def _stable_long_enough(self) -> bool:
-        """连续稳定窗口数够了之后，再确认一次最近窗口仍然稳定。"""
-        return True
+            # 两个阶段都按配置的节拍；稳定判断阶段连续轰炸只会在极短
+            # 时间里填满窗口，那不是 N 次独立测量。
+            if self.plan.read_interval_s:
+                if not self._sleep(self.plan.read_interval_s):
+                    raise PointFailed("已取消")
 
     # ------------------------------------------------------------------
-    def _acquire(self, voltage: float) -> tuple[float, float, int]:
+    def _acquire(self, voltage: float, index: int
+                 ) -> tuple[float, float, int, bool]:
+        """正式采样。返回 (mean, sd, n, unstable)。"""
         values: list[float] = []
         target = self.plan.valid_readings_per_point
         judge = (StabilityJudge(self.stability)
                  if self.plan.monitor_stability_during_acquisition else None)
+        unstable = False
         gave_up = 0
         while len(values) < target:
             self._check_control()
@@ -372,26 +417,26 @@ class LaserPowerRunner:
             values.append(reading.watts)
             self._emit(reading, voltage, "acquisition")
             if self.writer is not None:
-                self.writer.raw(point=0, voltage=voltage,
+                self.writer.raw(point=index, voltage=voltage,
                                 power=reading.watts, phase="acquisition")
             if judge is not None:
                 verdict = judge.add(reading.watts, reading.timestamp)
                 if verdict is not None and not verdict.stable:
-                    self._status(
-                        f"{voltage:g} V 采样期间失稳：{verdict.reason}")
+                    if not unstable:
+                        unstable = True
+                        self._status(
+                            f"{voltage:g} V 采样期间失稳：{verdict.reason}")
             if self.plan.read_interval_s:
                 if not self._sleep(self.plan.read_interval_s):
                     raise PointFailed("采样期间被取消")
         mean = sum(values) / len(values)
-        return mean, _sample_std(values), len(values)
+        return mean, _sample_std(values), len(values), unstable
 
     # ------------------------------------------------------------------
     def _read(self) -> PowerReading | None:
         """读一次功率；无效读数返回 None，**不**当成 0 W。
 
-        失败信息**限流**：连续无效时不能每读一次就刷一条状态 ——
-        一次 0.2 s 的超时等待会产生上万行日志。只在第 1/5/20 次
-        以及之后每 100 次报一次。
+        失败信息限流：连续无效时不能每读一次就刷一条状态。
         """
         try:
             reading = self.meter.measure()
@@ -417,22 +462,58 @@ class LaserPowerRunner:
 
     # ------------------------------------------------------------------
     def _check_control(self) -> None:
-        """检查取消/暂停。暂停在这里阻塞，由界面解除。"""
-        while self.pause.is_set() and not self.cancel.is_set():
-            time.sleep(0.02)
+        """取消 -> PointFailed；暂停 -> _Paused。两个都要能打断当前点。"""
         if self.cancel.is_set():
             raise PointFailed("已取消")
+        if self.pause.is_set():
+            raise _Paused()
 
     def _sleep(self, seconds: float) -> bool:
-        """可中断的等待；返回 False 表示被取消。"""
+        """可中断的等待；返回 False 表示被取消。
+
+        暂停期间抛 _Paused，让"最低等待"这类阶段也能被打断。
+        """
         deadline = time.monotonic() + max(seconds, 0.0)
         while time.monotonic() < deadline:
             if self.cancel.is_set():
                 return False
-            time.sleep(min(0.02, max(deadline - time.monotonic(), 0.0)))
-        return not self.cancel.is_set()
+            if self.pause.is_set():
+                raise _Paused()
+            time.sleep(min(_CONTROL_POLL_S,
+                           max(deadline - time.monotonic(), 0.0)))
+        if self.cancel.is_set():
+            return False
+        if self.pause.is_set():
+            raise _Paused()
+        return True
+
+    def _wait_for_resume(self) -> None:
+        """暂停期间阻塞，直到 pause 被清除或 cancel 置位。"""
+        while self.pause.is_set() and not self.cancel.is_set():
+            time.sleep(_CONTROL_POLL_S)
 
     # ------------------------------------------------------------------
+    def _zero_after_pause(self) -> None:
+        """暂停时归零；失败只记录，不能让暂停本身失去意义。"""
+        if self.daq is None:
+            return
+        try:
+            result = self.daq.stop()
+        except Exception as exc:                     # noqa: BLE001
+            self._status(f"暂停归零失败（状态未知）：{exc}")
+            if self.writer is not None:
+                self.writer.log(f"pause zero failed: {exc}")
+            return
+        zeroed = getattr(result, "zeroed", None)
+        if zeroed is True:
+            if self.writer is not None:
+                self.writer.log("zeroed on pause")
+        elif zeroed is False:
+            if self.writer is not None:
+                self.writer.log(
+                    f"pause zero failed: {getattr(result, 'error', None)}")
+            self._status("暂停归零失败，输出状态未知")
+
     def _zero_and_report(self) -> None:
         """收尾：归零并如实记录成功或 UNKNOWN。"""
         if self.daq is None:

@@ -87,19 +87,32 @@ class ResultWriter:
     @classmethod
     def open(cls, directory: str | Path, config: dict[str, Any], *,
              stamp: str | None = None) -> "ResultWriter":
-        """建目录、写 config.json、打开三个数据文件。"""
+        """建一个**独占**的运行目录，然后写 config.json 并打开数据文件。
+
+        目录名精确到秒不够：同一秒内的两次运行（并行、快速重跑）会撞名，
+        而旧实现用 exist_ok=True 接受重名、再用 "w" 打开文件，等于把
+        前一份结果截断。这里用不带 exist_ok 的 mkdir 做原子独占，
+        重名就换一个后缀重试；拿不到独占目录就报错，绝不覆盖。
+        """
+        base = Path(directory)
         stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
-        paths = RunPaths.in_directory(directory, stamp=stamp)
-        paths.directory.mkdir(parents=True, exist_ok=True)
-        paths.config.write_text(
-            json.dumps(config, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8")
+        paths = _claim_run_paths(base, stamp)
 
         writer = cls(paths)
-        writer._raw_file = paths.raw.open("w", encoding="utf-8", newline="")
-        writer._summary_file = paths.summary.open(
-            "w", encoding="utf-8", newline="")
-        writer._events_file = paths.events.open("w", encoding="utf-8")
+        try:
+            paths.config.write_text(
+                json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+            writer._raw_file = paths.raw.open(
+                "w", encoding="utf-8", newline="")
+            writer._summary_file = paths.summary.open(
+                "w", encoding="utf-8", newline="")
+            writer._events_file = paths.events.open("w", encoding="utf-8")
+        except OSError:
+            # 打开到一半失败：收掉已打开的句柄，别把半份文件留在那里
+            writer.close()
+            raise
+
         writer._raw_writer = csv.writer(writer._raw_file)
         writer._summary_writer = csv.writer(writer._summary_file)
         writer._raw_writer.writerow(RAW_HEADER)
@@ -171,6 +184,30 @@ class ResultWriter:
 
     def __exit__(self, *_exc) -> None:
         self.close()
+
+
+#: 同名的运行目录最多尝试这么多个后缀
+_MAX_NAME_ATTEMPTS = 1000
+
+
+def _claim_run_paths(base: Path, stamp: str) -> RunPaths:
+    """原子地占一个**新**目录；绝不复用已存在的目录。
+
+    ``mkdir(exist_ok=False)`` 是原子的：两个进程同时抢同一个名字时，
+    只有一个能成功，另一个拿到 FileExistsError 后换后缀。
+    """
+    base.mkdir(parents=True, exist_ok=True)
+    for attempt in range(_MAX_NAME_ATTEMPTS):
+        name = stamp if attempt == 0 else f"{stamp}-{attempt + 1}"
+        paths = RunPaths.in_directory(base, stamp=name)
+        try:
+            paths.directory.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            continue
+        return paths
+    raise RuntimeError(
+        f"无法为 {stamp} 找到可用的运行目录（尝试了 "
+        f"{_MAX_NAME_ATTEMPTS} 个名字）。请检查结果目录是否被占用。")
 
 
 def summary_row(*, point: int, voltage: float, mean: float, sd: float,

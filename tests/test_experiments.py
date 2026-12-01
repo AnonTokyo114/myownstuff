@@ -60,11 +60,10 @@ def fast_params(points, *, n=20, window=5, timeout=5.0):
 
 class ConfigTests(unittest.TestCase):
     def test_minimal_template_loads(self):
-        path = (ROOT / ".." / ".." / "myownstuff-experiment-handoff"
-                / "Experiment-handoff"
-                / "wetlab_laser_minimal.experiment.json")
-        if not path.exists():
-            self.skipTest("handoff template not present")
+        """仓库自带的模板必须能通过同一套解析器和参数校验。"""
+        path = (ROOT / "experiments" / "wetlab_laser"
+                / "minimal.experiment.json")
+        self.assertTrue(path.exists(), f"缺少内置模板 {path}")
         config = ex.ExperimentFile.load(path)
         self.assertEqual(config.schema_version, ex.SCHEMA_VERSION)
         self.assertEqual(config.mode, "placeholder")
@@ -339,6 +338,176 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(any("未知" in m for m in messages))
         events = (actual / "events.log").read_text(encoding="utf-8")
         self.assertIn("zero on exit failed", events)
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """审查确认过的五个异常路径，每个都补一条回归。"""
+
+    # -- 1) 同一秒的两次运行不能共享目录 ---------------------------------
+    def test_runs_never_share_a_directory(self):
+        base = Path(tempfile.mkdtemp())
+        first = ResultWriter.open(base, {"n": 1}, stamp="fixed")
+        first.summary(point=1, voltage=1.0, mean=1e-3, sd=0.0,
+                      n=1, status="ok", duration=0.0)
+        first.close()
+
+        second = ResultWriter.open(base, {"n": 2}, stamp="fixed")
+        second.close()
+
+        self.assertNotEqual(first.paths.directory, second.paths.directory)
+        # 第一份结果必须还在
+        rows = (first.paths.directory / "summary.csv").read_text(
+            encoding="utf-8").splitlines()
+        self.assertEqual(len(rows), 2, "第二次运行截断了第一份 summary")
+
+    def test_claim_is_atomic_against_an_existing_directory(self):
+        base = Path(tempfile.mkdtemp())
+        (base / "fixed").mkdir()
+        paths = None
+        from core.experiments.results import ResultWriter as RW
+        writer = RW.open(base, {"n": 1}, stamp="fixed")
+        try:
+            paths = writer.paths.directory
+        finally:
+            writer.close()
+        self.assertNotEqual(paths.name, "fixed")
+
+    # -- 2) Pause 要归零，Resume 要重新开始这一点 ------------------------
+    def _pause_params(self):
+        params = fast_params([1.0], n=5)
+        params["acquisition"]["read_interval_s"] = 0.02
+        params["settling"]["timeout_s"] = 2.0
+        return params
+
+    def test_pause_zeroes_output(self):
+        daq = PlaceholderDaq(LocalTransport("Dev1")).connect()
+        meter = PlaceholderPowerMeter(noise_w=0.0)
+        params = self._pause_params()
+        directory = Path(tempfile.mkdtemp())
+        writer = ResultWriter.open(directory, {})
+        runner = LaserPowerRunner(
+            daq=daq, meter=meter, writer=writer,
+            plan=sweep_from(params), stability=stability_from(params))
+        observed = {}
+
+        def controller():
+            time.sleep(0.05)
+            runner.pause.set()
+            time.sleep(0.12)
+            observed["zeroed"] = daq.last_applied
+            runner.pause.clear()
+
+        thread = threading.Thread(target=controller, daemon=True)
+        thread.start()
+        runner.run()
+        thread.join(timeout=2)
+        writer.close()
+        self.assertEqual(observed.get("zeroed"), 0.0,
+                         "暂停时没有把 AO 归零")
+
+    def test_resume_restarts_the_point_instead_of_mixing_voltages(self):
+        daq = PlaceholderDaq(LocalTransport("Dev1")).connect()
+        meter = PlaceholderPowerMeter(noise_w=0.0)
+        params = self._pause_params()
+        writer = ResultWriter.open(Path(tempfile.mkdtemp()), {})
+        runner = LaserPowerRunner(
+            daq=daq, meter=meter, writer=writer,
+            plan=sweep_from(params), stability=stability_from(params))
+
+        def controller():
+            time.sleep(0.05)
+            runner.pause.set()
+            time.sleep(0.12)
+            meter.control_voltage = 0.2      # 暂停期间手动调低
+            runner.pause.clear()
+
+        thread = threading.Thread(target=controller, daemon=True)
+        thread.start()
+        results = runner.run()
+        thread.join(timeout=2)
+        writer.close()
+
+        result = results[0]
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.valid_n, 5)
+        self.assertGreaterEqual(result.restarts, 1, "恢复后没有重新开始本点")
+        # 1 V 时 Placeholder 给 0.1 mW；混入 0.2 V 会明显偏低
+        self.assertAlmostEqual(result.mean_power_w, 1e-4, delta=1e-7)
+
+    # -- 3) 正式采样失稳不能记 ok ---------------------------------------
+    def test_unstable_acquisition_is_not_ok(self):
+        import time as _time
+
+        class RampMeter(PlaceholderPowerMeter):
+            def __init__(self):
+                super().__init__(noise_w=0.0)
+                self.k = 0
+
+            def measure(self):
+                self.k += 1
+                value = 1e-3 if self.k <= 3 else 1e-3 * self.k
+                return PowerReading(value, ok=True,
+                                    timestamp=_time.monotonic())
+
+        # 稳定窗口取 3 条：前 3 条读数相同 -> 稳定阶段通过；
+        # 之后读数开始上升 -> 正式采样失稳。
+        params = fast_params([1.0], n=5, window=3)
+        params["settling"]["relative_std_tolerance"] = 0.0
+        params["settling"]["absolute_std_tolerance_w"] = 1e-9
+        params["settling"]["relative_drift_tolerance"] = 0.0
+        params["settling"]["absolute_drift_tolerance_w"] = 1e-9
+        daq = PlaceholderDaq(LocalTransport("Dev1")).connect()
+        writer = ResultWriter.open(Path(tempfile.mkdtemp()), {})
+        results = LaserPowerRunner(
+            daq=daq, meter=RampMeter(), writer=writer,
+            plan=sweep_from(params), stability=stability_from(params)).run()
+        writer.close()
+        self.assertEqual(results[0].status, "unstable")
+        self.assertEqual(results[0].valid_n, 5)
+
+    # -- 4) raw 与 summary 用同一个点号 ----------------------------------
+    def test_raw_point_index_matches_summary(self):
+        daq = PlaceholderDaq(LocalTransport("Dev1")).connect()
+        params = fast_params([1.0, 1.0], n=3)
+        writer = ResultWriter.open(Path(tempfile.mkdtemp()), {})
+        LaserPowerRunner(
+            daq=daq, meter=PlaceholderPowerMeter(noise_w=0.0), writer=writer,
+            plan=sweep_from(params), stability=stability_from(params)).run()
+        actual = writer.paths.directory
+        writer.close()
+
+        raw = [line for line in
+               (actual / "raw.csv").read_text(encoding="utf-8").splitlines()[1:]
+               if line]
+        summary = [line for line in
+                   (actual / "summary.csv").read_text(
+                       encoding="utf-8").splitlines()[1:] if line]
+        raw_points = {line.split(",")[2] for line in raw}
+        summary_points = [line.split(",")[0] for line in summary]
+        self.assertEqual(raw_points, set(summary_points))
+        self.assertNotIn("0", raw_points)
+
+    # -- 5) 稳定阶段也按读数节拍 -----------------------------------------
+    def test_stability_phase_respects_read_interval(self):
+        daq = PlaceholderDaq(LocalTransport("Dev1")).connect()
+        params = fast_params([1.0], n=2)
+        params["acquisition"]["read_interval_s"] = 0.05
+        writer = ResultWriter.open(Path(tempfile.mkdtemp()), {})
+        LaserPowerRunner(
+            daq=daq, meter=PlaceholderPowerMeter(noise_w=0.0), writer=writer,
+            plan=sweep_from(params), stability=stability_from(params)).run()
+        actual = writer.paths.directory
+        writer.close()
+
+        rows = [line for line in
+                (actual / "raw.csv").read_text(encoding="utf-8").splitlines()[1:]
+                if line and line.split(",")[5] == "stability"]
+        self.assertGreaterEqual(len(rows), 2)
+        elapsed = [float(line.split(",")[1]) for line in rows]
+        gaps = [b - a for a, b in zip(elapsed, elapsed[1:])]
+        self.assertTrue(gaps)
+        self.assertGreater(min(gaps), 0.02,
+                           f"稳定阶段没有按 0.05 s 的节拍：{gaps}")
 
 
 class ResultsFileTests(unittest.TestCase):

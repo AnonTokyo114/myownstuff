@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "experiment_type": "wetlab_laser_power_vs_voltage",
+  "title": "Wetlab Laser demo",
+  "mode": "placeholder",
+  "instruments": {
+    "daq": {
+      "driver": "ni_analog_output",
+      "resource": "Dev1",
+      "channel": "Dev1/ao0"
+    },
+    "power_meter": {
+      "model": "Thorlabs PM100D",
+      "resource": null,
+      "wavelength_nm": 633.0
+    }
+  },
+  "parameters": {
+    "sweep": {
+      "voltage_points_v": [0.0, 0.9, 0.95, 1.0],
+      "final_voltage_v": 0.0
+    },
+    "settling": {
+      "minimum_wait_s": 1.0,
+      "window_readings": 20,
+      "relative_std_tolerance": 0.01,
+      "absolute_std_tolerance_w": null,
+      "relative_drift_tolerance": 0.01,
+      "absolute_drift_tolerance_w": null,
+      "consecutive_stable_windows": 3,
+      "timeout_s": 30.0
+    },
+    "acquisition": {
+      "valid_readings_per_point": 200,
+      "read_interval_s": null,
+      "monitor_stability_during_acquisition": true
+    }
+  },
+  "results": {
+    "directory": null
+  }
+}
