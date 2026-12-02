@@ -90,7 +90,7 @@ DEVICE_APPS: dict[str, DeviceApp] = {
         module="devicegui.others_app",
         # Others 是一个「收纳类」入口：卡片上会列出下面这些设备，
         # 选一个再 Launch。它们不单独占卡片。
-        members=("filterwheel",),
+        members=("filterwheel", "pm100d"),
     ),
     # 被 Others 收纳的设备：仍然要在这里登记（供启动与查找），
     # 但 top_level_apps() 会把它过滤掉，所以界面上只出现在 Others 的下拉里。
@@ -100,6 +100,14 @@ DEVICE_APPS: dict[str, DeviceApp] = {
         icon="◍",
         summary="Motorized filter wheel, 6 or 12 positions.",
         module="devicegui.filterwheel_app",
+    ),
+    "pm100d": DeviceApp(
+        key="pm100d",
+        title="Power Meter (Thorlabs PM100D)",
+        icon="◔",
+        summary="Optical power readout over VISA, with wavelength "
+                "and averaging settings.",
+        module="devicegui.pm100d_app",
     ),
 }
 
@@ -131,6 +139,10 @@ def create_device_window(kind: str):
     if kind == "filterwheel":
         from ui.pages.filterwheel_page import FilterWheelPage
         return FilterWheelPage()
+
+    if kind == "pm100d":
+        from ui.pages.pm100d_page import Pm100dPage
+        return Pm100dPage()
 
     from ui.pages.placeholder_page import create_device_subpage
     return create_device_subpage(kind)

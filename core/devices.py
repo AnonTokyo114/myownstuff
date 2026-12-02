@@ -149,6 +149,15 @@ def _make_placeholder_fw(transport: Transport, **options):
     return fw_mod.PlaceholderFilterWheel(transport, **options)
 
 
+def _make_pm100d(transport: Transport, **options):
+    # connect() 由页面触发，这里只建对象
+    return pm_mod.Pm100dMeter(transport, **options)
+
+
+def _make_placeholder_pm(transport: Transport, **options):
+    return pm_mod.PlaceholderPowerMeter(**options)
+
+
 def _make_nidaq(transport: Transport, **options):
     return nidaq_mod.NIDaqDevice(transport, **options)
 
@@ -239,3 +248,23 @@ def find_spec(kind: str, key: str) -> DeviceSpec | None:
         if spec.key == key:
             return spec
     return None
+
+
+#: PM100D 功率计：VISA 资源；无硬件时用 Placeholder
+DEVICES["pm100d"] = [
+    DeviceSpec(
+        key="thorlabs_pm100d",
+        name="Thorlabs PM100D",
+        transports=("gpib",),
+        description="Optical power meter over VISA (USB or GPIB)."
+                    " Needs pyvisa and the NI-VISA runtime.",
+        factory=_make_pm100d,
+    ),
+    DeviceSpec(
+        key="placeholder",
+        name="Placeholder device",
+        transports=("gpib",),
+        description="No hardware. Lets you try the readout flow safely.",
+        factory=_make_placeholder_pm,
+    ),
+]
