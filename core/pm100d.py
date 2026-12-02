@@ -115,22 +115,40 @@ class Pm100dMeter(PowerMeter):
     # ---- 连接 --------------------------------------------------------
     def connect(self) -> "Pm100dMeter":
         try:
-            if not self.transport.is_open:
-                self.transport.open()
-        except TransportError as exc:
-            raise MeterError(f"无法打开连接：{exc}") from exc
+            # Match the user's working script: native text query, default
+            # PyVISA terminations, and recovery only for the first IDN query.
+            for attempt in range(3):
+                if not self.transport.is_open:
+                    try:
+                        self.transport.open()
+                    except TransportError as exc:
+                        raise MeterError(f"Could not open PM100D: {exc}") from exc
+                configure = getattr(self.transport, "configure_scpi", None)
+                if callable(configure):
+                    configure(read_termination=None, write_termination="\r\n")
+                self.transport.set_timeout(self.base_timeout_ms / 1000.0)
+                try:
+                    self.idn = self._query("*IDN?")
+                    break
+                except MeterError as exc:
+                    self.transport.close()
+                    if attempt == 2:
+                        raise MeterError(
+                            f"PM100D *IDN? failed after 3 attempts: {exc}") from exc
+                    time.sleep(1.0)
 
-        self.transport.set_timeout(self.base_timeout_ms / 1000.0)
-        self.idn = self._query("*IDN?")
-        self.sensor_idn = self._query("SYST:SENS:IDN?")
-        self._write("*CLS")
-        self._write("CONF:POW")
-        try:
-            self.wl_min = float(self._query("SENS:CORR:WAV? MIN"))
-            self.wl_max = float(self._query("SENS:CORR:WAV? MAX"))
-        except (MeterError, ValueError):
-            # 有些固件不支持 MIN/MAX；不因此拒绝连接
-            self.wl_min, self.wl_max = 0.0, 0.0
+            self.sensor_idn = self._query("SYST:SENS:IDN?")
+            self._write("*CLS")
+            self._write("CONF:POW")
+            try:
+                self.wl_min = float(self._query("SENS:CORR:WAV? MIN"))
+                self.wl_max = float(self._query("SENS:CORR:WAV? MAX"))
+            except (MeterError, ValueError):
+                # 有些固件不支持 MIN/MAX；不因此拒绝连接
+                self.wl_min, self.wl_max = 0.0, 0.0
+        except Exception:
+            self.close()
+            raise
         self._connected = True
         return self
 
@@ -152,8 +170,12 @@ class Pm100dMeter(PowerMeter):
     # ---- 底层 SCPI ---------------------------------------------------
     def _query(self, command: str) -> str:
         try:
-            self.transport.reset_buffers()
-            self.transport.write((command + "\n").encode("ascii"))
+            query = getattr(self.transport, "query_text", None)
+            if callable(query):
+                return query(command).strip()
+            # Byte-oriented transports remain usable in tests/adapters.
+            # Do not clear the USB device before each SCPI query.
+            self.transport.write((command + "\r\n").encode("ascii"))
             raw = self.transport.read_until(b"\n")
         except Exception as exc:                     # noqa: BLE001
             raise MeterError(f"{command} 失败：{exc}") from exc
@@ -161,7 +183,11 @@ class Pm100dMeter(PowerMeter):
 
     def _write(self, command: str) -> None:
         try:
-            self.transport.write((command + "\n").encode("ascii"))
+            write = getattr(self.transport, "write_text", None)
+            if callable(write):
+                write(command)
+            else:
+                self.transport.write((command + "\r\n").encode("ascii"))
         except Exception as exc:                     # noqa: BLE001
             raise MeterError(f"{command} 失败：{exc}") from exc
 

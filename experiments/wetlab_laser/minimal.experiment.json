@@ -2,7 +2,7 @@
   "schema_version": 1,
   "experiment_type": "wetlab_laser_power_vs_voltage",
   "title": "Wetlab Laser demo",
-  "mode": "placeholder",
+  "mode": "hardware",
   "instruments": {
     "daq": {
       "driver": "ni_analog_output",
@@ -12,12 +12,14 @@
     "power_meter": {
       "model": "Thorlabs PM100D",
       "resource": null,
-      "wavelength_nm": 633.0
+      "wavelength_nm": 532.0
     }
   },
   "parameters": {
     "sweep": {
-      "voltage_points_v": [0.0, 0.9, 0.95, 1.0],
+      "start_v": 0.95,
+      "stop_v": 5.0,
+      "step_v": 0.05,
       "final_voltage_v": 0.0
     },
     "settling": {

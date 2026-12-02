@@ -19,6 +19,7 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QStackedWidget,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -41,7 +43,10 @@ from PySide6.QtWidgets import (
 import core.experiments as ex
 from core.experiments.laser_power_curve import LaserPowerRunner
 from core.experiments.results import ResultWriter
-from core.experiments.wetlab_laser import stability_from, sweep_from
+from core.experiments.wetlab_laser import (
+    DEFAULT_PARAMETERS, MAX_SWEEP_POINTS, stability_from, sweep_from,
+    voltage_points_from,
+)
 from ui.theme import apply_theme
 from ui.widgets import DeviceSelector, LogPane
 
@@ -126,11 +131,46 @@ class LaserPowerWindow(QWidget):
         grid.setVerticalSpacing(6)
 
         row = 0
-        grid.addWidget(QLabel("Voltage points (V)"), row, 0, 1, 3)
+        grid.addWidget(QLabel("Voltage sweep"), row, 0)
+        self.sweep_mode = QComboBox()
+        self.sweep_mode.addItems(["Voltage range", "Explicit points"])
+        grid.addWidget(self.sweep_mode, row, 1, 1, 3)
+        row += 1
+        self.sweep_stack = QStackedWidget()
+        range_form = QWidget()
+        range_grid = QGridLayout(range_form)
+        range_grid.setContentsMargins(0, 0, 0, 0)
+        self.sweep_start_edit = QLineEdit()
+        self.sweep_stop_edit = QLineEdit()
+        self.sweep_step_edit = QLineEdit()
+        for index, (label, key, edit) in enumerate((
+            ("Start voltage", "start_v", self.sweep_start_edit),
+            ("Stop voltage", "stop_v", self.sweep_stop_edit),
+            ("Step size", "step_v", self.sweep_step_edit),
+        )):
+            edit.setText(str(DEFAULT_PARAMETERS["sweep"][key]))
+            range_grid.addWidget(QLabel(label), index, 0)
+            range_grid.addWidget(edit, index, 1)
+            range_grid.addWidget(QLabel("V"), index, 2)
+        self.sweep_step_edit.setToolTip(
+            "Use a positive step. The scan follows start to stop, including "
+            "the stop voltage; the final step may be shorter.")
+        self.sweep_stack.addWidget(range_form)
         self.voltage_edit = QLineEdit()
         self.voltage_edit.setPlaceholderText("0, 0.9, 0.95, 1.0")
-        grid.addWidget(self.voltage_edit, row + 1, 0, 1, 3)
-        row += 2
+        self.voltage_edit.setMaxLength(MAX_SWEEP_POINTS * 32)
+        points_form = QWidget()
+        points_layout = QVBoxLayout(points_form)
+        points_layout.setContentsMargins(0, 0, 0, 0)
+        points_layout.addWidget(self.voltage_edit)
+        points_layout.addStretch(1)
+        self.sweep_stack.addWidget(points_form)
+        grid.addWidget(self.sweep_stack, row, 0, 1, 4)
+        row += 1
+        self.sweep_preview = QLabel("")
+        self.sweep_preview.setWordWrap(True)
+        grid.addWidget(self.sweep_preview, row, 0, 1, 4)
+        row += 1
 
         grid.addWidget(QLabel("Readings per point"), row, 0)
         self.n_spin = QSpinBox()
@@ -265,6 +305,10 @@ class LaserPowerWindow(QWidget):
         self.stop_btn.clicked.connect(self.stop)
         self.abs_std_none.toggled.connect(
             lambda on: self.abs_std_spin.setEnabled(not on))
+        self.sweep_mode.currentIndexChanged.connect(self._on_sweep_mode_changed)
+        for edit in (self.sweep_start_edit, self.sweep_stop_edit,
+                     self.sweep_step_edit, self.voltage_edit):
+            edit.textChanged.connect(self._update_sweep_preview)
         apply_theme(self)
         self._update_controls()
 
@@ -282,8 +326,16 @@ class LaserPowerWindow(QWidget):
 
         params = self.config.parameters or {}
         sweep = params.get("sweep", {})
-        points = sweep.get("voltage_points_v") or []
-        self.voltage_edit.setText(", ".join(f"{v:g}" for v in points))
+        for key, edit in (("start_v", self.sweep_start_edit),
+                          ("stop_v", self.sweep_stop_edit),
+                          ("step_v", self.sweep_step_edit)):
+            edit.setText(str(sweep.get(key, DEFAULT_PARAMETERS["sweep"][key])))
+        if "voltage_points_v" in sweep:
+            self.voltage_edit.setText(", ".join(str(v) for v in sweep["voltage_points_v"]))
+            self.sweep_mode.setCurrentIndex(1)
+        else:
+            self.sweep_mode.setCurrentIndex(0)
+        self._update_sweep_preview()
         acquisition = params.get("acquisition", {})
         if "valid_readings_per_point" in acquisition:
             self.n_spin.setValue(int(acquisition["valid_readings_per_point"]))
@@ -307,7 +359,19 @@ class LaserPowerWindow(QWidget):
             self.timeout_spin.setValue(float(settling["timeout_s"]))
 
     # ------------------------------------------------------------------
-    def _parse_points(self) -> list[float]:
+    def _sweep_from_form(self) -> dict:
+        if self.sweep_mode.currentIndex() == 0:
+            sweep = {}
+            for key, label, edit in (
+                ("start_v", "Start voltage", self.sweep_start_edit),
+                ("stop_v", "Stop voltage", self.sweep_stop_edit),
+                ("step_v", "Step size", self.sweep_step_edit),
+            ):
+                try:
+                    sweep[key] = float(edit.text().strip())
+                except ValueError as exc:
+                    raise ValueError(f"{label} must be a number.") from exc
+            return sweep
         text = self.voltage_edit.text().strip()
         if not text:
             raise ValueError("Enter at least one voltage point.")
@@ -322,7 +386,36 @@ class LaserPowerWindow(QWidget):
                 raise ValueError(f"{chunk!r} is not a number.") from exc
         if not points:
             raise ValueError("Enter at least one voltage point.")
-        return points
+        return {"voltage_points_v": points}
+
+    def _parse_points(self) -> list[float]:
+        return voltage_points_from(self._sweep_from_form())
+
+    def _on_sweep_mode_changed(self, index: int) -> None:
+        self.sweep_stack.setCurrentIndex(index)
+        if index == 1 and not self.voltage_edit.text().strip():
+            try:
+                points = voltage_points_from({
+                    "start_v": float(self.sweep_start_edit.text()),
+                    "stop_v": float(self.sweep_stop_edit.text()),
+                    "step_v": float(self.sweep_step_edit.text()),
+                })
+            except ValueError:
+                pass
+            else:
+                self.voltage_edit.setText(", ".join(str(v) for v in points))
+        self._update_sweep_preview()
+
+    def _update_sweep_preview(self, *_args) -> None:
+        try:
+            points = self._parse_points()
+        except ValueError as exc:
+            self.sweep_preview.setText(str(exc))
+            return
+        text = f"{len(points):,} point(s) · {points[0]:g} → {points[-1]:g} V"
+        if self.sweep_mode.currentIndex() == 0:
+            text += "\nStop included; the final step may be shorter."
+        self.sweep_preview.setText(text)
 
     def _collect_parameters(self) -> dict:
         """把表单里的值合并回**导入的配置**，不凭空重写没编辑的字段。
@@ -333,13 +426,14 @@ class LaserPowerWindow(QWidget):
         """
         import copy
 
-        points = self._parse_points()
-        for value in points:
-            if value != value or value in (float("inf"), float("-inf")):
-                raise ValueError(f"Voltage point {value!r} is not finite.")
+        sweep_values = self._sweep_from_form()
+        voltage_points_from(sweep_values)
 
         merged = copy.deepcopy(self.config.parameters or {})
-        merged.setdefault("sweep", {})["voltage_points_v"] = points
+        sweep = merged.setdefault("sweep", {})
+        for key in ("voltage_points_v", "start_v", "stop_v", "step_v"):
+            sweep.pop(key, None)
+        sweep.update(sweep_values)
         settling = merged.setdefault("settling", {})
         settling["window_readings"] = int(self.window_spin.value())
         settling["relative_std_tolerance"] = float(self.std_spin.value())
@@ -540,10 +634,11 @@ class LaserPowerWindow(QWidget):
             params = self._collect_parameters()
             experiment = ex.get_type(self.config.experiment_type)
             experiment.validate_parameters(params)
+            plan = sweep_from(params)
         except (ValueError, ex.RegistryError) as exc:
             QMessageBox.warning(self, "Invalid parameters", str(exc))
             return
-        points = params["sweep"]["voltage_points_v"]
+        points = plan.voltages
         problem = self._range_problem(daq, points)
         if problem is not None:
             QMessageBox.warning(self, "Voltage out of range", problem)
@@ -586,7 +681,7 @@ class LaserPowerWindow(QWidget):
 
         runner = LaserPowerRunner(
             daq=daq, meter=meter, writer=self._writer,
-            plan=sweep_from(params), stability=stability_from(params),
+            plan=plan, stability=stability_from(params),
             on_reading=lambda r, v, ph: self._bridge.reading.emit(r, v, ph),
             on_point=lambda p: self._bridge.point.emit(p),
             on_status=lambda m: self._bridge.status.emit(m),
@@ -780,7 +875,9 @@ class LaserPowerWindow(QWidget):
         self.pause_btn.setEnabled(running)
         # 运行中锁定参数与设备：执行器用的是 Start 时的快照，
         # 现在改值不会生效；断开还会打断正在进行的采集。
-        for widget in (self.voltage_edit, self.n_spin, self.interval_spin,
+        for widget in (self.sweep_mode, self.sweep_start_edit,
+                       self.sweep_stop_edit, self.sweep_step_edit,
+                       self.voltage_edit, self.n_spin, self.interval_spin,
                        self.window_spin, self.std_spin, self.abs_std_spin,
                        self.abs_std_none, self.timeout_spin, self.monitor_cb,
                        self.channel_edit):
