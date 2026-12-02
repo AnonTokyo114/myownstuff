@@ -23,13 +23,13 @@ from typing import Any, TextIO
 #: raw.csv 的列。阶段用来区分"稳定判断"和"正式采样"的读数，
 #: 两者不能混进同一个平均值。
 RAW_HEADER = [
-    "timestamp_iso", "elapsed_s", "point_index", "voltage_v",
-    "power_w", "phase", "status",
+    "timestamp_iso", "elapsed_s", "point_index", "attempt", "voltage_v",
+    "power_w", "phase", "status", "included_in_summary",
 ]
 
 #: summary.csv 的列
 SUMMARY_HEADER = [
-    "point_index", "voltage_v", "mean_power_w", "sd_power_w",
+    "point_index", "attempt", "voltage_v", "mean_power_w", "sd_power_w",
     "valid_n", "status", "duration_s",
 ]
 
@@ -135,28 +135,38 @@ class ResultWriter:
 
     # ------------------------------------------------------------------
     def raw(self, *, point: int, voltage: float, power: float,
-            phase: str, status: str = "ok") -> None:
-        """一条原始读数。``phase`` 是 ``stability`` 或 ``acquisition``。"""
+            phase: str, status: str = "ok", attempt: int = 0,
+            included: bool = True) -> None:
+        """一条原始读数。
+
+        ``phase`` 是 ``stability`` 或 ``acquisition``。``attempt`` 是这一点
+        的第几次尝试（暂停后重测会递增）；``included`` 表示这条读数是否
+        参与了最终汇总 —— 中止批次的数据要保留，但不能被当成汇总依据。
+        """
         if self._raw_writer is None:
             return
         self._raw_writer.writerow([
             time.strftime("%Y-%m-%dT%H:%M:%S"),
             f"{self.elapsed():.3f}",
             point,
+            attempt,
             f"{voltage:.9g}",
             f"{power:.12g}",
             phase,
             status,
+            "yes" if included else "no",
         ])
         self._raw_file.flush()
 
     def summary(self, *, point: int, voltage: float, mean: float,
-                sd: float, n: int, status: str, duration: float) -> None:
+                sd: float, n: int, status: str, duration: float,
+                attempt: int = 0) -> None:
         """一个点的汇总。写完立即 flush —— 这就是"每点落盘"。"""
         if self._summary_writer is None:
             return
         self._summary_writer.writerow([
             point,
+            attempt,
             f"{voltage:.9g}",
             f"{mean:.12g}",
             f"{sd:.12g}",

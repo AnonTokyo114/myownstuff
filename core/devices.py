@@ -20,6 +20,7 @@ from typing import Callable
 
 from core import filterwheel as fw_mod
 from core import nidaq as nidaq_mod
+from core import pm100d as pm_mod
 from core import stage as stage_mod
 from core.transport import Transport
 

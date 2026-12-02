@@ -292,8 +292,16 @@ class LaserPowerRunner:
                 return result
             except _Paused:
                 restarts += 1
-                self._zero_after_pause()
-                self._status(f"已暂停：第 {index} 点未完成，已归零")
+                zeroed = self._zero_after_pause()
+                if zeroed is True:
+                    self._status(f"已暂停：第 {index} 点未完成，已归零")
+                elif zeroed is False:
+                    # 归零失败：状态是 UNKNOWN，不能宣布"已归零"
+                    self._status(
+                        f"已暂停：第 {index} 点未完成；归零失败，"
+                        f"输出状态未知")
+                else:
+                    self._status(f"已暂停：第 {index} 点未完成")
                 self._wait_for_resume()
                 if self.cancel.is_set():
                     return PointResult(index, voltage, 0.0, 0.0, 0,
@@ -493,26 +501,33 @@ class LaserPowerRunner:
             time.sleep(_CONTROL_POLL_S)
 
     # ------------------------------------------------------------------
-    def _zero_after_pause(self) -> None:
-        """暂停时归零；失败只记录，不能让暂停本身失去意义。"""
+    def _zero_after_pause(self) -> bool | None:
+        """暂停时归零。
+
+        返回 ``True`` 表示确认写入 0 V，``False`` 表示归零失败（状态未知），
+        ``None`` 表示没有 DAQ 或结果不可判定。调用者必须据此决定文案 ——
+        先报"失败"再报"已归零"是自相矛盾的。
+        """
         if self.daq is None:
-            return
+            return None
         try:
             result = self.daq.stop()
         except Exception as exc:                     # noqa: BLE001
             self._status(f"暂停归零失败（状态未知）：{exc}")
             if self.writer is not None:
                 self.writer.log(f"pause zero failed: {exc}")
-            return
+            return False
         zeroed = getattr(result, "zeroed", None)
         if zeroed is True:
             if self.writer is not None:
                 self.writer.log("zeroed on pause")
-        elif zeroed is False:
+            return True
+        if zeroed is False:
             if self.writer is not None:
                 self.writer.log(
                     f"pause zero failed: {getattr(result, 'error', None)}")
-            self._status("暂停归零失败，输出状态未知")
+            return False
+        return None
 
     def _zero_and_report(self) -> None:
         """收尾：归零并如实记录成功或 UNKNOWN。"""

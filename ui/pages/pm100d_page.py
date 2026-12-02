@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QTime, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -188,14 +188,19 @@ class Pm100dPage(QWidget):
 
     def _on_connected(self, device) -> None:
         self._session += 1
+        # 新会话必须从干净状态开始：上一轮在途的读任务会被会话守卫
+        # 丢弃，它们的 _busy=False 永远不会执行。
+        self._busy = False
         self._log(f"已连接：{device.describe()}")
         self.status_label.setText(device.describe())
-        # 把设备当前设置读回界面（能力不足时保持默认值）
-        self._pull_settings(device)
         self._update_controls()
+        # 设置读回可能阻塞（每条都是 SCPI 往返）：放到后台串行读一次，
+        # 回来再套到控件上。不能为了快就把同一条仪器的查询并发出去。
+        self._pull_settings(device)
 
     def _on_disconnected(self) -> None:
         self._session += 1
+        self._busy = False
         self._stop_timer()
         self._reading = False
         self._latest, self._unit = "---", "W"
@@ -208,29 +213,60 @@ class Pm100dPage(QWidget):
         self.status_label.setText(f"连接失败：{message}")
 
     def _pull_settings(self, device) -> None:
-        """把仪器当前设置读回控件；任何一项失败都不影响其它项。"""
-        for getter, widget in (
-            (getattr(device, "wavelength_nm", None), self.wl_spin),
-            (getattr(device, "average_count", None), self.avg_spin),
-            (getattr(device, "auto_range", None), self.auto_cb),
-            (getattr(device, "low_bandwidth", None), self.lowbw_cb),
-        ):
-            if not callable(getter):
-                continue
-            try:
-                value = getter()
-            except Exception:                        # noqa: BLE001
-                continue
-            widget.blockSignals(True)
-            try:
-                if isinstance(widget, QCheckBox):
-                    widget.setChecked(bool(value))
-                elif isinstance(widget, QSpinBox):
-                    widget.setValue(int(value))
-                else:
-                    widget.setValue(float(value))
-            finally:
-                widget.blockSignals(False)
+        """在后台串行读一次设置快照，回到主线程再套到控件上。
+
+        四条 getter 都是 SCPI 往返；在主线程直接读会让界面停住，
+        真机的超时可能远大于模拟值。
+        """
+        getters = (
+            ("wavelength_nm", getattr(device, "wavelength_nm", None)),
+            ("average_count", getattr(device, "average_count", None)),
+            ("auto_range", getattr(device, "auto_range", None)),
+            ("low_bandwidth", getattr(device, "low_bandwidth", None)),
+        )
+
+        def snapshot() -> dict:
+            out = {}
+            for name, getter in getters:
+                if not callable(getter):
+                    continue
+                try:
+                    out[name] = getter()
+                except Exception:                    # noqa: BLE001
+                    continue          # 单项失败不影响其它项
+            return out
+
+        def on_done(values) -> None:
+            self._busy = False
+            pairs = (
+                ("wavelength_nm", self.wl_spin),
+                ("average_count", self.avg_spin),
+                ("auto_range", self.auto_cb),
+                ("low_bandwidth", self.lowbw_cb),
+            )
+            for name, widget in pairs:
+                if name not in values:
+                    continue
+                widget.blockSignals(True)
+                try:
+                    if isinstance(widget, QCheckBox):
+                        widget.setChecked(bool(values[name]))
+                    elif isinstance(widget, QSpinBox):
+                        widget.setValue(int(values[name]))
+                    else:
+                        widget.setValue(float(values[name]))
+                finally:
+                    widget.blockSignals(False)
+            self._update_controls()
+
+        def on_failed(message: str) -> None:
+            self._busy = False
+            self._log(f"读取仪器设置失败：{message}")
+            self._update_controls()
+
+        self._busy = True
+        self._update_controls()
+        self._tasks.submit(snapshot, on_done=on_done, on_failed=on_failed)
 
     # ------------------------------------------------------------------
     def start_reading(self) -> None:
@@ -265,6 +301,9 @@ class Pm100dPage(QWidget):
             self.stop_reading()
             return
         self._busy = True
+        # 立刻锁住设置控件：读任务在途时勾选/改值不会真的写进仪器，
+        # 界面必须先反映出"现在不能改"。
+        self._update_controls()
 
         def on_done(reading) -> None:
             self._busy = False
@@ -280,7 +319,7 @@ class Pm100dPage(QWidget):
                     f"读数无效：{reading.error or '未知原因'}")
                 self._log(f"读数无效：{reading.error}")
             self.updated_label.setText(
-                "updated " + Qt.formatTime(Qt.currentTime(), "hh:mm:ss"))
+                "updated " + QTime.currentTime().toString("hh:mm:ss"))
             self._update_controls()
 
         def on_failed(message: str) -> None:
@@ -398,8 +437,14 @@ class Pm100dPage(QWidget):
         """页面关闭时停读数、断开设备。"""
         self._session += 1
         self._reading = False
+        self._busy = False
         self._stop_timer()
         try:
             self.selector.force_disconnect()
         except Exception:                            # noqa: BLE001
             pass
+
+    def closeEvent(self, event) -> None:      # noqa: N802
+        """独立窗口关闭时也要走收尾 —— 否则定时器还在跑、设备还连着。"""
+        self.cleanup()
+        super().closeEvent(event)

@@ -264,11 +264,11 @@ class RunnerTests(unittest.TestCase):
         results, directory, _, _ = self._run(fast_params([1.0], n=6))
         lines = (directory / "raw.csv").read_text(encoding="utf-8").splitlines()
         self.assertEqual(lines[0].split(","), RAW_HEADER)
-        phases = {line.split(",")[5] for line in lines[1:] if line}
+        phases = {line.split(",")[6] for line in lines[1:] if line}
         self.assertIn("stability", phases)
         self.assertIn("acquisition", phases)
         acquisition = [line for line in lines[1:]
-                       if line and line.split(",")[5] == "acquisition"]
+                       if line and line.split(",")[6] == "acquisition"]
         self.assertEqual(len(acquisition), 6)
 
     def test_cancel_stops_before_next_point(self):
@@ -501,7 +501,7 @@ class ReviewRegressionTests(unittest.TestCase):
 
         rows = [line for line in
                 (actual / "raw.csv").read_text(encoding="utf-8").splitlines()[1:]
-                if line and line.split(",")[5] == "stability"]
+                if line and line.split(",")[6] == "stability"]
         self.assertGreaterEqual(len(rows), 2)
         elapsed = [float(line.split(",")[1]) for line in rows]
         gaps = [b - a for a, b in zip(elapsed, elapsed[1:])]

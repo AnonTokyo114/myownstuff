@@ -2171,6 +2171,15 @@ def _make_placeholder_fw(transport: Transport, **options):
     return fw_mod.PlaceholderFilterWheel(transport, **options)
 
 
+def _make_pm100d(transport: Transport, **options):
+    # connect() 由页面触发，这里只建对象
+    return pm_mod.Pm100dMeter(transport, **options)
+
+
+def _make_placeholder_pm(transport: Transport, **options):
+    return pm_mod.PlaceholderPowerMeter(**options)
+
+
 def _make_nidaq(transport: Transport, **options):
     return NIDaqDevice(transport, **options)
 
@@ -2261,6 +2270,26 @@ def find_spec(kind: str, key: str) -> DeviceSpec | None:
         if spec.key == key:
             return spec
     return None
+
+
+#: PM100D 功率计：VISA 资源；无硬件时用 Placeholder
+DEVICES["pm100d"] = [
+    DeviceSpec(
+        key="thorlabs_pm100d",
+        name="Thorlabs PM100D",
+        transports=("gpib",),
+        description="Optical power meter over VISA (USB or GPIB)."
+                    " Needs pyvisa and the NI-VISA runtime.",
+        factory=_make_pm100d,
+    ),
+    DeviceSpec(
+        key="placeholder",
+        name="Placeholder device",
+        transports=("gpib",),
+        description="No hardware. Lets you try the readout flow safely.",
+        factory=_make_placeholder_pm,
+    ),
+]
 
 
 # ====================================================================
@@ -2884,7 +2913,7 @@ log = logging.getLogger("device_selector")
 TRANSPORT_LABELS = {
     "serial": "Serial (COM)",
     "lan": "LAN (TCP/IP)",
-    "gpib": "GPIB / VISA",
+    "gpib": "VISA (USB / GPIB)",
     "local": "Local board (NI-DAQmx)",
 }
 
@@ -2903,7 +2932,7 @@ class ConnectionDialog(QDialog):
     DEFAULT_CONFIGS = {
         "serial": {"port": "COM6", "baudrate": 115200},
         "lan": {"host": "192.168.1.100", "port": 5025},
-        "gpib": {"address": "GPIB0::12::INSTR"},
+        "gpib": {"address": "USB0::0x1313::0x8078::PM003667::0::INSTR"},
         "local": {"resource": "Dev1"},
     }
 
@@ -3060,7 +3089,7 @@ class ConnectionDialog(QDialog):
         self.visa_box.setEditable(True)
         self.visa_box.setMinimumWidth(210)
         self.visa_box.addItem(
-            str(self._configs["gpib"].get("address", "GPIB0::12::INSTR")))
+            str(self._configs["gpib"].get("address", "USB0::0x1313::0x8078::PM003667::0::INSTR")))
         row.addWidget(self.visa_box)
 
         self.visa_list_btn = QPushButton("List")
@@ -3179,7 +3208,7 @@ class ConnectionDialog(QDialog):
                 self.visa_box.addItem(r)
         else:
             self.visa_box.addItem(
-                str(self._configs["gpib"].get("address", "GPIB0::12::INSTR")))
+                str(self._configs["gpib"].get("address", "USB0::0x1313::0x8078::PM003667::0::INSTR")))
         if current:
             self.visa_box.setCurrentText(current)
         self.visa_box.blockSignals(False)
@@ -3456,7 +3485,7 @@ class DeviceSelector(QFrame):
     DEFAULT_CONFIGS = {
         "serial": {"port": "COM6", "baudrate": 115200},
         "lan": {"host": "192.168.1.100", "port": 5025},
-        "gpib": {"address": "GPIB0::12::INSTR"},
+        "gpib": {"address": "USB0::0x1313::0x8078::PM003667::0::INSTR"},
         "local": {"resource": "Dev1"},
     }
 
