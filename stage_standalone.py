@@ -2656,12 +2656,28 @@ class _Worker(QRunnable):
         self.setAutoDelete(False)
 
     def run(self) -> None:
+        """执行 fn 并发出结果。
+
+        ``signals`` 必须先取成局部变量。完成回调在主线程里把 worker 从
+        _ACTIVE 移除，之后 ``worker -> signals -> _done -> worker`` 就
+        只剩一个孤立环；GC 一旦回收它，``_Signals``（QObject）会被销毁，
+        而这一侧可能还在 emit —— 实测是 SIGSEGV：
+
+            Thread  ui/workers.py:27 in run
+            Current Garbage-collecting
+                   tests/test_stage_page.py:70 in pump
+
+        局部引用保证 emit 期间信号对象一定活着，与主线程何时回收这个环无关。
+        """
+        signals = self.signals
         try:
-            self.signals.done.emit(self._fn())
+            result = self._fn()
         except Exception as exc:                     # noqa: BLE001
             msg = (str(exc) if isinstance(exc, ValueError)
                    else f"{type(exc).__name__}: {exc}")
-            self.signals.error.emit(msg)
+            signals.error.emit(msg)
+            return
+        signals.done.emit(result)
 
 
 #: 持有运行中的 worker，避免被回收；完成后移除
@@ -2674,7 +2690,22 @@ def run_async(fn, on_done, on_error) -> None:
     _ACTIVE.add(worker)
 
     def _finish() -> None:
+        """任务结束：从 _ACTIVE 移除，并**断开信号连接**。
+
+        只 discard 是不够的 —— ``worker -> signals -> _done -> worker``
+        会留下一个孤立环，GC 回收它时销毁 ``_Signals``（QObject），
+        而 Qt 的连接表里还有指向它的条目。之后的任何事件处理都可能崩在
+        随机位置（实测是一次 GC + 一个工作线程帧）。
+
+        断开连接既打断了环，也让 Qt 先注销连接，再让对象被回收。
+        """
         _ACTIVE.discard(worker)
+        for signal, slot in ((worker.signals.done, _done),
+                            (worker.signals.error, _error)):
+            try:
+                signal.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass          # 已经断开或对象已失效
 
     def _done(result) -> None:
         _finish()
