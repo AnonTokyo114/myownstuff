@@ -24,7 +24,7 @@ from typing import Any, TextIO
 #: 两者不能混进同一个平均值。
 RAW_HEADER = [
     "timestamp_iso", "elapsed_s", "point_index", "attempt", "voltage_v",
-    "power_w", "phase", "status", "included_in_summary",
+    "power_w", "phase", "status",
 ]
 
 #: summary.csv 的列
@@ -135,13 +135,16 @@ class ResultWriter:
 
     # ------------------------------------------------------------------
     def raw(self, *, point: int, voltage: float, power: float,
-            phase: str, status: str = "ok", attempt: int = 0,
-            included: bool = True) -> None:
+            phase: str, status: str = "ok", attempt: int = 0) -> None:
         """一条原始读数。
 
-        ``phase`` 是 ``stability`` 或 ``acquisition``。``attempt`` 是这一点
-        的第几次尝试（暂停后重测会递增）；``included`` 表示这条读数是否
-        参与了最终汇总 —— 中止批次的数据要保留，但不能被当成汇总依据。
+        ``phase`` 是 ``stability`` 或 ``acquisition``；``attempt`` 是这一点
+        的第几次尝试（暂停后重测会递增）。
+
+        **没有** included_in_summary 列：一条读数是否参与最终汇总，要拿
+        summary.csv 里同 (point_index, attempt) 的行来判断。边采边写时
+        无法预知这批数据之后会不会被暂停作废，当场写一个猜测的布尔值
+        只会误导读取方。
         """
         if self._raw_writer is None:
             return
@@ -154,7 +157,6 @@ class ResultWriter:
             f"{power:.12g}",
             phase,
             status,
-            "yes" if included else "no",
         ])
         self._raw_file.flush()
 

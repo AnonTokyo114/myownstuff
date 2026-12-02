@@ -233,7 +233,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].status, "failed")
         self.assertEqual(results[0].valid_n, 0)
-        self.assertIn("写电压失败", results[0].message)
+        self.assertIn("failed to write voltage", results[0].message)
 
     def test_invalid_readings_are_not_zero(self):
         """过载读数不能当 0 W 进平均值。"""
@@ -335,7 +335,7 @@ class RunnerTests(unittest.TestCase):
         runner.run()
         actual = writer.paths.directory
         writer.close()
-        self.assertTrue(any("未知" in m for m in messages))
+        self.assertTrue(any("UNKNOWN" in m for m in messages))
         events = (actual / "events.log").read_text(encoding="utf-8")
         self.assertIn("zero on exit failed", events)
 

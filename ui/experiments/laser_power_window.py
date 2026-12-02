@@ -7,11 +7,12 @@
 
 执行器 ``LaserPowerRunner`` 在后台线程里跑；它不碰 Qt，只通过回调报告，
 回调经 Qt 信号排队回主线程 —— 界面在实验期间保持响应。
+
+界面文本一律英文；注释和 docstring 保持中文。
 """
 
 from __future__ import annotations
 
-import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, Signal
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -61,6 +63,7 @@ class LaserPowerWindow(QWidget):
         self._writer: ResultWriter | None = None
         self._rows: list[dict] = []
         self._cancelled = False
+        #: 本次运行的归零结果；每次 Start 重置
         self._exit_zero_state: str | None = None
         self._wavelength_nm: float | None = None
         self._bridge = _Bridge()
@@ -95,7 +98,7 @@ class LaserPowerWindow(QWidget):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # ---- 左侧 ----
+        # ---- 左侧：整体可滚动，参数多时不会被压扁 ----
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
@@ -115,7 +118,7 @@ class LaserPowerWindow(QWidget):
         grid = QGridLayout(params)
         grid.setContentsMargins(12, 10, 12, 10)
         grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(5)
+        grid.setVerticalSpacing(6)
 
         row = 0
         grid.addWidget(QLabel("Voltage points (V)"), row, 0, 1, 3)
@@ -156,12 +159,17 @@ class LaserPowerWindow(QWidget):
         grid.addWidget(self.std_spin, row, 1)
         row += 1
 
-        grid.addWidget(QLabel("Absolute std"), row, 0)
+        grid.addWidget(QLabel("Abs. std floor"), row, 0)
         self.abs_std_spin = QDoubleSpinBox()
         self.abs_std_spin.setRange(0.0, 1.0)
         self.abs_std_spin.setDecimals(9)
         grid.addWidget(self.abs_std_spin, row, 1)
         grid.addWidget(QLabel("W"), row, 2)
+        self.abs_std_none = QCheckBox("unset")
+        self.abs_std_none.setToolTip(
+            "When checked, the absolute floor is cleared (null) and only the "
+            "relative tolerance applies.")
+        grid.addWidget(self.abs_std_none, row, 3)
         row += 1
 
         grid.addWidget(QLabel("Timeout"), row, 0)
@@ -180,11 +188,10 @@ class LaserPowerWindow(QWidget):
 
         self.monitor_cb = QCheckBox("Check stability during sampling")
         self.monitor_cb.setChecked(True)
-        grid.addWidget(self.monitor_cb, row, 0, 1, 3)
+        grid.addWidget(self.monitor_cb, row, 0, 1, 4)
         row += 1
 
         left_layout.addWidget(params)
-        left_layout.addStretch(1)
 
         buttons = QHBoxLayout()
         self.start_btn = QPushButton("Start")
@@ -200,8 +207,16 @@ class LaserPowerWindow(QWidget):
         buttons.addWidget(self.stop_btn)
         buttons.addStretch(1)
         left_layout.addLayout(buttons)
+        left_layout.addStretch(1)
 
-        splitter.addWidget(left)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setWidget(left)
+        scroll.setMinimumWidth(430)
+        splitter.addWidget(scroll)
 
         # ---- 右侧 ----
         right = QWidget()
@@ -235,12 +250,16 @@ class LaserPowerWindow(QWidget):
         right_layout.addWidget(self.log, 1)
 
         splitter.addWidget(right)
-        splitter.setSizes([420, 700])
+        splitter.setSizes([440, 700])
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
         outer.addWidget(splitter, 1)
 
         self.start_btn.clicked.connect(self.start)
         self.pause_btn.clicked.connect(self.toggle_pause)
         self.stop_btn.clicked.connect(self.stop)
+        self.abs_std_none.toggled.connect(
+            lambda on: self.abs_std_spin.setEnabled(not on))
         apply_theme(self)
         self._update_controls()
 
@@ -255,6 +274,7 @@ class LaserPowerWindow(QWidget):
         meter_binding = instruments.get("power_meter") or {}
         if meter_binding.get("wavelength_nm") is not None:
             self._wavelength_nm = float(meter_binding["wavelength_nm"])
+
         params = self.config.parameters or {}
         sweep = params.get("sweep", {})
         points = sweep.get("voltage_points_v") or []
@@ -273,9 +293,11 @@ class LaserPowerWindow(QWidget):
             self.window_spin.setValue(int(settling["window_readings"]))
         if "relative_std_tolerance" in settling:
             self.std_spin.setValue(float(settling["relative_std_tolerance"]))
-        if settling.get("absolute_std_tolerance_w") is not None:
-            self.abs_std_spin.setValue(
-                float(settling["absolute_std_tolerance_w"]))
+        absolute = settling.get("absolute_std_tolerance_w")
+        if absolute is None:
+            self.abs_std_none.setChecked(True)
+        else:
+            self.abs_std_spin.setValue(float(absolute))
         if "timeout_s" in settling:
             self.timeout_spin.setValue(float(settling["timeout_s"]))
 
@@ -283,7 +305,7 @@ class LaserPowerWindow(QWidget):
     def _parse_points(self) -> list[float]:
         text = self.voltage_edit.text().strip()
         if not text:
-            raise ValueError("请填至少一个电压点。")
+            raise ValueError("Enter at least one voltage point.")
         points = []
         for chunk in text.replace(";", ",").split(","):
             chunk = chunk.strip()
@@ -292,9 +314,9 @@ class LaserPowerWindow(QWidget):
             try:
                 points.append(float(chunk))
             except ValueError as exc:
-                raise ValueError(f"{chunk!r} 不是数字。") from exc
+                raise ValueError(f"{chunk!r} is not a number.") from exc
         if not points:
-            raise ValueError("请填至少一个电压点。")
+            raise ValueError("Enter at least one voltage point.")
         return points
 
     def _collect_parameters(self) -> dict:
@@ -309,14 +331,18 @@ class LaserPowerWindow(QWidget):
         points = self._parse_points()
         for value in points:
             if value != value or value in (float("inf"), float("-inf")):
-                raise ValueError(f"电压点 {value!r} 不是有限数。")
+                raise ValueError(f"Voltage point {value!r} is not finite.")
 
         merged = copy.deepcopy(self.config.parameters or {})
         merged.setdefault("sweep", {})["voltage_points_v"] = points
         settling = merged.setdefault("settling", {})
         settling["window_readings"] = int(self.window_spin.value())
         settling["relative_std_tolerance"] = float(self.std_spin.value())
-        if self.abs_std_spin.value() > 0:
+        # 绝对容差：勾了 unset 就写成 null，否则写表单值。
+        # 0 是**合法值**（表示没有底限），不能被当成"没填"而沿用旧值。
+        if self.abs_std_none.isChecked():
+            settling["absolute_std_tolerance_w"] = None
+        else:
             settling["absolute_std_tolerance_w"] = float(
                 self.abs_std_spin.value())
         settling["timeout_s"] = float(self.timeout_spin.value())
@@ -336,22 +362,34 @@ class LaserPowerWindow(QWidget):
         """模式标记必须和设备实际类型一致。
 
         placeholder 只是界面上的一个字，不代表没有连真机 —— 反过来也一样。
-        真实驱动不能被"模拟模式"悄悄调用。
+        真实驱动不能被"模拟模式"悄悄调用，模拟读数也不能被记成硬件结果。
+        两个角色都要查，不能只看 DAQ。
         """
         from core.nidaq import PlaceholderDaq
         from core.pm100d import PlaceholderPowerMeter
 
-        simulated = (isinstance(daq, PlaceholderDaq)
-                     and isinstance(meter, PlaceholderPowerMeter))
-        hardware_daq = not isinstance(daq, PlaceholderDaq)
-        if self.config.mode == "placeholder" and not simulated:
-            return ("This run is marked placeholder, but at least one "
-                    "selector is bound to a real device. Switch the mode "
-                    "or select the placeholder device.")
-        if self.config.mode == "hardware" and not hardware_daq:
-            return ("This run is marked hardware, but the DAQ is the "
-                    "placeholder device. Select the real board or switch "
-                    "to placeholder mode.")
+        daq_simulated = isinstance(daq, PlaceholderDaq)
+        meter_simulated = isinstance(meter, PlaceholderPowerMeter)
+
+        if self.config.mode == "placeholder":
+            if not (daq_simulated and meter_simulated):
+                return ("This run is marked placeholder, but at least one "
+                        "selector is bound to a real device. Switch the mode "
+                        "to hardware, or select the placeholder device.")
+            return None
+
+        # hardware 模式：两个角色都必须是真实驱动
+        simulated = []
+        if daq_simulated:
+            simulated.append("DAQ")
+        if meter_simulated:
+            simulated.append("power meter")
+        if simulated:
+            return ("This run is marked hardware, but "
+                    + " and ".join(simulated)
+                    + " is the placeholder device. A mixed run cannot be "
+                      "saved as a hardware measurement — select the real "
+                      "instrument or switch the mode to placeholder.")
         return None
 
     def _range_problem(self, daq, points: list[float]) -> str | None:
@@ -366,8 +404,9 @@ class LaserPowerWindow(QWidget):
             return None
         bad = [v for v in points if not (low <= v <= high)]
         if bad:
-            return (f"这些电压点超出该 AO 通道的范围 "
-                    f"[{low:g}, {high:g}] V：{bad}。请修改后再开始。")
+            return (f"These points are outside the AO channel range "
+                    f"[{low:g}, {high:g}] V: {bad}. Adjust them and start "
+                    f"again.")
         return None
 
     def _confirm_laser_safety(self, daq, points: list[float]) -> bool:
@@ -387,7 +426,8 @@ class LaserPowerWindow(QWidget):
                 _Box.StandardButton.Yes | _Box.StandardButton.No,
                 _Box.StandardButton.No)
             if answer != _Box.StandardButton.Yes:
-                self.log.append(f"输出 {voltage:g} V 被用户取消")
+                self.log.append(
+                    f"Output of {voltage:g} V was cancelled by the user")
                 return False
             acknowledge = getattr(daq, "acknowledge_warning", None)
             if callable(acknowledge):
@@ -395,6 +435,55 @@ class LaserPowerWindow(QWidget):
             break          # 一次确认覆盖本次会话
         return True
 
+    # ------------------------------------------------------------------
+    def _prepare_instruments(self, daq, meter) -> str | None:
+        """把确认过的通道和波长真正下发；返回错误文本或 None。
+
+        这些是 SCPI / 驱动往返，可能阻塞：由调用方决定放在哪里执行。
+        """
+        channel = self.channel_edit.text().strip()
+        if channel:
+            switch = getattr(daq, "switch_channel", None)
+            if callable(switch) and getattr(daq, "channel", None) != channel:
+                try:
+                    switch(channel)
+                except Exception as exc:             # noqa: BLE001
+                    return str(exc)
+        wavelength = self._wavelength_nm
+        if wavelength is not None:
+            setter = getattr(meter, "set_wavelength_nm", None)
+            if callable(setter):
+                try:
+                    setter(wavelength)
+                except Exception as exc:             # noqa: BLE001
+                    return str(exc)
+        return None
+
+    def _effective_instruments(self, daq, meter) -> dict:
+        """本次运行**实际**使用的绑定，写进 config.json。"""
+        instruments = dict(self.config.instruments or {})
+        daq_binding = dict(instruments.get("daq") or {})
+        channel = self.channel_edit.text().strip()
+        if channel:
+            daq_binding["channel"] = channel
+        actual_channel = getattr(daq, "channel", None)
+        if actual_channel:
+            daq_binding["channel"] = str(actual_channel)
+        instruments["daq"] = daq_binding
+
+        meter_binding = dict(instruments.get("power_meter") or {})
+        if self._wavelength_nm is not None:
+            meter_binding["wavelength_nm"] = float(self._wavelength_nm)
+        getter = getattr(meter, "wavelength_nm", None)
+        if callable(getter):
+            try:
+                meter_binding["wavelength_nm"] = float(getter())
+            except Exception:                        # noqa: BLE001
+                pass
+        instruments["power_meter"] = meter_binding
+        return instruments
+
+    # ------------------------------------------------------------------
     def start(self) -> None:
         if self._runner is not None:
             return
@@ -403,7 +492,7 @@ class LaserPowerWindow(QWidget):
         if daq is None or meter is None:
             QMessageBox.information(
                 self, "Not ready",
-                "先在这两个 selector 里连接 DAQ 和功率计。")
+                "Connect both the DAQ and the power meter first.")
             return
         problem = self._mode_problem(daq, meter)
         if problem is not None:
@@ -424,42 +513,28 @@ class LaserPowerWindow(QWidget):
         if not self._confirm_laser_safety(daq, points):
             return
 
-        # 把**确认过的**通道和波长真正下发，而不是只留在表单里
-        channel = self.channel_edit.text().strip()
-        if channel:
-            switch = getattr(daq, "switch_channel", None)
-            if callable(switch) and getattr(daq, "channel", None) != channel:
-                try:
-                    switch(channel)
-                except Exception as exc:             # noqa: BLE001
-                    QMessageBox.warning(
-                        self, "Cannot use that AO channel", str(exc))
-                    return
-        wavelength = getattr(self, "_wavelength_nm", None)
-        if wavelength is not None:
-            setter = getattr(meter, "set_wavelength_nm", None)
-            if callable(setter):
-                try:
-                    setter(wavelength)
-                except Exception as exc:             # noqa: BLE001
-                    QMessageBox.warning(
-                        self, "Cannot set wavelength", str(exc))
-                    return
+        # 每次运行重置本次状态，避免沿用上一轮
+        self._exit_zero_state = None
+        self._cancelled = False
+        self._rows = []
+        self.table.setRowCount(0)
+        self._redraw()
 
         directory = self.config.results.get("directory") or str(
             Path.home() / "Documents" / "experiments")
         run_config = self.config.to_dict()
         run_config["parameters"] = params
+        run_config["instruments"] = self._effective_instruments(daq, meter)
+        self.config.parameters = params
+        self.config.instruments = run_config["instruments"]
         try:
             self._writer = ResultWriter.open(directory, run_config)
         except Exception as exc:                     # noqa: BLE001
             QMessageBox.critical(self, "Cannot start", str(exc))
             return
 
-        self.config.parameters = params
-        self._rows = []
-        self.table.setRowCount(0)
-        self.log.append(f"结果目录：{self._writer.paths.directory}")
+        self.live_label.setText("Preparing instruments…")
+        self.log.append(f"Results directory: {self._writer.paths.directory}")
 
         runner = LaserPowerRunner(
             daq=daq, meter=meter, writer=self._writer,
@@ -475,6 +550,11 @@ class LaserPowerWindow(QWidget):
 
         def work() -> None:
             try:
+                problem_text = self._prepare_instruments(daq, meter)
+                if problem_text is not None:
+                    self._bridge.finished.emit(
+                        [], f"instrument setup failed: {problem_text}")
+                    return
                 results = runner.run()
                 self._bridge.finished.emit(results, "")
             except Exception as exc:                 # noqa: BLE001
@@ -490,11 +570,11 @@ class LaserPowerWindow(QWidget):
         if runner.pause.is_set():
             runner.pause.clear()
             self.pause_btn.setText("Pause")
-            self._bridge.status.emit("继续")
+            self._bridge.status.emit("Resuming")
         else:
             runner.pause.set()
             self.pause_btn.setText("Resume")
-            self._bridge.status.emit("暂停（归零并等待恢复）")
+            self._bridge.status.emit("Paused (output zeroed, waiting)")
 
     def stop(self) -> None:
         if self._runner is not None:
@@ -502,7 +582,7 @@ class LaserPowerWindow(QWidget):
             self._runner.cancel.set()
             self._runner.pause.clear()
             self.pause_btn.setText("Pause")
-            self._bridge.status.emit("停止中…")
+            self._bridge.status.emit("Stopping…")
 
     # ------------------------------------------------------------------
     def _on_status(self, message: str) -> None:
@@ -517,7 +597,7 @@ class LaserPowerWindow(QWidget):
                 f"{voltage:g} V  ·  {number} {unit}  ·  {phase}")
         else:
             self.live_label.setText(
-                f"{voltage:g} V  ·  读数无效：{reading.error}")
+                f"{voltage:g} V  ·  invalid reading: {reading.error}")
 
     def _on_point(self, result) -> None:
         self._rows.append(result.as_row())
@@ -536,32 +616,36 @@ class LaserPowerWindow(QWidget):
         self._redraw()
 
     def _on_finished(self, results, error: str) -> None:
+        # **先**取本次运行的归零结果，再构建结束状态。
+        # 顺序反了会让显示落后一轮（上一轮失败、这一轮成功却仍报未知）。
+        runner = self._runner
+        if runner is not None:
+            zero_ok = getattr(runner, "exit_zero_ok", None)
+            # True = 确认归零；False / None = 未知（不能宣称已归零）
+            self._exit_zero_state = (
+                None if zero_ok is True else "unknown")
         cancelled = bool(self._cancelled)
         self._cancelled = False
+
         failed = [r for r in results if r.status != "ok"]
         if error:
-            self.log.append(f"实验异常：{error}")
-            self.live_label.setText(f"失败：{error}")
+            self.log.append(f"Run failed: {error}")
+            text = f"Failed: {error}"
         elif cancelled:
-            self.live_label.setText(f"已停止：完成 {len(results)} 个点")
+            text = f"Stopped: {len(results)} point(s) completed"
         elif failed:
-            self.live_label.setText(
-                f"结束：{len(results)} 个点，其中 {len(failed)} 个失败")
+            text = (f"Finished: {len(results)} point(s), "
+                    f"{len(failed)} not ok")
         else:
-            self.live_label.setText(f"完成：{len(results)} 个点")
-        # 归零结果单独保留：它不能被测点数掩盖
+            text = f"Completed: {len(results)} point(s)"
         if self._exit_zero_state == "unknown":
-            self.live_label.setText(
-                self.live_label.text() + " · 输出状态未知（归零失败）")
+            text += " · output state UNKNOWN (zero on exit failed)"
+        self.live_label.setText(text)
+
         if self._writer is not None:
-            self.log.append(f"结果已保存到 {self._writer.paths.directory}")
+            self.log.append(f"Results saved to {self._writer.paths.directory}")
             self._writer.close()
             self._writer = None
-        if self._runner is not None:
-            state = getattr(self._runner, "exit_zero_ok", None)
-            self._exit_zero_state = (
-                None if state is True else ("unknown" if state is False
-                                            else None))
         self._runner = None
         self.pause_btn.setText("Pause")
         self._update_controls()
@@ -602,8 +686,19 @@ class LaserPowerWindow(QWidget):
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid parameters", str(exc))
             return
+        # 另存时把当前绑定也写进去，否则文件无法重建本次实验
+        daq = self.daq_selector.device
+        meter = self.meter_selector.device
+        if daq is not None and meter is not None:
+            self.config.instruments = self._effective_instruments(daq, meter)
+        elif self.channel_edit.text().strip():
+            instruments = dict(self.config.instruments or {})
+            daq_binding = dict(instruments.get("daq") or {})
+            daq_binding["channel"] = self.channel_edit.text().strip()
+            instruments["daq"] = daq_binding
+            self.config.instruments = instruments
         self.config.save(path)
-        self.log.append(f"配置已保存到 {path}")
+        self.log.append(f"Config saved to {path}")
 
     # ------------------------------------------------------------------
     def _update_controls(self) -> None:
@@ -615,7 +710,7 @@ class LaserPowerWindow(QWidget):
         # 现在改值不会生效；断开还会打断正在进行的采集。
         for widget in (self.voltage_edit, self.n_spin, self.interval_spin,
                        self.window_spin, self.std_spin, self.abs_std_spin,
-                       self.timeout_spin, self.monitor_cb,
+                       self.abs_std_none, self.timeout_spin, self.monitor_cb,
                        self.channel_edit):
             widget.setEnabled(not running)
         for selector in (self.daq_selector, self.meter_selector):

@@ -177,9 +177,10 @@ class ExperimentHubPage(QWidget):
             config.validate_parameters(experiment)
         except (ex.ConfigError, ex.RegistryError, ValueError) as exc:
             QMessageBox.warning(self, "Import failed", str(exc))
-            self.status.setText(f"导入失败：{exc}")
+            self.status.setText(f"Import failed: {exc}")
             return
-        self.status.setText(f"已导入 {Path(path).name}（{config.mode}）")
+        self.status.setText(
+            f"Imported {Path(path).name} ({config.mode})")
         self._open_window(config)
 
     def _open_window(self, config) -> None:

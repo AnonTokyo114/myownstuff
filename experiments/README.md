@@ -19,7 +19,7 @@ Wetlab Laser 是第一个已实现的实验（见
 1. 打开主界面的 **Experiment**。
 2. 在列表里选一个实验（目前是 **Wetlab Laser — Power vs Voltage**），
    或者点 **Import experiment file…** 导入一个 `.experiment.json`。
-3. 在打开的窗口里绑定该实验需要的仪器（左侧两个 selector），
+3. 在打开的窗口里绑定该实验需要的仪器（每个角色一个 selector），
    确认 **placeholder / hardware** 标记、参数和结果目录。
 4. 点 **Start**，看右侧的实时读数、曲线和结果表。
 5. 完成后打开结果目录，里面有 `config.json`、`raw.csv`、`summary.csv`、
@@ -62,7 +62,9 @@ Wetlab Laser 是第一个已实现的实验（见
 ### 仪器绑定
 
 每个实验声明自己需要哪些**逻辑角色**（例如"模拟输出"、"功率计"）。
-窗口左侧每个角色一个 selector：
+每个角色在窗口里对应一个 selector。**角色由实验类型声明** ——
+`daq` 和 `power_meter` 只是 Wetlab Laser 用到的两个，
+别的实验可能是 `camera`、`stage`、`counter`。
 
 1. 选型号（真机或 `Placeholder device`）
 2. 点 **Connection** 配连接参数（串口 / 地址 / 资源名）
@@ -185,11 +187,16 @@ register(ExperimentType(
 | 文件 | 内容 |
 |---|---|
 | `config.json` | 实际运行的配置（含界面上的覆盖值） |
-| `raw.csv` | 每条读数：时间、点号、尝试序号、电压、功率、阶段、是否参与汇总 |
+| `raw.csv` | 每条读数：时间、点号、尝试序号、电压、功率、阶段、状态 |
 | `summary.csv` | 每点汇总：点号、尝试序号、电压、均值、SD、有效 N、状态、时长 |
 | `events.log` | 设置变化、写电压、归零结果、错误 |
 
 **边采边写**：每完成一个点就落盘，中途停止仍有可用数据。
 
-`raw.csv` 的 `included_in_summary` 列说明该条读数是否进了最终汇总——
-暂停重测时旧的半批数据会保留，但标成 `no`。
+`raw.csv` **没有** `included_in_summary` 列：边采边写时无法预知这批
+数据之后会不会被暂停作废，当场写一个猜测的布尔值只会误导读取方。
+
+**判断一条读数是否参与汇总**：拿 `summary.csv` 里同
+`(point_index, attempt)` 的行去匹配 `raw.csv` 中 `phase=acquisition`
+的记录。暂停重测时旧的半批数据会保留，但它的 `attempt` 比 summary
+里最终采用的小，因此不会被算进汇总。

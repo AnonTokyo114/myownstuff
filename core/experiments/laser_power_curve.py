@@ -261,11 +261,11 @@ class LaserPowerRunner:
     # ------------------------------------------------------------------
     def run(self) -> list[PointResult]:
         """跑到结束、取消或出错。返回已完成的点。"""
-        self._status(f"开始扫描，共 {len(self.plan.voltages)} 个点")
+        self._status(f"Scanning {len(self.plan.voltages)} point(s)")
         try:
             for index, voltage in enumerate(self.plan.voltages, start=1):
                 if self.cancel.is_set():
-                    self._status("已取消")
+                    self._status("Cancelled")
                     break
                 result = self._run_point_with_pause(index, voltage)
                 self.results.append(result)
@@ -279,7 +279,7 @@ class LaserPowerRunner:
                         duration=result.duration_s,
                         attempt=result.restarts)
                 if result.status not in ("ok",):
-                    self._status(f"第 {index} 点失败：{result.message}")
+                    self._status(f"Point {index} failed: {result.message}")
                     break
         finally:
             self._zero_and_report()
@@ -289,6 +289,9 @@ class LaserPowerRunner:
     def _run_point_with_pause(self, index: int, voltage: float
                               ) -> PointResult:
         """跑一个点；遇到暂停就归零、等恢复、然后**重新开始这一点**。"""
+        # attempt 属于**当前点**：进入新点必须归零，否则上一点的批次号
+        # 会串到这一点，raw 与 summary 对不上。
+        self._attempt = 0
         restarts = 0
         while True:
             try:
@@ -300,20 +303,20 @@ class LaserPowerRunner:
                 self._attempt = restarts
                 zeroed = self._zero_after_pause()
                 if zeroed is True:
-                    self._status(f"已暂停：第 {index} 点未完成，已归零")
+                    self._status(f"Paused: point {index} incomplete, output zeroed")
                 elif zeroed is False:
                     # 归零失败：状态是 UNKNOWN，不能宣布"已归零"
                     self._status(
-                        f"已暂停：第 {index} 点未完成；归零失败，"
-                        f"输出状态未知")
+                        f"Paused: point {index} incomplete; zero on pause "
+                        f"failed, output state UNKNOWN")
                 else:
-                    self._status(f"已暂停：第 {index} 点未完成")
+                    self._status(f"Paused: point {index} incomplete")
                 self._wait_for_resume()
                 if self.cancel.is_set():
                     return PointResult(index, voltage, 0.0, 0.0, 0,
-                                       "skipped", 0.0, "暂停后取消",
+                                       "skipped", 0.0, "cancelled after pause",
                                        restarts)
-                self._status(f"恢复：重新开始第 {index} 点")
+                self._status(f"Resuming: restarting point {index}")
 
     # ------------------------------------------------------------------
     def _run_point(self, index: int, voltage: float) -> PointResult:
@@ -321,17 +324,17 @@ class LaserPowerRunner:
 
         if self.cancel.is_set():
             return PointResult(index, voltage, 0.0, 0.0, 0, "skipped",
-                               0.0, "已取消")
+                               0.0, "cancelled")
 
         applied = self._write_voltage(voltage, index)
         if applied is None:
             return PointResult(index, voltage, 0.0, 0.0, 0, "failed",
-                               time.monotonic() - started, "写电压失败")
+                               time.monotonic() - started, "failed to write voltage")
         voltage = applied
 
         if not self._sleep(self.stability.minimum_wait_s):
             return PointResult(index, voltage, 0.0, 0.0, 0, "skipped",
-                               time.monotonic() - started, "已取消")
+                               time.monotonic() - started, "cancelled")
 
         try:
             self._wait_stable(voltage, index)
@@ -349,7 +352,7 @@ class LaserPowerRunner:
             # 数据在正式采样期间变了：保留数值，但状态不能是 ok
             return PointResult(index, voltage, mean, sd, n, "unstable",
                                time.monotonic() - started,
-                               "正式采样期间失稳")
+                               "unstable during acquisition")
 
         return PointResult(index, voltage, mean, sd, n, "ok",
                            time.monotonic() - started)
@@ -361,7 +364,7 @@ class LaserPowerRunner:
         try:
             applied = self.daq.write_voltage(voltage)
         except Exception as exc:                     # noqa: BLE001
-            self._status(f"写 {voltage:g} V 失败：{exc}")
+            self._status(f"Failed to write {voltage:g} V: {exc}")
             if self.writer is not None:
                 self.writer.log(
                     f"point {index}: write failed for {voltage:g} V: {exc}")
@@ -384,30 +387,29 @@ class LaserPowerRunner:
             if time.monotonic() > deadline:
                 judge.reset()
                 raise PointFailed(
-                    f"{self.stability.timeout_s:g} s 内没有达到稳定"
-                    + (f"（{judge.last.reason}）" if judge.last else ""))
+                    f"did not settle within {self.stability.timeout_s:g} s"
+                    + (f" ({judge.last.reason})" if judge.last else ""))
 
             reading = self._read()
             if reading is None:
                 # 读不到数据时不能空转：忙等会把 CPU 打满，也会在极短
                 # 时间里消耗掉大量重试次数。
                 if not self._sleep(_INVALID_READ_BACKOFF_S):
-                    raise PointFailed("已取消")
+                    raise PointFailed("cancelled")
                 continue
             judge.add(reading.watts, reading.timestamp)
             self._emit(reading, voltage, "stability")
             if self.writer is not None:
                 self.writer.raw(point=index, voltage=voltage,
                                 power=reading.watts, phase="stability",
-                                attempt=self._attempt,
-                                included=False)
+                                attempt=self._attempt)
             if judge.ready:
                 return
             # 两个阶段都按配置的节拍；稳定判断阶段连续轰炸只会在极短
             # 时间里填满窗口，那不是 N 次独立测量。
             if self.plan.read_interval_s:
                 if not self._sleep(self.plan.read_interval_s):
-                    raise PointFailed("已取消")
+                    raise PointFailed("cancelled")
 
     # ------------------------------------------------------------------
     def _acquire(self, voltage: float, index: int
@@ -425,29 +427,27 @@ class LaserPowerRunner:
             if reading is None:
                 gave_up += 1
                 if gave_up >= 5:
-                    raise PointFailed("连续 5 次读数无效")
+                    raise PointFailed("5 invalid readings in a row")
                 if not self._sleep(_INVALID_READ_BACKOFF_S):
-                    raise PointFailed("已取消")
+                    raise PointFailed("cancelled")
                 continue
             gave_up = 0
             values.append(reading.watts)
             self._emit(reading, voltage, "acquisition")
             if self.writer is not None:
-                # 采样期间这条会参与汇总，但整批被暂停作废时要改回 no，
-                # 所以先记 yes、批次作废时不再回写 —— 用 attempt 区分。
                 self.writer.raw(point=index, voltage=voltage,
                                 power=reading.watts, phase="acquisition",
-                                attempt=self._attempt, included=True)
+                                attempt=self._attempt)
             if judge is not None:
                 verdict = judge.add(reading.watts, reading.timestamp)
                 if verdict is not None and not verdict.stable:
                     if not unstable:
                         unstable = True
                         self._status(
-                            f"{voltage:g} V 采样期间失稳：{verdict.reason}")
+                            f"{voltage:g} V unstable during acquisition: {verdict.reason}")
             if self.plan.read_interval_s:
                 if not self._sleep(self.plan.read_interval_s):
-                    raise PointFailed("采样期间被取消")
+                    raise PointFailed("cancelled during acquisition")
         mean = sum(values) / len(values)
         return mean, _sample_std(values), len(values), unstable
 
@@ -460,10 +460,10 @@ class LaserPowerRunner:
         try:
             reading = self.meter.measure()
         except MeterError as exc:
-            self._note_invalid(f"读数失败：{exc}")
+            self._note_invalid(f"read failed: {exc}")
             return None
         if not reading.usable:
-            self._note_invalid(f"读数无效：{reading.error or '未知原因'}")
+            self._note_invalid(f"invalid reading: {reading.error or 'unknown'}")
             return None
         self._invalid_streak = 0
         return reading
@@ -472,7 +472,7 @@ class LaserPowerRunner:
         self._invalid_streak += 1
         count = self._invalid_streak
         if count in (1, 5, 20) or count % 100 == 0:
-            self._status(f"{message}（连续 {count} 次）")
+            self._status(f"{message} ({count} in a row)")
 
     def _emit(self, reading: PowerReading, voltage: float,
               phase: str) -> None:
@@ -483,7 +483,7 @@ class LaserPowerRunner:
     def _check_control(self) -> None:
         """取消 -> PointFailed；暂停 -> _Paused。两个都要能打断当前点。"""
         if self.cancel.is_set():
-            raise PointFailed("已取消")
+            raise PointFailed("cancelled")
         if self.pause.is_set():
             raise _Paused()
 
@@ -524,7 +524,7 @@ class LaserPowerRunner:
         try:
             result = self.daq.stop()
         except Exception as exc:                     # noqa: BLE001
-            self._status(f"暂停归零失败（状态未知）：{exc}")
+            self._status(f"Zero on pause failed (state unknown): {exc}")
             if self.writer is not None:
                 self.writer.log(f"pause zero failed: {exc}")
             return False
@@ -547,23 +547,23 @@ class LaserPowerRunner:
         try:
             result = self.daq.stop()
         except Exception as exc:                     # noqa: BLE001
-            self._status(f"归零失败（状态未知）：{exc}")
+            self._status(f"Zero on exit failed (state unknown): {exc}")
             if self.writer is not None:
                 self.writer.log(f"zero on exit failed: {exc}")
             return
         zeroed = getattr(result, "zeroed", None)
         self.exit_zero_ok = zeroed if zeroed in (True, False) else None
         if zeroed is True:
-            self._status("已归零")
+            self._status("Output zeroed")
             if self.writer is not None:
                 self.writer.log("zeroed on exit")
         elif zeroed is False:
-            self._status("归零失败，输出状态未知")
+            self._status("Zero on exit failed, output state UNKNOWN")
             if self.writer is not None:
                 self.writer.log(
                     f"zero on exit failed: {getattr(result, 'error', None)}")
         else:
-            self._status("输出状态未知")
+            self._status("Output state UNKNOWN")
 
     def _status(self, message: str) -> None:
         if self.on_status is not None:

@@ -191,7 +191,7 @@ class Pm100dPage(QWidget):
         # 新会话必须从干净状态开始：上一轮在途的读任务会被会话守卫
         # 丢弃，它们的 _busy=False 永远不会执行。
         self._busy = False
-        self._log(f"已连接：{device.describe()}")
+        self._log(f"Connected: {device.describe()}")
         self.status_label.setText(device.describe())
         self._update_controls()
         # 设置读回可能阻塞（每条都是 SCPI 往返）：放到后台串行读一次，
@@ -209,8 +209,8 @@ class Pm100dPage(QWidget):
         self._update_controls()
 
     def _on_failed(self, message: str) -> None:
-        self._log(f"连接失败：{message}")
-        self.status_label.setText(f"连接失败：{message}")
+        self._log(f"Connection failed: {message}")
+        self.status_label.setText(f"Connection failed: {message}")
 
     def _pull_settings(self, device) -> None:
         """在后台串行读一次设置快照，回到主线程再套到控件上。
@@ -275,7 +275,7 @@ class Pm100dPage(QWidget):
         if self._no_device():
             return
         self._reading = True
-        self._log("开始连续读数")
+        self._log("Continuous reading started")
         self._update_controls()
         self._timer.start()
         self._tick()
@@ -285,7 +285,7 @@ class Pm100dPage(QWidget):
             return
         self._reading = False
         self._stop_timer()
-        self._log("停止读数")
+        self._log("Reading stopped")
         self._update_controls()
 
     def _stop_timer(self) -> None:
@@ -317,15 +317,15 @@ class Pm100dPage(QWidget):
                 self._show_reading()
                 self.status_label.setText(
                     f"读数无效：{reading.error or '未知原因'}")
-                self._log(f"读数无效：{reading.error}")
+                self._log(f"Invalid reading: {reading.error}")
             self.updated_label.setText(
                 "updated " + QTime.currentTime().toString("hh:mm:ss"))
             self._update_controls()
 
         def on_failed(message: str) -> None:
             self._busy = False
-            self.status_label.setText(f"读数失败：{message}")
-            self._log(f"读数失败：{message}")
+            self.status_label.setText(f"Read failed: {message}")
+            self._log(f"Read failed: {message}")
             self._update_controls()
 
         self._tasks.submit(lambda: dev.measure(),
@@ -382,15 +382,15 @@ class Pm100dPage(QWidget):
                 QMessageBox.StandardButton.No
         ) == QMessageBox.StandardButton.Yes:
             return
-        self._run_setting(getattr(dev, "zero", None), "零点校准完成")
+        self._run_setting(getattr(dev, "zero", None), "Zero adjustment complete")
 
     def _run_setting(self, action, success_text: str) -> None:
         """把一次设置提交到后台，失败写进日志。"""
         if not callable(action):
-            self._log("这个设备不支持该设置")
+            self._log("This device does not support that setting")
             return
         if self._busy:
-            self._log("忙碌中，稍后再试")
+            self._log("Busy, try again in a moment")
             return
         self._busy = True
         self._update_controls()
@@ -403,8 +403,8 @@ class Pm100dPage(QWidget):
 
         def on_failed(message: str) -> None:
             self._busy = False
-            self._log(f"设置失败：{message}")
-            self.status_label.setText(f"设置失败：{message}")
+            self._log(f"Setting failed: {message}")
+            self.status_label.setText(f"Setting failed: {message}")
             self._update_controls()
 
         self._tasks.submit(action, on_done=on_done, on_failed=on_failed)
@@ -412,7 +412,7 @@ class Pm100dPage(QWidget):
     # ------------------------------------------------------------------
     def _no_device(self) -> bool:
         if self.device is None:
-            self.status_label.setText("先连接到功率计")
+            self.status_label.setText("Connect to the power meter first")
             return True
         return False
 
