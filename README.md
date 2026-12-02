@@ -197,6 +197,13 @@ serial\baudrate=115200
 只用标准库的 `unittest`，不需要额外装包。GUI 部分用 Qt 的 offscreen
 平台跑，没有图形环境也能过。
 
+## Experiment
+
+多仪器、多步骤的实验有自己的入口和说明：
+
+- 通用格式与菜单：[`experiments/README.md`](experiments/README.md)
+- 第一个实验（激光功率 vs 电压）：[`experiments/wetlab_laser/README.md`](experiments/wetlab_laser/README.md)
+
 ## 依赖
 
 `setup.bat` 会自动装。手动装：`pip install -r requirements.txt`

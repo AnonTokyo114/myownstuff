@@ -12,7 +12,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QUrl, Qt
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -72,8 +73,11 @@ class ExperimentHubPage(QWidget):
         self.open_btn.setFixedWidth(160)
         self.import_btn = QPushButton("Import experiment file…")
         self.import_btn.setFixedWidth(200)
+        self.help_btn = QPushButton("Help")
+        self.help_btn.setFixedWidth(80)
         buttons.addWidget(self.open_btn)
         buttons.addWidget(self.import_btn)
+        buttons.addWidget(self.help_btn)
         buttons.addStretch(1)
         outer.addLayout(buttons)
 
@@ -87,6 +91,7 @@ class ExperimentHubPage(QWidget):
         self.list.currentRowChanged.connect(self._on_selected)
         self.open_btn.clicked.connect(self.open_selected)
         self.import_btn.clicked.connect(self.import_file)
+        self.help_btn.clicked.connect(self.open_help)
         self.list.itemDoubleClicked.connect(lambda _i: self.open_selected())
 
         apply_theme(self)
@@ -164,6 +169,22 @@ class ExperimentHubPage(QWidget):
         window.destroyed.connect(
             lambda *_: self._windows.remove(window)
             if window in self._windows else None)
+
+    def open_help(self) -> None:
+        """打开当前实验的 README；没有专属说明时打开通用说明。"""
+        key = self._current_key()
+        relative = "experiments/README.md"
+        if key is not None:
+            experiment = ex.get_type(key)
+            if experiment.help_path:
+                relative = experiment.help_path
+        path = Path(__file__).resolve().parents[2] / relative
+        if not path.exists():
+            QMessageBox.information(
+                self, "Help",
+                f"找不到说明文件：{relative}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     # ------------------------------------------------------------------
     def cleanup(self) -> None:
