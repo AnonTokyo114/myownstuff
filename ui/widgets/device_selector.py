@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core import device_lease as lease_mod
 from core import devices as dev_mod
 from core import transport as tr_mod
 from ui.settings import settings
@@ -433,6 +434,8 @@ class DeviceSelector(QFrame):
         self._kind = kind
         self._device_options = device_options or (lambda: {})
         self._device = None
+        #: 本次连接持有的设备占用凭据
+        self._lease = None
         #: 连接请求代次。关闭 / 断开时递增，让在途的 Connect 作废 ——
         #: 只靠上层页面的任务守卫是不够的：那次连接仍会在后台建好设备。
         self._connect_request = 0
@@ -736,6 +739,19 @@ class DeviceSelector(QFrame):
                 log.info("Connect finished after the session ended - "
                          "the device was released.")
                 return
+            # 同一台仪器同一时间只允许一个窗口驱动。
+            # 占用失败说明另一个窗口正连着它 —— 这时**不能**把设备交出去，
+            # 否则两边会各自发 SCPI，互相清掉在途回复。
+            try:
+                self._lease = lease_mod.acquire(
+                    self._lease_key(), self._owner_label())
+            except lease_mod.DeviceBusy as exc:
+                self._release_device(device)
+                self._device = None
+                self._set_busy(False, f"Busy: {exc.owner}")
+                self._update_controls()
+                self.failed.emit(str(exc))
+                return
             self._device = device
             self._set_busy(False, "Connected.")
             self._update_controls()
@@ -763,6 +779,8 @@ class DeviceSelector(QFrame):
 
         def done(_) -> None:
             self._device = None
+            lease_mod.release(self._lease)
+            self._lease = None
             self._set_busy(False, "Disconnected.")
             self._update_controls()
             self.disconnected.emit()
@@ -777,6 +795,22 @@ class DeviceSelector(QFrame):
     @property
     def device(self):
         return self._device
+
+    def _lease_key(self) -> str:
+        """占用用的资源标识：类型 + 当前连接资源。"""
+        resource = self.current_resource() or self.current_spec_key() or "?"
+        return f"{self._kind}:{resource}"
+
+    def _owner_label(self) -> str:
+        """给人看的占用者描述（出现在别人的错误提示里）。"""
+        spec = self.current_spec()
+        name = spec.name if spec is not None else self._kind
+        parent = self.parent()
+        window = ""
+        if parent is not None:
+            window = parent.window().windowTitle() if hasattr(
+                parent, "window") else ""
+        return f"{name} in “{window}”" if window else name
 
     @staticmethod
     def _release_device(device) -> None:
@@ -804,4 +838,6 @@ class DeviceSelector(QFrame):
         """
         self._connect_request += 1
         device, self._device = self._device, None
+        lease_mod.release(self._lease)
+        self._lease = None
         self._release_device(device)
