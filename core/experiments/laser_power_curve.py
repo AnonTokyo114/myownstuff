@@ -253,6 +253,10 @@ class LaserPowerRunner:
         self.pause = threading.Event()
         self.results: list[PointResult] = []
         self._invalid_streak = 0
+        #: 当前点的第几次尝试；暂停重测时递增
+        self._attempt = 0
+        #: 退出时归零的结果：True 成功 / False 失败 / None 不可判定
+        self.exit_zero_ok: bool | None = None
 
     # ------------------------------------------------------------------
     def run(self) -> list[PointResult]:
@@ -272,7 +276,8 @@ class LaserPowerRunner:
                         point=result.index, voltage=result.voltage_v,
                         mean=result.mean_power_w, sd=result.sd_power_w,
                         n=result.valid_n, status=result.status,
-                        duration=result.duration_s)
+                        duration=result.duration_s,
+                        attempt=result.restarts)
                 if result.status not in ("ok",):
                     self._status(f"第 {index} 点失败：{result.message}")
                     break
@@ -292,6 +297,7 @@ class LaserPowerRunner:
                 return result
             except _Paused:
                 restarts += 1
+                self._attempt = restarts
                 zeroed = self._zero_after_pause()
                 if zeroed is True:
                     self._status(f"已暂停：第 {index} 点未完成，已归零")
@@ -392,7 +398,9 @@ class LaserPowerRunner:
             self._emit(reading, voltage, "stability")
             if self.writer is not None:
                 self.writer.raw(point=index, voltage=voltage,
-                                power=reading.watts, phase="stability")
+                                power=reading.watts, phase="stability",
+                                attempt=self._attempt,
+                                included=False)
             if judge.ready:
                 return
             # 两个阶段都按配置的节拍；稳定判断阶段连续轰炸只会在极短
@@ -425,8 +433,11 @@ class LaserPowerRunner:
             values.append(reading.watts)
             self._emit(reading, voltage, "acquisition")
             if self.writer is not None:
+                # 采样期间这条会参与汇总，但整批被暂停作废时要改回 no，
+                # 所以先记 yes、批次作废时不再回写 —— 用 attempt 区分。
                 self.writer.raw(point=index, voltage=voltage,
-                                power=reading.watts, phase="acquisition")
+                                power=reading.watts, phase="acquisition",
+                                attempt=self._attempt, included=True)
             if judge is not None:
                 verdict = judge.add(reading.watts, reading.timestamp)
                 if verdict is not None and not verdict.stable:
@@ -541,6 +552,7 @@ class LaserPowerRunner:
                 self.writer.log(f"zero on exit failed: {exc}")
             return
         zeroed = getattr(result, "zeroed", None)
+        self.exit_zero_ok = zeroed if zeroed in (True, False) else None
         if zeroed is True:
             self._status("已归零")
             if self.writer is not None:

@@ -30,6 +30,23 @@ import core.experiments as ex
 from ui.theme import apply_theme
 
 
+def _merge_defaults(parameters: dict, defaults: dict) -> dict:
+    """把类型默认值填进没写的字段；已写的保持原样。
+
+    这不是"宽松校验" —— 合并之后仍然走该类型的严格校验。它只是让
+    "只写 schema_version 和 experiment_type"的最小文件能工作。
+    """
+    import copy
+
+    merged = copy.deepcopy(defaults or {})
+    for key, value in (parameters or {}).items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_defaults(value, merged[key])
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 class ExperimentHubPage(QWidget):
     """列出已注册实验，允许导入配置并打开实验窗口。"""
 
@@ -153,6 +170,10 @@ class ExperimentHubPage(QWidget):
         try:
             config = ex.ExperimentFile.load(Path(path))
             experiment = ex.get_type(config.experiment_type)
+            # 未填的字段落到该类型的默认值，然后再严格校验 ——
+            # README 里的最小示例只写 format/type，其他靠默认。
+            config.parameters = _merge_defaults(
+                config.parameters, experiment.default_parameters)
             config.validate_parameters(experiment)
         except (ex.ConfigError, ex.RegistryError, ValueError) as exc:
             QMessageBox.warning(self, "Import failed", str(exc))
