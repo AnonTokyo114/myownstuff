@@ -5,35 +5,49 @@
 这会变成两条交错的 SCPI 问答 —— 一边的 ``reset_buffers`` 会把另一边在途的
 回复清掉（review 已经复现过这个时序）。
 
-这里做一个**进程内 + 跨进程**的占用表：
+实现要点（都是被审查逼出来的）：
 
-  * 进程内：一个 ``set``，key 是资源标识。
-  * 跨进程：``%TEMP%`` 下的一个独占文件，内容写 PID 和占用者描述。
-    进程崩溃留下的文件在下一次请求时会被识别（PID 已不存在）并回收。
+  * **占用用 ``os.mkdir`` 完成**。目录创建是原子的：两个进程同时抢同一个
+    名字，只有一个成功。早期版本用 ``O_CREAT|O_EXCL`` 建文件再写 PID，
+    那是两步 —— 另一个进程能在中间读到空文件，把它当残留删掉，于是两个
+    进程同时持有占用。
+  * **写 PID 是第二步，读不到时先等**。目录已经建好、内容还没落盘，这是
+    正常的时间窗口，**不能**立刻判定为残留。读不到就重试一小段时间；
+    仍然读不到才按残留处理。
+  * **锁目录用 ``tempfile.gettempdir()``**，不看 cwd。不同启动目录的两个
+    进程必须落到同一个地方。
+  * **全局名都带 ``_LEASE_`` 前缀**：单文件打包时这个模块会被平铺到同一个
+    命名空间，``_ACTIVE`` / ``_LOCK`` 会和 ``ui/workers.py`` 撞名。
 
 **这不是安全机制，是使用约束**：它防止两个窗口悄悄同时驱动同一台仪器，
 不防止有人绕过这个模块直接开端口。
-
-资源标识由调用方决定，约定用 ``"<kind>:<resource>"``：
-``"daq:Dev1/ao0"``、``"pm100d:USB0::0x1313::0x8078::PM003667::0::INSTR"``。
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
 import sys
+import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-#: 占用文件的目录
-_LEASE_DIR = Path(os.environ.get("TEMP", os.environ.get("TMP", "."))) / \
-    "myownstuff-device-leases"
+#: 占用记录的目录。用系统临时目录，**不**回退到 cwd ——
+#: 否则从不同目录启动的两个进程会各用一套锁，彼此看不见。
+_LEASE_ROOT = Path(tempfile.gettempdir()) / "myownstuff-device-leases"
 
 #: 进程内的占用表：resource -> owner
-_ACTIVE: dict[str, str] = {}
-#: 保护 _ACTIVE 和文件操作的锁
-_LOCK = threading.Lock()
+_LEASE_ACTIVE: dict[str, str] = {}
+#: 保护内存表
+_LEASE_LOCK = threading.Lock()
+
+#: 目录已建立、owner 还没写出来时的等待上限（秒）
+_LEASE_PUBLISH_GRACE_S = 0.25
+#: 读取 owner 的重试间隔
+_LEASE_POLL_S = 0.01
 
 
 class DeviceBusy(RuntimeError):
@@ -61,13 +75,11 @@ class Lease:
 
 
 # ----------------------------------------------------------------------
-def _lease_file(resource: str) -> Path:
-    """资源标识 -> 文件名（避免非法字符）。"""
+def _claim_dir(resource: str) -> Path:
+    """资源标识 -> 占用目录（避免非法字符，且不同资源不会撞名）。"""
     safe = "".join(c if c.isalnum() else "_" for c in resource)
-    # 防止不同资源映射到同一个名字
-    import hashlib
     digest = hashlib.sha1(resource.encode("utf-8")).hexdigest()[:10]
-    return _LEASE_DIR / f"{safe[:60]}-{digest}.lease"
+    return _LEASE_ROOT / f"{safe[:60]}-{digest}.claim"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -91,76 +103,93 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _read_lease(path: Path) -> tuple[int, str] | None:
+def _read_owner(claim: Path) -> tuple[int, str] | None:
     try:
-        text = path.read_text(encoding="utf-8")
+        text = (claim / "owner").read_text(encoding="utf-8")
     except OSError:
         return None
-    pid, _, owner = text.partition("\n")
+    pid_text, _, owner = text.partition("\n")
     try:
-        return int(pid), owner.strip()
+        return int(pid_text), owner.strip()
     except ValueError:
         return None
 
 
-def _try_file_claim(resource: str, owner: str) -> str | None:
-    """尝试用文件占住资源；成功返回 None，失败返回占用者描述。"""
-    path = _lease_file(resource)
-    try:
-        _LEASE_DIR.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        existing = _read_lease(path)
-        if existing is None:
-            # 文件存在但内容读不出来：当成残留，清掉重试一次
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            try:
-                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                return "another process"
-        else:
-            pid, other_owner = existing
-            if pid == os.getpid():
-                # 同一进程内的重复占用由 _ACTIVE 负责，这里直接接管
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-                try:
-                    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                except FileExistsError:
-                    return other_owner or "another window"
-            elif _pid_alive(pid):
-                return other_owner or f"process {pid}"
-            else:
-                # 进程已死：残留文件，回收
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-                try:
-                    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                except FileExistsError:
-                    return other_owner or "another process"
-    try:
-        os.write(fd, f"{os.getpid()}\n{owner}\n".encode("utf-8"))
-    finally:
-        os.close(fd)
-    return None
+def _wait_owner(claim: Path, deadline: float) -> tuple[int, str] | None:
+    """读占用记录；内容还没落盘时短暂重试。
+
+    目录存在但 owner 为空，既可能是"另一个进程正在写"，也可能是
+    "上个进程死在了写之前"。等到 deadline 还读不出来才当残留。
+    """
+    while True:
+        record = _read_owner(claim)
+        if record is not None:
+            return record
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(_LEASE_POLL_S)
 
 
-def _release_file(resource: str) -> None:
-    path = _lease_file(resource)
+def _publish_owner(claim: Path, owner: str) -> None:
+    """把 PID 和描述写进占用目录。
+
+    先写临时文件再 replace：读取方要么看到完整内容，要么看不到文件。
+    """
+    temporary = claim / "owner.tmp"
     try:
-        existing = _read_lease(path)
-        if existing is not None and existing[0] != os.getpid():
-            return          # 不是我们的，别删
-        path.unlink()
+        temporary.write_text(f"{os.getpid()}\n{owner}\n", encoding="utf-8")
+        os.replace(temporary, claim / "owner")
+    except OSError:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        # 写失败不影响占用本身 —— 目录已经是我们的了
+
+
+def _try_claim(resource: str, owner: str) -> str | None:
+    """尝试占住资源；成功返回 None，失败返回占用者描述。"""
+    claim = _claim_dir(resource)
+    try:
+        claim.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
+
+    deadline = time.monotonic() + _LEASE_PUBLISH_GRACE_S
+    while True:
+        try:
+            # mkdir 是原子的：两个进程只有一个能成功
+            os.mkdir(claim)
+        except FileExistsError:
+            record = _wait_owner(claim, deadline)
+            if record is None:
+                # 目录在、内容始终没有：上一轮死在了写入之前
+                shutil.rmtree(claim, ignore_errors=True)
+                deadline = time.monotonic() + _LEASE_PUBLISH_GRACE_S
+                continue
+            pid, other = record
+            if pid == os.getpid():
+                # 同进程重复占用由内存表负责；这里接管目录
+                shutil.rmtree(claim, ignore_errors=True)
+                continue
+            if _pid_alive(pid):
+                return other or f"process {pid}"
+            # 进程已经不在了：残留，回收
+            shutil.rmtree(claim, ignore_errors=True)
+            deadline = time.monotonic() + _LEASE_PUBLISH_GRACE_S
+            continue
+        except OSError as exc:
+            return f"could not create lease ({exc})"
+        _publish_owner(claim, owner)
+        return None
+
+
+def _release_claim(resource: str) -> None:
+    claim = _claim_dir(resource)
+    record = _read_owner(claim)
+    if record is not None and record[0] != os.getpid():
+        return          # 不是我们的，别删
+    shutil.rmtree(claim, ignore_errors=True)
 
 
 # ----------------------------------------------------------------------
@@ -168,15 +197,17 @@ def acquire(resource: str, owner: str) -> Lease:
     """占用一个资源；已被占用时抛 :class:`DeviceBusy`。
 
     ``owner`` 是给人看的描述，例如 ``"Power meter window"``。
+    ``resource`` 必须**在发起连接前冻结**：它要贯穿占用和释放，
+    不能在完成回调里重新读可能已经变了的表单值。
     """
-    with _LOCK:
-        held_by = _ACTIVE.get(resource)
+    with _LEASE_LOCK:
+        held_by = _LEASE_ACTIVE.get(resource)
         if held_by is not None:
             raise DeviceBusy(resource, held_by)
-        other = _try_file_claim(resource, owner)
+        other = _try_claim(resource, owner)
         if other is not None:
             raise DeviceBusy(resource, other)
-        _ACTIVE[resource] = owner
+        _LEASE_ACTIVE[resource] = owner
         return Lease(resource=resource, owner=owner)
 
 
@@ -184,22 +215,22 @@ def release(lease: Lease | None) -> None:
     """释放占用；重复释放是安全的。"""
     if lease is None or lease.released:
         return
-    with _LOCK:
-        _ACTIVE.pop(lease.resource, None)
-        _release_file(lease.resource)
+    with _LEASE_LOCK:
+        _LEASE_ACTIVE.pop(lease.resource, None)
+        _release_claim(lease.resource)
         lease._released.append(True)
 
 
 def holder(resource: str) -> str | None:
     """当前占用者描述；没人占用返回 None。"""
-    with _LOCK:
-        local = _ACTIVE.get(resource)
+    with _LEASE_LOCK:
+        local = _LEASE_ACTIVE.get(resource)
         if local is not None:
             return local
-        existing = _read_lease(_lease_file(resource))
-        if existing is None:
+        record = _read_owner(_claim_dir(resource))
+        if record is None:
             return None
-        pid, owner = existing
+        pid, owner = record
         if _pid_alive(pid):
             return owner or f"process {pid}"
         return None
@@ -207,7 +238,7 @@ def holder(resource: str) -> str | None:
 
 def release_all() -> None:
     """释放本进程持有的全部占用（窗口关闭/进程退出时用）。"""
-    with _LOCK:
-        for resource in list(_ACTIVE):
-            _release_file(resource)
-        _ACTIVE.clear()
+    with _LEASE_LOCK:
+        for resource in list(_LEASE_ACTIVE):
+            _release_claim(resource)
+        _LEASE_ACTIVE.clear()

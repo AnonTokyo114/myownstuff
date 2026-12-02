@@ -436,6 +436,8 @@ class DeviceSelector(QFrame):
         self._device = None
         #: 本次连接持有的设备占用凭据
         self._lease = None
+        #: 本次连接冻结的占用 key
+        self._lease_key_frozen: str | None = None
         #: 连接请求代次。关闭 / 断开时递增，让在途的 Connect 作废 ——
         #: 只靠上层页面的任务守卫是不够的：那次连接仍会在后台建好设备。
         self._connect_request = 0
@@ -715,6 +717,20 @@ class DeviceSelector(QFrame):
         options = dict(self._device_options() or {})
         label = (f"{spec.name} via "
                  f"{TRANSPORT_LABELS.get(self._conn_kind, self._conn_kind)}")
+
+        # **先占用，再打开端口**。占用拿不到时连 transport 都不建 ——
+        # 否则被拒绝的那次连接已经发过 *IDN? / CONF:POW 等初始化命令，
+        # 正好是占用锁要避免的干扰窗口。
+        lease_key = self._lease_key()      # 冻结：贯穿本次连接与释放
+        try:
+            self._lease = lease_mod.acquire(lease_key, self._owner_label())
+        except lease_mod.DeviceBusy as exc:
+            self._set_busy(False, f"Busy: {exc.owner}")
+            self._update_controls()
+            self.failed.emit(str(exc))
+            return
+        self._lease_key_frozen = lease_key
+
         self._set_busy(True, f"Connecting to {label}…")
 
         self._connect_request += 1
@@ -733,24 +749,12 @@ class DeviceSelector(QFrame):
                 # 连接期间页面已经关了 / 断开了。设备是**真的连上了**，
                 # 不能只丢回调 —— 那会把串口和输出留在后台。
                 self._release_device(device)
+                self._release_lease()
                 # 这里**不能**用 self.log.emit：selector 可能已经被
                 # deleteLater 销毁，碰 Qt 信号会抛
                 # RuntimeError: Signal source has been deleted
                 log.info("Connect finished after the session ended - "
                          "the device was released.")
-                return
-            # 同一台仪器同一时间只允许一个窗口驱动。
-            # 占用失败说明另一个窗口正连着它 —— 这时**不能**把设备交出去，
-            # 否则两边会各自发 SCPI，互相清掉在途回复。
-            try:
-                self._lease = lease_mod.acquire(
-                    self._lease_key(), self._owner_label())
-            except lease_mod.DeviceBusy as exc:
-                self._release_device(device)
-                self._device = None
-                self._set_busy(False, f"Busy: {exc.owner}")
-                self._update_controls()
-                self.failed.emit(str(exc))
                 return
             self._device = device
             self._set_busy(False, "Connected.")
@@ -759,7 +763,9 @@ class DeviceSelector(QFrame):
 
         def failed(msg: str) -> None:
             if request != self._connect_request:
+                self._release_lease()
                 return                      # 会话已结束，不再打扰用户
+            self._release_lease()           # 连接失败：端口没开成，占用还回去
             self._set_busy(False, f"Connect failed: {msg}")
             self._update_controls()
             self.failed.emit(msg)
@@ -779,8 +785,9 @@ class DeviceSelector(QFrame):
 
         def done(_) -> None:
             self._device = None
-            lease_mod.release(self._lease)
-            self._lease = None
+            # 设备已经 close 之后才释放占用：在 close 还在跑的时候
+            # 让别人拿到占用，等于两边的端口操作重叠。
+            self._release_lease()
             self._set_busy(False, "Disconnected.")
             self._update_controls()
             self.disconnected.emit()
@@ -796,10 +803,37 @@ class DeviceSelector(QFrame):
     def device(self):
         return self._device
 
+    def _release_lease(self) -> None:
+        """释放本次连接持有的占用（幂等）。"""
+        lease_mod.release(self._lease)
+        self._lease = None
+        self._lease_key_frozen = None
+
     def _lease_key(self) -> str:
-        """占用用的资源标识：类型 + 当前连接资源。"""
-        resource = self.current_resource() or self.current_spec_key() or "?"
-        return f"{self._kind}:{resource}"
+        """占用用的资源标识：类型 + **实际连接端点**。
+
+        不能只按型号锁定：两台同型号的 PM100D 序列号不同，两台位移台
+        端口不同，它们是不同的仪器。只取 ``params["resource"]`` 也不够 ——
+        串口字段是 ``port``，VISA 是 ``address``，LAN 是 ``host``/``port``。
+        """
+        params = self._configs.get(self._conn_kind, {})
+        kind = self._conn_kind
+        endpoint = ""
+        if kind == "serial":
+            endpoint = str(params.get("port", "") or "")
+        elif kind == "lan":
+            host = str(params.get("host", "") or "")
+            port = params.get("port", "")
+            endpoint = f"{host}:{port}" if port else host
+        elif kind == "gpib":
+            endpoint = str(params.get("address", "") or "")
+        elif kind == "local":
+            endpoint = str(params.get("resource", "") or "")
+        endpoint = endpoint.strip()
+        if not endpoint.lower():
+            # 端点还没配好时才退回型号 —— 至少同型号不会互相踩
+            endpoint = self.current_spec_key() or "?"
+        return f"{self._kind}:{kind}:{endpoint}"
 
     def _owner_label(self) -> str:
         """给人看的占用者描述（出现在别人的错误提示里）。"""
@@ -838,6 +872,7 @@ class DeviceSelector(QFrame):
         """
         self._connect_request += 1
         device, self._device = self._device, None
-        lease_mod.release(self._lease)
-        self._lease = None
+        # 先 halt/stop/close，再解占用 —— 顺序反了会让别的窗口在
+        # 旧 transport 还没关干净时就进来。
         self._release_device(device)
+        self._release_lease()

@@ -28,6 +28,7 @@ MODULES = [
     ("core/stage.py", "ASI LX-4000 位移台驱动"),
     ("core/nidaq.py", "NI-DAQ 模拟输出（Stage 页面不直接用，但设备注册表引用它）"),
     ("core/devices.py", "设备注册表"),
+    ("core/device_lease.py", "设备占用（同一台仪器只允许一个窗口驱动）"),
     ("ui/version.py", "版本号（侧栏与首页页脚共用）"),
     ("ui/theme.py", "全局样式表（否则危险按钮没有样式）"),
     ("ui/settings.py", "连接参数记忆（settings.ini）"),
@@ -54,6 +55,12 @@ REPLACEMENTS = [
     ("tr_mod.visa_available", "visa_available"),
     ("tr_mod.TransportError", "TransportError"),
     ("tr_mod.LocalTransport", "LocalTransport"),
+    ("lease_mod.acquire", "acquire"),
+    ("lease_mod.release", "release"),
+    ("lease_mod.release_all", "release_all"),
+    ("lease_mod.holder", "holder"),
+    ("lease_mod.DeviceBusy", "DeviceBusy"),
+    ("lease_mod.Lease", "Lease"),
 ]
 
 HEADER = '''"""ASI LX-4000 Stage Controller —— 单文件版（自动生成，勿直接编辑）。

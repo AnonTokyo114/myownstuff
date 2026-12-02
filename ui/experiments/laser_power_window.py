@@ -502,10 +502,14 @@ class LaserPowerWindow(QWidget):
             instruments["power_meter"] = meter_binding
         return instruments
 
-    def _rewrite_config(self) -> None:
-        """准备完成后重写 config.json：请求值换成实际生效的绑定。"""
+    def _rewrite_config(self) -> str | None:
+        """重写 config.json：请求值换成实际生效的绑定。
+
+        **可以在后台线程调用** —— 只碰文件，不碰任何 QWidget 或日志控件。
+        返回错误文本或 None。
+        """
         if self._writer is None:
-            return
+            return None
         snapshot = dict(self._run_config or {})
         snapshot["instruments"] = self._effective_instruments_running()
         try:
@@ -514,7 +518,8 @@ class LaserPowerWindow(QWidget):
                                          indent=2) + "\n",
                 encoding="utf-8")
         except Exception as exc:                     # noqa: BLE001
-            self.log.append(f"Could not rewrite config.json: {exc}")
+            return f"Could not rewrite config.json: {exc}"
+        return None
 
     # ------------------------------------------------------------------
     def start(self) -> None:
@@ -605,7 +610,9 @@ class LaserPowerWindow(QWidget):
                 self._bridge.finished.emit(
                     [], f"instrument setup failed: {problem_text}")
                 return
-            # 记录准备后实际生效的绑定
+            # 记录准备后实际生效的绑定，并**立刻**落盘。
+            # 等到 finished 才写的话，提前关窗就只剩请求值 ——
+            # 已采到的数据会缺少对应的实际设置。
             applied_channel = getattr(daq, "channel", None)
             self._applied_channel = str(applied_channel) if applied_channel else None
             getter = getattr(meter, "wavelength_nm", None)
@@ -614,6 +621,9 @@ class LaserPowerWindow(QWidget):
                     self._applied_wavelength = float(getter())
                 except Exception:                    # noqa: BLE001
                     self._applied_wavelength = None
+            warning = self._rewrite_config()
+            if warning is not None:
+                self._bridge.status.emit(warning)
             try:
                 results = runner.run()
                 self._bridge.finished.emit(results, "")
@@ -710,7 +720,9 @@ class LaserPowerWindow(QWidget):
         self.live_label.setText(text)
 
         if self._writer is not None:
-            self._rewrite_config()
+            problem = self._rewrite_config()
+            if problem is not None:
+                self.log.append(problem)
             self.log.append(f"Results saved to {self._writer.paths.directory}")
             self._writer.close()
             self._writer = None
