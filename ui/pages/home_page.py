@@ -107,6 +107,10 @@ class HomePage(QWidget):
              "(quick layout arithmetic), surface ray tracing (EFL/BFL, spot "
              "size, best focus, spherical aberration), and Fourier optics "
              "(planned)."),
+            ("experiment", "⚗", "Experiment",
+             "Run a registered experiment: bind its instruments, set the "
+             "parameters, and watch the curve build up. Load or save "
+             ".experiment.json files."),
             ("matrix", "▦", "Matrix Calculator",
              "Eigen-decomposition, matrix arithmetic, 1D eigenfunctions and "
              "parameter sweeps — numeric and symbolic."),

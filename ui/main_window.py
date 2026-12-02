@@ -41,6 +41,8 @@ PAGES = [
     ("calculus", "Calculus", "∫", "ui.pages.calculus_page:CalculusPage"),
     ("formula", "Formula Renderer", "∑", "ui.pages.formula_page:FormulaPage"),
     ("optics", "Optics", "◇", "ui.pages.optics_hub_page:OpticsHubPage"),
+    ("experiment", "Experiment", "⚗",
+     "ui.pages.experiment_hub_page:ExperimentHubPage"),
     ("matrix", "Matrix Calculator", "▦",
      "ui.pages.matrix_page:MatrixCalculatorPage"),
     ("plotter", "Plotter", "📈", "ui.pages.plotter_page:PlotterPage"),
