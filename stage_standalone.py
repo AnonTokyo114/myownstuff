@@ -31,7 +31,6 @@ from typing import Callable
 import re
 from dataclasses import dataclass
 import os
-import shutil
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -2303,27 +2302,21 @@ DEVICES["pm100d"] = [
 # ====================================================================
 import hashlib
 import os
-import shutil
 import sys
 import tempfile
 import threading
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-#: 占用记录的目录。用系统临时目录，**不**回退到 cwd ——
+#: 占用锁文件所在目录。用系统临时目录，**不**回退到 cwd ——
 #: 否则从不同目录启动的两个进程会各用一套锁，彼此看不见。
 _LEASE_ROOT = Path(tempfile.gettempdir()) / "myownstuff-device-leases"
 
-#: 进程内的占用表：resource -> owner
+#: 进程内的占用表：resource -> owner（只是快速失败，真正的仲裁在内核）
 _LEASE_ACTIVE: dict[str, str] = {}
-#: 保护内存表
+#: 本进程持有的 Lease（release_all 要能关掉它们持有的句柄）
+_LEASE_LIVE: dict[str, "Lease"] = {}
 _LEASE_LOCK = threading.Lock()
-
-#: 目录已建立、owner 还没写出来时的等待上限（秒）
-_LEASE_PUBLISH_GRACE_S = 0.25
-#: 读取 owner 的重试间隔
-_LEASE_POLL_S = 0.01
 
 
 class DeviceBusy(RuntimeError):
@@ -2337,187 +2330,181 @@ class DeviceBusy(RuntimeError):
             f"disconnect it there first.")
 
 
-@dataclass(frozen=True)
+@dataclass
 class Lease:
-    """一次占用。释放时用它作为凭据。"""
+    """一次占用。持有打开的句柄 —— 句柄关闭即释放锁。"""
 
     resource: str
     owner: str
-    _released: list = field(default_factory=list, compare=False)
+    _fd: int | None = field(default=None, repr=False, compare=False)
+    _released: bool = field(default=False, compare=False)
 
     @property
     def released(self) -> bool:
-        return bool(self._released)
+        return self._released
 
 
 # ----------------------------------------------------------------------
-def _claim_dir(resource: str) -> Path:
-    """资源标识 -> 占用目录（避免非法字符，且不同资源不会撞名）。"""
+def _lock_file(resource: str) -> Path:
+    """资源标识 -> 锁文件（避免非法字符，不同资源不会撞名）。"""
     safe = "".join(c if c.isalnum() else "_" for c in resource)
     digest = hashlib.sha1(resource.encode("utf-8")).hexdigest()[:10]
-    return _LEASE_ROOT / f"{safe[:60]}-{digest}.claim"
+    return _LEASE_ROOT / f"{safe[:60]}-{digest}.lock"
 
 
-def _pid_alive(pid: int) -> bool:
-    """判断 PID 是否还活着。"""
-    if pid <= 0:
-        return False
-    if pid == os.getpid():
-        return True
+def _try_lock(fd: int) -> bool:
+    """尝试对 fd 加非阻塞独占锁；返回是否成功。
+
+    锁的范围是一个字节（从文件开头）。文件内容无关紧要，目的是让内核
+    记住"这个句柄持有锁"。
+    """
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        pass
     try:
         if sys.platform == "win32":
-            import ctypes
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
-            if not handle:
+            import msvcrt
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
                 return False
-            kernel32.CloseHandle(handle)
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
-        os.kill(pid, 0)
-        return True
+        except OSError:
+            return False
     except Exception:                                # noqa: BLE001
         return False
 
 
-def _read_owner(claim: Path) -> tuple[int, str] | None:
+def _unlock(fd: int) -> None:
     try:
-        text = (claim / "owner").read_text(encoding="utf-8")
-    except OSError:
-        return None
-    pid_text, _, owner = text.partition("\n")
-    try:
-        return int(pid_text), owner.strip()
-    except ValueError:
-        return None
-
-
-def _wait_owner(claim: Path, deadline: float) -> tuple[int, str] | None:
-    """读占用记录；内容还没落盘时短暂重试。
-
-    目录存在但 owner 为空，既可能是"另一个进程正在写"，也可能是
-    "上个进程死在了写之前"。等到 deadline 还读不出来才当残留。
-    """
-    while True:
-        record = _read_owner(claim)
-        if record is not None:
-            return record
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(_LEASE_POLL_S)
-
-
-def _publish_owner(claim: Path, owner: str) -> None:
-    """把 PID 和描述写进占用目录。
-
-    先写临时文件再 replace：读取方要么看到完整内容，要么看不到文件。
-    """
-    temporary = claim / "owner.tmp"
-    try:
-        temporary.write_text(f"{os.getpid()}\n{owner}\n", encoding="utf-8")
-        os.replace(temporary, claim / "owner")
-    except OSError:
-        try:
-            temporary.unlink()
-        except OSError:
-            pass
-        # 写失败不影响占用本身 —— 目录已经是我们的了
-
-
-def _try_claim(resource: str, owner: str) -> str | None:
-    """尝试占住资源；成功返回 None，失败返回占用者描述。"""
-    claim = _claim_dir(resource)
-    try:
-        claim.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
+        if sys.platform == "win32":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except Exception:                                # noqa: BLE001
         pass
 
-    deadline = time.monotonic() + _LEASE_PUBLISH_GRACE_S
-    while True:
+
+def _read_best_effort(fd: int) -> str:
+    """读文件里记录的占用者描述；失败返回空串。
+
+    这只是为了给错误提示一个名字。**它的成败不影响占用判定** ——
+    仲裁完全由内核锁负责。
+    """
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 512)
+        text = raw.decode("utf-8", errors="replace").strip()
+        return text.splitlines()[0] if text else ""
+    except OSError:
+        return ""
+
+
+def _write_best_effort(fd: int, owner: str) -> None:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{owner}\n".encode("utf-8"))
         try:
-            # mkdir 是原子的：两个进程只有一个能成功
-            os.mkdir(claim)
-        except FileExistsError:
-            record = _wait_owner(claim, deadline)
-            if record is None:
-                # 目录在、内容始终没有：上一轮死在了写入之前
-                shutil.rmtree(claim, ignore_errors=True)
-                deadline = time.monotonic() + _LEASE_PUBLISH_GRACE_S
-                continue
-            pid, other = record
-            if pid == os.getpid():
-                # 同进程重复占用由内存表负责；这里接管目录
-                shutil.rmtree(claim, ignore_errors=True)
-                continue
-            if _pid_alive(pid):
-                return other or f"process {pid}"
-            # 进程已经不在了：残留，回收
-            shutil.rmtree(claim, ignore_errors=True)
-            deadline = time.monotonic() + _LEASE_PUBLISH_GRACE_S
-            continue
-        except OSError as exc:
-            return f"could not create lease ({exc})"
-        _publish_owner(claim, owner)
-        return None
-
-
-def _release_claim(resource: str) -> None:
-    claim = _claim_dir(resource)
-    record = _read_owner(claim)
-    if record is not None and record[0] != os.getpid():
-        return          # 不是我们的，别删
-    shutil.rmtree(claim, ignore_errors=True)
+            os.ftruncate(fd, len(owner) + 1)
+        except OSError:
+            pass
+    except OSError:
+        pass          # 写不进去不影响占用
 
 
 # ----------------------------------------------------------------------
 def acquire(resource: str, owner: str) -> Lease:
     """占用一个资源；已被占用时抛 :class:`DeviceBusy`。
 
-    ``owner`` 是给人看的描述，例如 ``"Power meter window"``。
-    ``resource`` 必须**在发起连接前冻结**：它要贯穿占用和释放，
-    不能在完成回调里重新读可能已经变了的表单值。
+    ``owner`` 是给人看的描述；``resource`` 必须**在发起连接前冻结**，
+    并贯穿占用与释放。
     """
     with _LEASE_LOCK:
         held_by = _LEASE_ACTIVE.get(resource)
         if held_by is not None:
             raise DeviceBusy(resource, held_by)
-        other = _try_claim(resource, owner)
-        if other is not None:
+
+        path = _lock_file(resource)
+        try:
+            _LEASE_ROOT.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as exc:
+            raise DeviceBusy(resource, f"lease unavailable ({exc})") from exc
+
+        if not _try_lock(fd):
+            # 用**已经打开的**这个 fd 读描述：Windows 上再加一个只读
+            # 句柄去开被锁定的文件会失败，那时只能拿到默认文案。
+            other = _read_best_effort(fd) or "another window"
+            os.close(fd)
             raise DeviceBusy(resource, other)
+
+        _write_best_effort(fd, owner)
         _LEASE_ACTIVE[resource] = owner
-        return Lease(resource=resource, owner=owner)
+        lease = Lease(resource=resource, owner=owner, _fd=fd)
+        _LEASE_LIVE[resource] = lease
+        return lease
 
 
 def release(lease: Lease | None) -> None:
-    """释放占用；重复释放是安全的。"""
-    if lease is None or lease.released:
+    """释放占用；重复释放是安全的。
+
+    关闭句柄就等于释放锁 —— 不依赖任何"清理文件"的操作。
+    """
+    if lease is None or lease._released:
         return
     with _LEASE_LOCK:
         _LEASE_ACTIVE.pop(lease.resource, None)
-        _release_claim(lease.resource)
-        lease._released.append(True)
+        _LEASE_LIVE.pop(lease.resource, None)
+        fd, lease._fd = lease._fd, None
+        if fd is not None:
+            _unlock(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        lease._released = True
 
 
 def holder(resource: str) -> str | None:
-    """当前占用者描述；没人占用返回 None。"""
+    """当前占用者描述；没人占用返回 None。
+
+    通过"能不能拿到锁"来判断，而不是看文件在不在。
+    """
     with _LEASE_LOCK:
         local = _LEASE_ACTIVE.get(resource)
         if local is not None:
             return local
-        record = _read_owner(_claim_dir(resource))
-        if record is None:
-            return None
-        pid, owner = record
-        if _pid_alive(pid):
-            return owner or f"process {pid}"
-        return None
+
+        path = _lock_file(resource)
+        try:
+            fd = os.open(str(path), os.O_RDWR)
+        except OSError:
+            return None           # 文件不存在 = 没人占用过
+        try:
+            if _try_lock(fd):
+                _unlock(fd)
+                return None       # 能拿到锁 = 没人占用
+            return _read_best_effort(fd) or "another window"
+        finally:
+            os.close(fd)
 
 
 def release_all() -> None:
     """释放本进程持有的全部占用（窗口关闭/进程退出时用）。"""
     with _LEASE_LOCK:
-        for resource in list(_LEASE_ACTIVE):
-            _release_claim(resource)
+        live = list(_LEASE_LIVE.values())
+        _LEASE_LIVE.clear()
         _LEASE_ACTIVE.clear()
+    for lease in live:
+        release(lease)
 
 
 # ====================================================================
@@ -3850,12 +3837,13 @@ class DeviceSelector(QFrame):
         # 正好是占用锁要避免的干扰窗口。
         lease_key = self._lease_key()      # 冻结：贯穿本次连接与释放
         try:
-            self._lease = acquire(lease_key, self._owner_label())
+            request_lease = acquire(lease_key, self._owner_label())
         except DeviceBusy as exc:
             self._set_busy(False, f"Busy: {exc.owner}")
             self._update_controls()
             self.failed.emit(str(exc))
             return
+        self._lease = request_lease
         self._lease_key_frozen = lease_key
 
         self._set_busy(True, f"Connecting to {label}…")
@@ -3864,19 +3852,40 @@ class DeviceSelector(QFrame):
         request = self._connect_request
 
         def work():
-            transport = make_transport(self._conn_kind, **params)
-            device = spec.factory(transport, **options)
-            connector = getattr(device, "connect", None)
-            if callable(connector):
-                connector()
-            return device
+            # 保留局部所有权：factory 或 connector 抛异常时，已经打开的
+            # transport 必须在这里关掉 —— 不能等 GC，也不能在占用释放
+            # 之后还留着一个开着的端口。
+            transport = None
+            device = None
+            try:
+                transport = make_transport(self._conn_kind, **params)
+                device = spec.factory(transport, **options)
+                connector = getattr(device, "connect", None)
+                if callable(connector):
+                    connector()
+                return device
+            except BaseException:
+                self._release_device(device)
+                if transport is not None:
+                    closer = getattr(transport, "close", None)
+                    if callable(closer):
+                        try:
+                            closer()
+                        except Exception:            # noqa: BLE001
+                            pass
+                raise
 
         def done(device) -> None:
             if request != self._connect_request:
                 # 连接期间页面已经关了 / 断开了。设备是**真的连上了**，
                 # 不能只丢回调 —— 那会把串口和输出留在后台。
                 self._release_device(device)
-                self._release_lease()
+                # 释放**本次请求**捕获的凭据，不是 self._lease：
+                # 关闭窗口时 self._lease 可能已经被清空，而这次连接
+                # 仍持有占用。
+                release(request_lease)
+                if self._lease is request_lease:
+                    self._lease = None
                 # 这里**不能**用 self.log.emit：selector 可能已经被
                 # deleteLater 销毁，碰 Qt 信号会抛
                 # RuntimeError: Signal source has been deleted
@@ -3889,10 +3898,13 @@ class DeviceSelector(QFrame):
             self.connected.emit(device)
 
         def failed(msg: str) -> None:
+            # 连接失败：work() 已经关掉半成品，这里释放本次请求的凭据。
+            release(request_lease)
+            if self._lease is request_lease:
+                self._lease = None
+                self._lease_key_frozen = None
             if request != self._connect_request:
-                self._release_lease()
                 return                      # 会话已结束，不再打扰用户
-            self._release_lease()           # 连接失败：端口没开成，占用还回去
             self._set_busy(False, f"Connect failed: {msg}")
             self._update_controls()
             self.failed.emit(msg)
@@ -3999,10 +4011,17 @@ class DeviceSelector(QFrame):
         """
         self._connect_request += 1
         device, self._device = self._device, None
-        # 先 halt/stop/close，再解占用 —— 顺序反了会让别的窗口在
-        # 旧 transport 还没关干净时就进来。
-        self._release_device(device)
-        self._release_lease()
+        if device is not None:
+            # 已连接的设备：先 halt/stop/close，再解占用 —— 顺序反了会
+            # 让别的窗口在旧 transport 还没关干净时就进来。
+            self._release_device(device)
+            self._release_lease()
+            return
+        # **连接还没完成**：后台线程仍在打开/初始化仪器，占用必须继续
+        # 保持到它自己结束。这里只作废请求，由 done()/failed() 释放
+        # 它们捕获的那份凭据 —— 提前释放会让另一个窗口在旧连接还在
+        # 发 *IDN? / CONF:POW 的时候拿到占用。
+        log.info("Connect still in flight - its lease stays until it finishes.")
 
 
 # ====================================================================

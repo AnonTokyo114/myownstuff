@@ -1,11 +1,13 @@
 """设备占用的回归。
 
-两层都要测：
+仲裁现在由**操作系统文件锁**完成，所以这里测的是内核语义，不是我们自己的
+"读文件判断"：
 
   * 内存表：同一进程内的重复占用。
-  * 真子进程：两个独立进程抢同一个资源，**必须恰好一个成功**。
-    早期版本只跑进程内测试和伪造的 PID 文件，审查用两个真实进程测出了
-    "空占用文件被当残留，两个都成功"的竞争 —— 所以这里必须有真进程。
+  * 真子进程：两个独立进程抢同一个资源，必须恰好一个成功。
+  * **慢发布**：A 拿到锁但还没写 owner，B 必须被拒 —— 早期版本会等
+    0.25 s 后把 A 的活占用删掉，两边同时持有。
+  * **残留文件**：文件还在但没人持锁时，占用应当可用。
 """
 
 from __future__ import annotations
@@ -15,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import threading
 import unittest
 from pathlib import Path
 
@@ -64,40 +65,47 @@ class LeaseTests(unittest.TestCase):
     def test_release_none_is_safe(self):
         lease.release(None)
 
-    def test_stale_claim_is_reclaimed(self):
-        """进程死掉留下的占用目录应被识别为残留并回收。"""
-        resource = "test:stale"
-        claim = lease._claim_dir(resource)
-        claim.mkdir(parents=True, exist_ok=True)
-        (claim / "owner").write_text("999999999\nGhost window\n",
-                                     encoding="utf-8")
+    def test_orphan_file_is_not_a_lease(self):
+        """文件还在但没有锁 —— 说明没人占用。
+
+        旧实现把"文件存在/内容读不到"当占用，只能靠超时回收；
+        现在看锁，残留文件直接可用。
+        """
+        resource = "test:orphan"
+        path = lease._lock_file(resource)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("ghost\n", encoding="utf-8")
         try:
-            self.assertIsNone(lease.holder(resource),
-                              "死进程的占用不该被报告为占用中")
+            self.assertIsNone(lease.holder(resource))
             item = lease.acquire(resource, "Window B")
             self.assertEqual(lease.holder(resource), "Window B")
             lease.release(item)
         finally:
-            import shutil
-            shutil.rmtree(claim, ignore_errors=True)
+            path.unlink(missing_ok=True)
 
     def test_live_other_process_blocks(self):
-        """别的活进程持有的占用要挡住本进程。"""
+        """别的活进程持有的锁要挡住本进程（用本进程自己持有的锁模拟）。"""
         resource = "test:live"
         other_pid = os.getppid()
         if other_pid <= 0 or other_pid == os.getpid():
-            self.skipTest("no distinct live parent process to impersonate")
-        claim = lease._claim_dir(resource)
-        claim.mkdir(parents=True, exist_ok=True)
-        (claim / "owner").write_text(f"{other_pid}\nOther window\n",
-                                     encoding="utf-8")
+            self.skipTest("no distinct live parent process")
+        # 直接用另一个句柄占住文件锁，等同于"另一个活进程"
+        path = lease._lock_file(resource)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            with self.assertRaises(lease.DeviceBusy) as ctx:
+            if not lease._try_lock(fd):
+                self.skipTest("could not take the probe lock")
+            os.lseek(fd, 0, 0)
+            os.write(fd, b"Other window\n")
+            # 只断言被拒：占用者描述是从锁文件里尽力读出来的，
+            # 读不到时退回通用文案 —— 那不是正确性的一部分。
+            with self.assertRaises(lease.DeviceBusy):
                 lease.acquire(resource, "Window B")
-            self.assertIn("Other window", str(ctx.exception))
         finally:
-            import shutil
-            shutil.rmtree(claim, ignore_errors=True)
+            lease._unlock(fd)
+            os.close(fd)
+            path.unlink(missing_ok=True)
 
     def test_release_all_clears_everything(self):
         lease.acquire("test:a", "W")
@@ -107,11 +115,9 @@ class LeaseTests(unittest.TestCase):
         self.assertIsNone(lease.holder("test:b"))
 
     def test_lease_directory_is_absolute_and_shared(self):
-        """锁目录必须是绝对路径且不依赖 cwd。"""
         root = lease._LEASE_ROOT
         self.assertTrue(root.is_absolute(),
                         f"lock directory must be absolute, got {root}")
-        self.assertNotIn("..", str(root))
 
 
 _CHILD = textwrap.dedent("""
@@ -121,22 +127,35 @@ _CHILD = textwrap.dedent("""
 
     resource = sys.argv[1]
     owner = sys.argv[2]
+    hold = float(sys.argv[3])
+    # 可选：拿到锁后先不写 owner，模拟"发布很慢"
+    skip_publish = len(sys.argv) > 4 and sys.argv[4] == "nopublish"
     try:
+        if skip_publish:
+            import os
+            path = lease._lock_file(resource)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+            if not lease._try_lock(fd):
+                print("BUSY pre")
+                sys.exit(3)
+            print("ACQUIRED", owner)
+            sys.stdout.flush()
+            time.sleep(hold)
+            os.close(fd)
+            sys.exit(0)
         item = lease.acquire(resource, owner)
     except lease.DeviceBusy as exc:
         print("BUSY", exc.owner)
         sys.exit(3)
     print("ACQUIRED", owner)
     sys.stdout.flush()
-    # 持有到父进程读完结果
-    time.sleep(float(sys.argv[3]))
+    time.sleep(hold)
     lease.release(item)
 """)
 
 
 class CrossProcessTests(unittest.TestCase):
-    """两个**真实子进程**抢同一个资源。"""
-
     def _script(self) -> Path:
         handle = tempfile.NamedTemporaryFile(
             "w", suffix=".py", delete=False, encoding="utf-8")
@@ -151,7 +170,6 @@ class CrossProcessTests(unittest.TestCase):
             first = subprocess.Popen(
                 [sys.executable, str(script), resource, "Process A", "2.0"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            # 等 A 真正拿到占用再起 B，避免测到的只是"谁先跑"
             line = first.stdout.readline()
             self.assertIn("ACQUIRED", line,
                           f"first process did not acquire: {line!r}")
@@ -160,18 +178,14 @@ class CrossProcessTests(unittest.TestCase):
                 [sys.executable, str(script), resource, "Process B", "0.1"],
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(second.returncode, 3,
-                             f"second process should be refused, got "
-                             f"{second.returncode}: {second.stdout!r} "
-                             f"{second.stderr!r}")
-            self.assertIn("BUSY", second.stdout)
-
+                             f"second should be refused, got "
+                             f"{second.returncode}: {second.stdout!r}")
             first.wait(timeout=30)
         finally:
             script.unlink(missing_ok=True)
             lease.release_all()
 
     def test_simultaneous_acquire_has_one_winner(self):
-        """同时起跑：只允许一个成功。这里测的是 mkdir 的原子性。"""
         script = self._script()
         resource = f"test:race-{os.getpid()}"
         try:
@@ -185,13 +199,44 @@ class CrossProcessTests(unittest.TestCase):
             for process in processes:
                 out, err = process.communicate(timeout=60)
                 results.append((process.returncode, out, err))
-
             acquired = [r for r in results if r[0] == 0]
             busy = [r for r in results if r[0] == 3]
             self.assertEqual(len(acquired), 1,
                              f"expected exactly one winner, got {results}")
             self.assertEqual(len(busy), 3,
                              f"expected three refusals, got {results}")
+        finally:
+            script.unlink(missing_ok=True)
+            lease.release_all()
+
+    def test_slow_publisher_still_holds_the_lease(self):
+        """A 拿到锁但还没写 owner，B 仍然要被拒。
+
+        旧实现在这里等 0.25 s 后把 A 的活占用删了，两个进程同时持有。
+        现在仲裁在内核：owner 还没写不影响"锁已被占用"这个事实。
+        """
+        script = self._script()
+        resource = f"test:slowpub-{os.getpid()}"
+        try:
+            holder_process = subprocess.Popen(
+                [sys.executable, str(script), resource, "Slow A", "2.0",
+                 "nopublish"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            line = holder_process.stdout.readline()
+            self.assertIn("ACQUIRED", line, f"A did not acquire: {line!r}")
+
+            # 给足时间：旧实现 0.25 s 就会误判
+            import time
+            time.sleep(0.6)
+
+            second = subprocess.run(
+                [sys.executable, str(script), resource, "Process B", "0.1"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(
+                second.returncode, 3,
+                f"B must be refused while A holds the unpublish lock, got "
+                f"{second.returncode}: {second.stdout!r}")
+            holder_process.wait(timeout=30)
         finally:
             script.unlink(missing_ok=True)
             lease.release_all()

@@ -723,12 +723,13 @@ class DeviceSelector(QFrame):
         # 正好是占用锁要避免的干扰窗口。
         lease_key = self._lease_key()      # 冻结：贯穿本次连接与释放
         try:
-            self._lease = lease_mod.acquire(lease_key, self._owner_label())
+            request_lease = lease_mod.acquire(lease_key, self._owner_label())
         except lease_mod.DeviceBusy as exc:
             self._set_busy(False, f"Busy: {exc.owner}")
             self._update_controls()
             self.failed.emit(str(exc))
             return
+        self._lease = request_lease
         self._lease_key_frozen = lease_key
 
         self._set_busy(True, f"Connecting to {label}…")
@@ -737,19 +738,40 @@ class DeviceSelector(QFrame):
         request = self._connect_request
 
         def work():
-            transport = tr_mod.make_transport(self._conn_kind, **params)
-            device = spec.factory(transport, **options)
-            connector = getattr(device, "connect", None)
-            if callable(connector):
-                connector()
-            return device
+            # 保留局部所有权：factory 或 connector 抛异常时，已经打开的
+            # transport 必须在这里关掉 —— 不能等 GC，也不能在占用释放
+            # 之后还留着一个开着的端口。
+            transport = None
+            device = None
+            try:
+                transport = tr_mod.make_transport(self._conn_kind, **params)
+                device = spec.factory(transport, **options)
+                connector = getattr(device, "connect", None)
+                if callable(connector):
+                    connector()
+                return device
+            except BaseException:
+                self._release_device(device)
+                if transport is not None:
+                    closer = getattr(transport, "close", None)
+                    if callable(closer):
+                        try:
+                            closer()
+                        except Exception:            # noqa: BLE001
+                            pass
+                raise
 
         def done(device) -> None:
             if request != self._connect_request:
                 # 连接期间页面已经关了 / 断开了。设备是**真的连上了**，
                 # 不能只丢回调 —— 那会把串口和输出留在后台。
                 self._release_device(device)
-                self._release_lease()
+                # 释放**本次请求**捕获的凭据，不是 self._lease：
+                # 关闭窗口时 self._lease 可能已经被清空，而这次连接
+                # 仍持有占用。
+                lease_mod.release(request_lease)
+                if self._lease is request_lease:
+                    self._lease = None
                 # 这里**不能**用 self.log.emit：selector 可能已经被
                 # deleteLater 销毁，碰 Qt 信号会抛
                 # RuntimeError: Signal source has been deleted
@@ -762,10 +784,13 @@ class DeviceSelector(QFrame):
             self.connected.emit(device)
 
         def failed(msg: str) -> None:
+            # 连接失败：work() 已经关掉半成品，这里释放本次请求的凭据。
+            lease_mod.release(request_lease)
+            if self._lease is request_lease:
+                self._lease = None
+                self._lease_key_frozen = None
             if request != self._connect_request:
-                self._release_lease()
                 return                      # 会话已结束，不再打扰用户
-            self._release_lease()           # 连接失败：端口没开成，占用还回去
             self._set_busy(False, f"Connect failed: {msg}")
             self._update_controls()
             self.failed.emit(msg)
@@ -872,7 +897,14 @@ class DeviceSelector(QFrame):
         """
         self._connect_request += 1
         device, self._device = self._device, None
-        # 先 halt/stop/close，再解占用 —— 顺序反了会让别的窗口在
-        # 旧 transport 还没关干净时就进来。
-        self._release_device(device)
-        self._release_lease()
+        if device is not None:
+            # 已连接的设备：先 halt/stop/close，再解占用 —— 顺序反了会
+            # 让别的窗口在旧 transport 还没关干净时就进来。
+            self._release_device(device)
+            self._release_lease()
+            return
+        # **连接还没完成**：后台线程仍在打开/初始化仪器，占用必须继续
+        # 保持到它自己结束。这里只作废请求，由 done()/failed() 释放
+        # 它们捕获的那份凭据 —— 提前释放会让另一个窗口在旧连接还在
+        # 发 *IDN? / CONF:POW 的时候拿到占用。
+        log.info("Connect still in flight - its lease stays until it finishes.")
