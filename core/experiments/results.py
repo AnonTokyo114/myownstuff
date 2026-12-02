@@ -145,6 +145,9 @@ class ResultWriter:
         summary.csv 里同 (point_index, attempt) 的行来判断。边采边写时
         无法预知这批数据之后会不会被暂停作废，当场写一个猜测的布尔值
         只会误导读取方。
+
+        注意匹配只在 status=ok 且 valid_n>0 的点上有效：失败/超时/取消
+        的点没有完成的正式批次，raw 里残留的 acquisition 行不该被算进去。
         """
         if self._raw_writer is None:
             return

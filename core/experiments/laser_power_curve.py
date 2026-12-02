@@ -540,6 +540,16 @@ class LaserPowerRunner:
             return False
         return None
 
+    def zero_output(self) -> bool | None:
+        """显式走一次退出归零，并返回结果。
+
+        供调用方在**没能进入 run()** 的路径上使用（例如仪器准备失败）：
+        那些路径没有 run() 的 finally，但输出状态同样需要收尾。
+        返回 True 表示确认写入 0 V，False 表示失败，None 表示不可判定。
+        """
+        self._zero_and_report()
+        return self.exit_zero_ok
+
     def _zero_and_report(self) -> None:
         """收尾：归零并如实记录成功或 UNKNOWN。"""
         if self.daq is None:

@@ -66,6 +66,11 @@ class LaserPowerWindow(QWidget):
         #: 本次运行的归零结果；每次 Start 重置
         self._exit_zero_state: str | None = None
         self._wavelength_nm: float | None = None
+        self._requested_channel: str = ""
+        self._requested_wavelength: float | None = None
+        self._applied_channel: str | None = None
+        self._applied_wavelength: float | None = None
+        self._run_config: dict | None = None
         self._bridge = _Bridge()
         self._bridge.status.connect(self._on_status)
         self._bridge.reading.connect(self._on_reading)
@@ -436,12 +441,14 @@ class LaserPowerWindow(QWidget):
         return True
 
     # ------------------------------------------------------------------
-    def _prepare_instruments(self, daq, meter) -> str | None:
+    @staticmethod
+    def _prepare_instruments(daq, meter, channel: str,
+                             wavelength: float | None) -> str | None:
         """把确认过的通道和波长真正下发；返回错误文本或 None。
 
-        这些是 SCPI / 驱动往返，可能阻塞：由调用方决定放在哪里执行。
+        **接收的是普通 Python 值**，不读任何 QWidget —— 这个函数在后台
+        线程里跑，工作线程碰控件是未定义行为。表单在主线程冻结后传进来。
         """
-        channel = self.channel_edit.text().strip()
         if channel:
             switch = getattr(daq, "switch_channel", None)
             if callable(switch) and getattr(daq, "channel", None) != channel:
@@ -449,7 +456,6 @@ class LaserPowerWindow(QWidget):
                     switch(channel)
                 except Exception as exc:             # noqa: BLE001
                     return str(exc)
-        wavelength = self._wavelength_nm
         if wavelength is not None:
             setter = getattr(meter, "set_wavelength_nm", None)
             if callable(setter):
@@ -459,29 +465,56 @@ class LaserPowerWindow(QWidget):
                     return str(exc)
         return None
 
-    def _effective_instruments(self, daq, meter) -> dict:
-        """本次运行**实际**使用的绑定，写进 config.json。"""
+    def _effective_instruments_running(self) -> dict:
+        """本次运行**实际**使用的绑定（来自后台准备后的读回）。
+
+        只读缓存，**不做任何设备通信** —— 采集期间同一台仪器的 SCPI
+        问答必须串行，主线程临时插一次查询会把后台在途的回复清掉。
+        """
         instruments = dict(self.config.instruments or {})
         daq_binding = dict(instruments.get("daq") or {})
-        channel = self.channel_edit.text().strip()
-        if channel:
-            daq_binding["channel"] = channel
-        actual_channel = getattr(daq, "channel", None)
-        if actual_channel:
-            daq_binding["channel"] = str(actual_channel)
+        if self._applied_channel:
+            daq_binding["channel"] = self._applied_channel
+        elif self._requested_channel:
+            daq_binding["channel"] = self._requested_channel
         instruments["daq"] = daq_binding
 
         meter_binding = dict(instruments.get("power_meter") or {})
-        if self._wavelength_nm is not None:
-            meter_binding["wavelength_nm"] = float(self._wavelength_nm)
-        getter = getattr(meter, "wavelength_nm", None)
-        if callable(getter):
-            try:
-                meter_binding["wavelength_nm"] = float(getter())
-            except Exception:                        # noqa: BLE001
-                pass
+        value = (self._applied_wavelength
+                 if self._applied_wavelength is not None
+                 else self._requested_wavelength)
+        if value is not None:
+            meter_binding["wavelength_nm"] = float(value)
         instruments["power_meter"] = meter_binding
         return instruments
+
+    def _requested_instruments(self) -> dict:
+        """用户此刻在表单里请求的绑定；不查设备。"""
+        instruments = dict(self.config.instruments or {})
+        channel = self.channel_edit.text().strip()
+        if channel:
+            daq_binding = dict(instruments.get("daq") or {})
+            daq_binding["channel"] = channel
+            instruments["daq"] = daq_binding
+        if self._wavelength_nm is not None:
+            meter_binding = dict(instruments.get("power_meter") or {})
+            meter_binding["wavelength_nm"] = float(self._wavelength_nm)
+            instruments["power_meter"] = meter_binding
+        return instruments
+
+    def _rewrite_config(self) -> None:
+        """准备完成后重写 config.json：请求值换成实际生效的绑定。"""
+        if self._writer is None:
+            return
+        snapshot = dict(self._run_config or {})
+        snapshot["instruments"] = self._effective_instruments_running()
+        try:
+            self._writer.paths.config.write_text(
+                __import__("json").dumps(snapshot, ensure_ascii=False,
+                                         indent=2) + "\n",
+                encoding="utf-8")
+        except Exception as exc:                     # noqa: BLE001
+            self.log.append(f"Could not rewrite config.json: {exc}")
 
     # ------------------------------------------------------------------
     def start(self) -> None:
@@ -520,13 +553,23 @@ class LaserPowerWindow(QWidget):
         self.table.setRowCount(0)
         self._redraw()
 
+        # 在主线程冻结表单：后台线程不许读 QWidget
+        channel = self.channel_edit.text().strip()
+        wavelength = self._wavelength_nm
+        self._requested_channel = channel
+        self._requested_wavelength = wavelength
+        self._applied_channel = None
+        self._applied_wavelength = None
+
         directory = self.config.results.get("directory") or str(
             Path.home() / "Documents" / "experiments")
         run_config = self.config.to_dict()
         run_config["parameters"] = params
-        run_config["instruments"] = self._effective_instruments(daq, meter)
+        # 初版 config 记**请求值**；准备成功后会被实际值覆盖
+        run_config["instruments"] = self._requested_instruments()
         self.config.parameters = params
         self.config.instruments = run_config["instruments"]
+        self._run_config = run_config
         try:
             self._writer = ResultWriter.open(directory, run_config)
         except Exception as exc:                     # noqa: BLE001
@@ -549,15 +592,33 @@ class LaserPowerWindow(QWidget):
         import threading
 
         def work() -> None:
+            # 准备阶段和正式运行共享同一条退出收尾：
+            # 准备失败也要尝试归零，不能因为 return 跳过。
+            problem_text: str | None = None
             try:
-                problem_text = self._prepare_instruments(daq, meter)
-                if problem_text is not None:
-                    self._bridge.finished.emit(
-                        [], f"instrument setup failed: {problem_text}")
-                    return
+                problem_text = self._prepare_instruments(
+                    daq, meter, channel, wavelength)
+            except Exception as exc:                 # noqa: BLE001
+                problem_text = f"{type(exc).__name__}: {exc}"
+            if problem_text is not None:
+                runner.zero_output()                 # 与 run() 的 finally 同一条路径
+                self._bridge.finished.emit(
+                    [], f"instrument setup failed: {problem_text}")
+                return
+            # 记录准备后实际生效的绑定
+            applied_channel = getattr(daq, "channel", None)
+            self._applied_channel = str(applied_channel) if applied_channel else None
+            getter = getattr(meter, "wavelength_nm", None)
+            if callable(getter):
+                try:
+                    self._applied_wavelength = float(getter())
+                except Exception:                    # noqa: BLE001
+                    self._applied_wavelength = None
+            try:
                 results = runner.run()
                 self._bridge.finished.emit(results, "")
             except Exception as exc:                 # noqa: BLE001
+                runner.zero_output()
                 self._bridge.finished.emit(
                     [], f"{type(exc).__name__}: {exc}")
 
@@ -574,7 +635,10 @@ class LaserPowerWindow(QWidget):
         else:
             runner.pause.set()
             self.pause_btn.setText("Resume")
-            self._bridge.status.emit("Paused (output zeroed, waiting)")
+            # 只是发出了暂停请求：后台可能还卡在一次 measure() 里，
+            # 归零尚未发生。不能在这里宣称 output zeroed。
+            self._bridge.status.emit(
+                "Pausing… (output zeroed once the read returns)")
 
     def stop(self) -> None:
         if self._runner is not None:
@@ -588,6 +652,9 @@ class LaserPowerWindow(QWidget):
     def _on_status(self, message: str) -> None:
         self.log.append(message)
         self.live_label.setText(message)
+        # 后台确认归零后才把按钮文案改回来
+        if message.startswith("Paused:") and self._runner is not None:
+            self.pause_btn.setText("Resume")
 
     def _on_reading(self, reading, voltage, phase: str) -> None:
         if reading.usable:
@@ -643,6 +710,7 @@ class LaserPowerWindow(QWidget):
         self.live_label.setText(text)
 
         if self._writer is not None:
+            self._rewrite_config()
             self.log.append(f"Results saved to {self._writer.paths.directory}")
             self._writer.close()
             self._writer = None
@@ -686,17 +754,9 @@ class LaserPowerWindow(QWidget):
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid parameters", str(exc))
             return
-        # 另存时把当前绑定也写进去，否则文件无法重建本次实验
-        daq = self.daq_selector.device
-        meter = self.meter_selector.device
-        if daq is not None and meter is not None:
-            self.config.instruments = self._effective_instruments(daq, meter)
-        elif self.channel_edit.text().strip():
-            instruments = dict(self.config.instruments or {})
-            daq_binding = dict(instruments.get("daq") or {})
-            daq_binding["channel"] = self.channel_edit.text().strip()
-            instruments["daq"] = daq_binding
-            self.config.instruments = instruments
+        # 另存只写**请求值**，不做任何设备通信：运行期间主线程插一次
+        # SCPI 查询会打断后台在途的问答（丢回复）。
+        self.config.instruments = self._requested_instruments()
         self.config.save(path)
         self.log.append(f"Config saved to {path}")
 

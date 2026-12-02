@@ -200,3 +200,16 @@ register(ExperimentType(
 `(point_index, attempt)` 的行去匹配 `raw.csv` 中 `phase=acquisition`
 的记录。暂停重测时旧的半批数据会保留，但它的 `attempt` 比 summary
 里最终采用的小，因此不会被算进汇总。
+
+**这条规则只在 `status=ok` 且 `valid_n > 0` 的点上成立。** 失败、超时、
+取消的点没有可恢复的正式汇总：
+
+- `status=failed` / `timeout` → 该点没有有效的正式批次，`valid_n` 为 0
+- 中途取消时 `raw.csv` 里可能留下几条已写入的 acquisition 记录，
+  但它们**不构成一次完成的汇总**
+
+离线读取时先看 `status` 和 `valid_n`，再数一数选中的读数是否等于
+`valid_n`；三者不一致就说明这一点的汇总不完整，不要用它算均值。
+
+也就是说：**一行 summary 的存在不等于"这批数据进了均值"** ——
+它是"这一点跑过"，是否可用要看 `status`、`valid_n` 和实际选中条数。
