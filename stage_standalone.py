@@ -486,6 +486,29 @@ class GpibTransport(Transport):
                 f"VISA resource {self.address!r} is not open")
         return self._res
 
+    def configure_scpi(self, *, read_termination: str | None,
+                       write_termination: str) -> None:
+        """Configure text I/O for a specific driver without changing raw I/O defaults."""
+        try:
+            resource = self._require()
+            resource.read_termination = read_termination
+            resource.write_termination = write_termination
+        except Exception as exc:
+            raise TransportError(f"VISA termination setup failed: {exc}") from exc
+
+    def query_text(self, command: str) -> str:
+        """Use PyVISA's message-based query, including its termination handling."""
+        try:
+            return self._require().query(command)
+        except Exception as exc:
+            raise TransportError(f"VISA query failed: {exc}") from exc
+
+    def write_text(self, command: str) -> None:
+        try:
+            self._require().write(command)
+        except Exception as exc:
+            raise TransportError(f"VISA write failed: {exc}") from exc
+
     def write(self, data: bytes) -> None:
         res = self._require()
         try:

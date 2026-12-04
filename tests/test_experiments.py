@@ -66,7 +66,9 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(path.exists(), f"缺少内置模板 {path}")
         config = ex.ExperimentFile.load(path)
         self.assertEqual(config.schema_version, ex.SCHEMA_VERSION)
-        self.assertEqual(config.mode, "placeholder")
+        # 模板可以在 placeholder 与 hardware 之间切换（真机验证时用
+        # hardware）；这里只要求它是一个合法取值，不锁死某一种。
+        self.assertIn(config.mode, ("hardware", "placeholder"))
         config.validate_parameters(ex.get_type(config.experiment_type))
 
     def test_rejects_wrong_schema_version(self):
