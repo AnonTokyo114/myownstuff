@@ -799,17 +799,22 @@ class LaserPowerWindow(QWidget):
         cancelled = bool(self._cancelled)
         self._cancelled = False
 
-        failed = [r for r in results if r.status != "ok"]
+        # 完成数和中断数必须分开：results 里包含被 Stop 打断的那个点，
+        # 直接 len(results) 会把"采到一半"算成"已完成"。
+        completed = [r for r in results if r.status == "ok"]
+        not_ok = [r for r in results if r.status != "ok"]
         if error:
             self.log.append(f"Run failed: {error}")
             text = f"Failed: {error}"
         elif cancelled:
-            text = f"Stopped: {len(results)} point(s) completed"
-        elif failed:
-            text = (f"Finished: {len(results)} point(s), "
-                    f"{len(failed)} not ok")
+            text = f"Stopped: {len(completed)} completed"
+            if not_ok:
+                text += f", {len(not_ok)} interrupted"
+        elif not_ok:
+            text = (f"Finished: {len(completed)} completed, "
+                    f"{len(not_ok)} not ok")
         else:
-            text = f"Completed: {len(results)} point(s)"
+            text = f"Completed: {len(completed)} point(s)"
         if self._exit_zero_state == "unknown":
             text += " · output state UNKNOWN (zero on exit failed)"
         self.live_label.setText(text)

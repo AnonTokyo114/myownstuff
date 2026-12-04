@@ -385,10 +385,13 @@ class LaserPowerRunner:
         while True:
             self._check_control()
             if time.monotonic() > deadline:
-                judge.reset()
+                # 先取原因再抛：judge.last 是**上一次**窗口的判定，
+                # 之前这里先 reset() 再读，等于把原因清空了，
+                # 日志只剩"超时"看不出是 SD 还是 drift 超标。
+                reason = judge.last.reason if judge.last else ""
                 raise PointFailed(
                     f"did not settle within {self.stability.timeout_s:g} s"
-                    + (f" ({judge.last.reason})" if judge.last else ""))
+                    + (f" ({reason})" if reason else ""))
 
             reading = self._read()
             if reading is None:

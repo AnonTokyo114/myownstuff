@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QScrollArea,
     QSplitter,
     QTabWidget,
@@ -45,9 +46,21 @@ from core import csvdata as cd
 from ui.workers import run_async
 
 
-def _field(text: str, width: int = 10) -> QLineEdit:
+def _field(text: str, width: int | None = None) -> QLineEdit:
+    """一个带占位提示的输入框。
+
+    默认**不锁死宽度**：布局分配多少就用多少，最小宽度保证能看清
+    "-1.23e-05" 这种值。原来默认固定 10 px，输入框只剩一条细缝。
+    """
     edit = QLineEdit()
-    edit.setFixedWidth(width)
+    if width is not None:
+        edit.setFixedWidth(width)
+    else:
+        # 能看清 "-1.23e-05" 就够了，再宽就浪费横向空间
+        edit.setMinimumWidth(96)
+        edit.setMaximumWidth(150)
+        edit.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed)
     edit.setPlaceholderText(text)
     return edit
 
