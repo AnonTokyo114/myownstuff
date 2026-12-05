@@ -55,19 +55,36 @@ class FitResult:
     equation: str
     #: 参与拟合的点数
     points: int
+    #: 拟合时的参考原点和半宽：``u = (x - x_offset) / x_half``
+    x_offset: float = 0.0
+    x_half: float = 1.0
+    #: **在归一化坐标 u 下的系数**，``predict`` 用它们。
+    #: ``coefficients`` 是换算回原坐标的形式，只用于显示 —— 在
+    #: 1.7e9 这种 x 上直接代入会因为 1e18 量级相减而失去精度。
+    scaled_coefficients: tuple[float, ...] = ()
+
+    def _u(self, x):
+        values = np.asarray(x, dtype=float)
+        return (values - self.x_offset) / self.x_half
 
     def predict(self, x):
-        """按拟合出的模型算 y。接受标量或 ndarray。"""
-        values = np.asarray(x, dtype=float)
+        """按拟合出的模型算 y。接受标量或 ndarray。
+
+        计算一律在归一化坐标里做：x 很大或很小时，直接代入原系数的
+        二次式会剧烈抵消，R² 都能算成负数。
+        """
+        if not self.scaled_coefficients:
+            raise FitError(f"Model {self.kind!r} has no prediction")
+        u = self._u(x)
         if self.kind == "linear":
-            a, b = self.coefficients
-            return a * values + b
+            a, b = self.scaled_coefficients
+            return a * u + b
         if self.kind == "quadratic":
-            a, b, c = self.coefficients
-            return a * values ** 2 + b * values + c
+            a, b, c = self.scaled_coefficients
+            return a * u ** 2 + b * u + c
         if self.kind == "exponential":
-            a, b = self.coefficients
-            return a * np.exp(b * values)
+            a, b = self.scaled_coefficients
+            return a * np.exp(b * u)
         raise FitError(f"Model {self.kind!r} has no prediction")
 
     def summary(self) -> str:
@@ -113,6 +130,29 @@ def _r_squared(ys: np.ndarray, predicted: np.ndarray) -> float | None:
     return 1.0 - ss_res / ss_tot
 
 
+def _normalise_x(xs: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """把 x 换成以中心为原点、按半宽缩放的坐标。
+
+    直接拿 1.7e9 附近的 x 去拟合二次曲线，设计矩阵的条件数会大到
+    把 R² 从 1 拖到 0.9 附近；中心化 + 缩放之后数值才正常。
+    返回 ``(x_scaled, x_offset, scale)``。
+    """
+    offset = float(np.mean(xs))
+    half = float(np.ptp(xs)) / 2.0
+    if half == 0.0:
+        raise FitError("All x values are identical; cannot fit.")
+    return (xs - offset) / half, offset, half
+
+
+def _finite_result(*values: float) -> None:
+    """拟合结果里有非有限值时，转成 FitError 而不是让 nan 传播下去。"""
+    for value in values:
+        if not math.isfinite(float(value)):
+            raise FitError(
+                "The fit overflowed or produced a non-finite result. The "
+                "data spans too many orders of magnitude for this model.")
+
+
 def _format(value: float) -> str:
     return f"{value:.6g}"
 
@@ -141,30 +181,70 @@ def fit(x, y, kind: str) -> FitResult:
     if kind == "linear":
         if xs.size < 2:
             raise FitError("Linear fit needs at least 2 points.")
-        a, b = np.polyfit(xs, ys, 1)
-        predicted = a * xs + b
-        return FitResult(
-            kind=kind, coefficients=(float(a), float(b)),
-            r_squared=_r_squared(ys, predicted),
-            equation="y = " + _term(float(a), "x", first=True)
-            + " " + _term(float(b), "", first=False),
+        if len(np.unique(xs)) < 2:
+            raise FitError(
+                "Linear fit needs at least 2 distinct x values.")
+        scaled, offset, half = _normalise_x(xs)
+        slope_s, intercept_s = np.polyfit(scaled, ys, 1)
+        # 换算回原坐标：y = slope_s·(x-offset)/half + intercept_s
+        slope = float(slope_s) / half
+        intercept = float(intercept_s) - slope * offset
+        _finite_result(slope, intercept)
+        result = FitResult(
+            kind=kind, coefficients=(slope, intercept),
+            r_squared=None,
+            equation="y = " + _term(slope, "x", first=True)
+            + " " + _term(intercept, "", first=False),
             points=int(xs.size),
+            x_offset=offset, x_half=half,
+            scaled_coefficients=(float(slope_s), float(intercept_s)),
+        )
+        predicted = result.predict(xs)
+        return FitResult(
+            kind=result.kind, coefficients=result.coefficients,
+            r_squared=_r_squared(ys, predicted),
+            equation=result.equation, points=result.points,
+            x_offset=result.x_offset, x_half=result.x_half,
+            scaled_coefficients=result.scaled_coefficients,
         )
 
     if kind == "quadratic":
         if xs.size < 3:
             raise FitError(
                 f"Quadratic fit needs at least 3 points, got {xs.size}.")
-        a, b, c = np.polyfit(xs, ys, 2)
-        predicted = a * xs ** 2 + b * xs + c
-        r2 = _r_squared(ys, predicted)
-        return FitResult(
-            kind=kind, coefficients=(float(a), float(b), float(c)),
-            r_squared=r2,
-            equation=("y = " + _term(float(a), "x²", first=True) + " "
-                      + _term(float(b), "x", first=False) + " "
-                      + _term(float(c), "", first=False)),
+        # 欠秩：只有两个不同的 x（哪怕有很多重复点）时，二次曲线不是
+        # 唯一的 —— 无数条抛物线都能穿过这两列。
+        distinct = len(np.unique(xs))
+        if distinct < 3:
+            raise FitError(
+                f"Quadratic fit needs at least 3 distinct x values, got "
+                f"{distinct}. With only {distinct} distinct x values the "
+                f"parabola is not uniquely determined.")
+        scaled, offset, half = _normalise_x(xs)
+        sa, sb, sc = (float(v) for v in np.polyfit(scaled, ys, 2))
+        # u = (x - offset)/half
+        # y = sa·u² + sb·u + sc  ->  展开回 x（只用于显示）
+        a = sa / (half ** 2)
+        b = sb / half - 2.0 * a * offset
+        c = sc - sb / half * offset + a * offset ** 2
+        _finite_result(a, b, c)
+        result = FitResult(
+            kind=kind, coefficients=(a, b, c),
+            r_squared=None,
+            equation=("y = " + _term(a, "x²", first=True) + " "
+                      + _term(b, "x", first=False) + " "
+                      + _term(c, "", first=False)),
             points=int(xs.size),
+            x_offset=offset, x_half=half,
+            scaled_coefficients=(sa, sb, sc),
+        )
+        predicted = result.predict(xs)
+        return FitResult(
+            kind=result.kind, coefficients=result.coefficients,
+            r_squared=_r_squared(ys, predicted),
+            equation=result.equation, points=result.points,
+            x_offset=result.x_offset, x_half=result.x_half,
+            scaled_coefficients=result.scaled_coefficients,
         )
 
     # exponential：y = a·exp(b·x)，先看能不能取对数
@@ -175,21 +255,51 @@ def fit(x, y, kind: str) -> FitResult:
             "Exponential fit needs y values that are all positive (or all "
             "negative); the data crosses zero, so y = a·exp(b·x) cannot "
             "represent it.")
+    if len(np.unique(xs)) < 2:
+        raise FitError(
+            "Exponential fit needs at least 2 distinct x values.")
     sign = 1.0 if positive else -1.0
     magnitudes = ys * sign
-    try:
-        log_y = np.log(magnitudes)
-    except FloatingPointError as exc:
-        raise FitError(f"Could not take the log of the data: {exc}") from exc
-    b, log_a = np.polyfit(xs, log_y, 1)
+    with np.errstate(divide="raise", invalid="raise"):
+        try:
+            log_y = np.log(magnitudes)
+        except FloatingPointError as exc:
+            raise FitError(
+                f"Could not take the log of the data: {exc}") from exc
+
+    # **以 x 的中心为参考原点**：x 整体偏移很大时（例如 1000…1004），
+    # 直接拟合 a·exp(b·x) 会让 exp(b·x) 立刻溢出，或者把 b 压成 0。
+    scaled, offset, half = _normalise_x(xs)
+    b_scaled, log_a = np.polyfit(scaled, log_y, 1)
     a = sign * math.exp(float(log_a))
-    predicted = a * np.exp(float(b) * xs)
+    b = float(b_scaled) / half
+    _finite_result(a, b)
+
     result = FitResult(
-        kind=kind, coefficients=(float(a), float(b)),
-        r_squared=_r_squared(ys, predicted),
-        equation=f"y = {_format(a)}·exp({_format(float(b))}·x)",
+        kind=kind, coefficients=(a, b),
+        r_squared=None,
+        equation=(f"y = {_format(a)}·exp({_format(b)}·(x "
+                  f"{'−' if offset >= 0 else '+'} {_format(abs(offset))}))"),
         points=int(xs.size),
+        x_offset=offset, x_half=half,
+        scaled_coefficients=(a, float(b_scaled)),
     )
+    with np.errstate(over="raise", invalid="raise"):
+        try:
+            predicted = result.predict(xs)
+        except FloatingPointError as exc:
+            raise FitError(
+                f"Exponential fit overflowed on this data: {exc}") from exc
+    if not np.all(np.isfinite(predicted)):
+        raise FitError(
+            "Exponential fit produced non-finite predictions; the data "
+            "grows too fast for this model.")
     # 取对数后线性拟合的 R² 是 log 空间的；这里报的是**原空间**的
     # R²，跟另外两个模型可比。
-    return result
+    return FitResult(
+        kind=result.kind, coefficients=result.coefficients,
+        r_squared=_r_squared(ys, predicted),
+        equation=result.equation, points=result.points,
+        x_offset=result.x_offset, x_half=result.x_half,
+        scaled_coefficients=result.scaled_coefficients,
+    )

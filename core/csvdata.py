@@ -339,14 +339,17 @@ def render(fig, series: list[Series], spec: PlotSpec) -> None:
     marker = spec.marker or None
     linestyle = None if spec.linestyle == "None" else spec.linestyle
 
-    fit_lines: list[str] = []
+    # 每个子图**各自**一份说明：分开布局时把两条曲线的文字都塞进
+    # 第一幅，等于第一幅重复、第二幅什么都没有。
+    fit_notes: dict[int, list[str]] = {i: [] for i in range(len(axes))}
 
     try:
         if separate:
-            for ax, (x, y, label, xcol, ycol) in zip(axes, series):
+            for index, (ax, (x, y, label, xcol, ycol)) in enumerate(
+                    zip(axes, series)):
                 draw_series(ax, x, y, label, spec.plot_type,
                             marker, linestyle, spec.markersize)
-                _draw_fit(ax, x, y, spec.fit, label, fit_lines)
+                _draw_fit(ax, x, y, spec.fit, label, fit_notes[index])
                 ax.set_title(label, fontsize=10)
                 ax.set_xlabel(spec.xlabel or xcol)
                 ax.set_ylabel(spec.ylabel or ycol)
@@ -355,7 +358,7 @@ def render(fig, series: list[Series], spec: PlotSpec) -> None:
             for x, y, label, _xcol, _ycol in series:
                 draw_series(ax, x, y, label, spec.plot_type,
                             marker, linestyle, spec.markersize)
-                _draw_fit(ax, x, y, spec.fit, label, fit_lines)
+                _draw_fit(ax, x, y, spec.fit, label, fit_notes[0])
             default_ylabel = series[0][4] if len(series) == 1 else ""
             ax.set_xlabel(spec.xlabel or series[0][3])
             ax.set_ylabel(spec.ylabel or default_ylabel)
@@ -365,14 +368,14 @@ def render(fig, series: list[Series], spec: PlotSpec) -> None:
         for ax in axes:
             if spec.grid:
                 ax.grid(True, alpha=0.3)
-            if fit_lines and spec.legend:
-                # 拟合结果放在图内左下：方程 + R²，跟着图一起保存。
-                # 左对齐而不是右对齐 —— 右对齐时文本框的左边缘会随内容
-                # 变长向左长，窄画布上容易被裁掉开头。
-                first_ax = axes[0]
-                first_ax.text(
-                    0.01, 0.02, "\n".join(fit_lines),
-                    transform=first_ax.transAxes, ha="left", va="bottom",
+            notes = fit_notes.get(axes.index(ax), [])
+            if notes and spec.legend:
+                # 拟合结果放在**对应**子图的左下：方程 + R²，跟着图
+                # 一起保存。左对齐而不是右对齐 —— 右对齐时文本框的
+                # 左边缘会随内容变长向左长，窄画布上容易被裁掉开头。
+                ax.text(
+                    0.01, 0.02, "\n".join(notes),
+                    transform=ax.transAxes, ha="left", va="bottom",
                     fontsize=8, family="monospace",
                     bbox=dict(boxstyle="round,pad=0.3",
                               facecolor="white", alpha=0.75,

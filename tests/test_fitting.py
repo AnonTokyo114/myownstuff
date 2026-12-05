@@ -89,17 +89,19 @@ class ExponentialTests(unittest.TestCase):
         x = np.linspace(0.0, 4.0, 20)
         y = 3.0 * np.exp(0.5 * x)
         result = fit(x, y, "exponential")
-        a, b = result.coefficients
-        self.assertAlmostEqual(a, 3.0, places=6)
-        self.assertAlmostEqual(b, 0.5, places=6)
+        # 系数是在参考原点 x_offset 处的形式（a 是 x=x_offset 时的值），
+        # 所以验证预测而不是原来的 3.0
+        self.assertAlmostEqual(result.coefficients[1], 0.5, places=6)
+        np.testing.assert_allclose(result.predict(x), y, rtol=1e-6)
         self.assertAlmostEqual(result.r_squared, 1.0, places=6)
 
     def test_negative_data_is_handled_with_a_sign(self):
         x = np.linspace(0.0, 3.0, 10)
         result = fit(x, -2.0 * np.exp(0.7 * x), "exponential")
-        a, b = result.coefficients
-        self.assertAlmostEqual(a, -2.0, places=6)
-        self.assertAlmostEqual(b, 0.7, places=6)
+        self.assertLess(result.coefficients[0], 0.0, "符号应该带在首项上")
+        self.assertAlmostEqual(result.coefficients[1], 0.7, places=6)
+        np.testing.assert_allclose(result.predict(x),
+                                   -2.0 * np.exp(0.7 * x), rtol=1e-6)
 
     def test_refuses_data_that_crosses_zero(self):
         x = np.array([0.0, 1.0, 2.0, 3.0])
@@ -211,3 +213,112 @@ class RenderIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NumericalStabilityTests(unittest.TestCase):
+    """x 大幅偏移、重复 x、多子图 —— 这三处最容易悄悄出错。"""
+
+    def test_exponential_with_large_x_offset(self):
+        """x 在 1000 附近时不能用 a·exp(b·x) 直接算，会溢出。"""
+        x = 1000.0 + np.arange(5)
+        y = np.exp(-(x - 1000.0))
+        result = fit(x, y, "exponential")
+        self.assertAlmostEqual(result.r_squared, 1.0, places=6)
+        pred = result.predict(x)
+        self.assertTrue(np.all(np.isfinite(pred)))
+        np.testing.assert_allclose(pred, y, rtol=1e-9)
+
+    def test_exponential_growth_with_offset_is_finite(self):
+        x = 1000.0 + np.arange(5)
+        y = np.exp(x - 1000.0)
+        result = fit(x, y, "exponential")
+        self.assertIsNotNone(result.r_squared)
+        self.assertFalse(np.isnan(result.r_squared))
+        self.assertTrue(np.all(np.isfinite(result.predict(x))))
+
+    def test_exponential_refuses_unrepresentable_growth(self):
+        """数据增长到模型无法表示时，报 FitError 而不是返回 nan。"""
+        x = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+        y = np.array([1.0, 1e10, 1e100, 1e200, 1e300])
+        try:
+            result = fit(x, y, "exponential")
+        except FitError:
+            return          # 明确拒绝，符合预期
+        self.assertTrue(np.all(np.isfinite(result.predict(x))),
+                        "如果接受了，predict 就不能给出 nan/inf")
+
+    def test_quadratic_with_large_x_offset(self):
+        """1.7e9 附近的 x：直接拟合会把 R² 拖到 0.9 左右。"""
+        x = 1.7e9 + np.arange(5.0)
+        y = np.array([0.0, 1.0, 4.0, 9.0, 16.0])
+        result = fit(x, y, "quadratic")
+        self.assertAlmostEqual(result.r_squared, 1.0, places=6)
+        # 1.7e9 的 x 上，float64 本身只有约 1e-7 的相对精度，
+        # 预测值的绝对误差在 1e-5 量级是可接受的
+        pred = result.predict(x)
+        np.testing.assert_allclose(pred, y, atol=1e-4)
+
+    def test_linear_with_large_x_offset(self):
+        x = 1.7e9 + np.arange(5.0)
+        y = 3.0 * (x - 1.7e9) + 7.0
+        result = fit(x, y, "linear")
+        self.assertAlmostEqual(result.r_squared, 1.0, places=6)
+        np.testing.assert_allclose(result.predict(x), y, rtol=1e-6)
+
+    def test_quadratic_needs_three_distinct_x(self):
+        """两个不同 x 的重复数据不能确定唯一抛物线。"""
+        x = np.array([0.0, 0.0, 1.0, 1.0])
+        y = np.array([1.0, 2.0, 3.0, 4.0])
+        with self.assertRaises(FitError) as ctx:
+            fit(x, y, "quadratic")
+        self.assertIn("distinct", str(ctx.exception))
+
+    def test_linear_needs_two_distinct_x(self):
+        with self.assertRaises(FitError):
+            fit(np.array([2.0, 2.0, 2.0]), np.array([1.0, 2.0, 3.0]),
+                "linear")
+
+    def test_quadratic_with_repeated_but_enough_x(self):
+        """三个不同 x、有重复点 —— 这是合法的。"""
+        x = np.array([0.0, 0.0, 1.0, 2.0, 2.0])
+        y = x ** 2 + 1.0
+        result = fit(x, y, "quadratic")
+        self.assertAlmostEqual(result.r_squared, 1.0, places=6)
+
+
+class SubplotAnnotationTests(unittest.TestCase):
+    def setUp(self):
+        import matplotlib
+        matplotlib.use("Agg")
+        from matplotlib.figure import Figure
+        self.Figure = Figure
+
+    def test_each_subplot_gets_its_own_note(self):
+        from core import csvdata as cd
+        x = np.linspace(0.0, 4.0, 15)
+        series = [
+            (x, 2.0 * x + 1.0, "A", "x", "y"),
+            (x, 0.5 * x ** 2 - 1.0, "B", "x", "y"),
+        ]
+        fig = self.Figure()
+        cd.render(fig, series, cd.PlotSpec(fit="linear", separate=True))
+        self.assertEqual(len(fig.axes), 2)
+        for index, ax in enumerate(fig.axes):
+            texts = [t.get_text() for t in ax.texts]
+            self.assertEqual(len(texts), 1,
+                             f"子图 {index} 应该有且只有一条说明")
+            self.assertIn("R²", texts[0])
+
+    def test_combined_layout_puts_all_notes_on_one_axes(self):
+        from core import csvdata as cd
+        x = np.linspace(0.0, 4.0, 15)
+        series = [
+            (x, 2.0 * x + 1.0, "A", "x", "y"),
+            (x, -1.0 * x + 3.0, "B", "x", "y"),
+        ]
+        fig = self.Figure()
+        cd.render(fig, series, cd.PlotSpec(fit="linear", separate=False))
+        texts = [t.get_text() for t in fig.axes[0].texts]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("A:", texts[0])
+        self.assertIn("B:", texts[0])
