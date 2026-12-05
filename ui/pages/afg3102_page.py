@@ -20,21 +20,30 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from core.afg3102 import (
+    HIGH_Z,
+    USER_SLOTS,
     WAVEFORM_LABELS,
     AfgError,
     ChannelState,
-    HIGH_Z,
+    define_pulse_sequence,
+    define_rect_pulse,
+    define_sine,
+    define_sine_noise,
+    define_step,
+    normalise_waveform,
 )
 from ui.theme import apply_theme
 from ui.widgets import DeviceSelector, LogPane
@@ -214,6 +223,201 @@ class _ChannelPanel(QFrame):
         self.status.setText("Could not read this channel")
 
 
+class _WaveformPanel(QFrame):
+    """任意波形的模板、预览与上传。只发信号，不做 I/O。"""
+
+    def __init__(self, owner: "Afg3102Page") -> None:
+        super().__init__()
+        self.setObjectName("formBox")
+        self._owner = owner
+        self._samples = None
+        self._build()
+
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(6)
+
+        title = QLabel("Arbitrary waveform")
+        title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        outer.addWidget(title)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(5)
+        row = 0
+
+        grid.addWidget(QLabel("Template"), row, 0)
+        self.template_box = QComboBox()
+        for label, key in (
+            ("Sine", "sine"),
+            ("Sine + noise", "sine_noise"),
+            ("Repeat ramp", "step"),
+            ("Rectangular pulse", "rect_pulse"),
+        ):
+            self.template_box.addItem(label, key)
+        grid.addWidget(self.template_box, row, 1)
+        row += 1
+
+        grid.addWidget(QLabel("Points"), row, 0)
+        self.points_spin = QSpinBox()
+        self.points_spin.setRange(2, 131072)
+        self.points_spin.setValue(1000)
+        grid.addWidget(self.points_spin, row, 1)
+        row += 1
+
+        grid.addWidget(QLabel("Target USER slot"), row, 0)
+        self.slot_box = QComboBox()
+        for slot in USER_SLOTS:
+            self.slot_box.addItem(f"USER{slot}", slot)
+        grid.addWidget(self.slot_box, row, 1)
+        row += 1
+
+        grid.addWidget(QLabel("Preview"), row, 0)
+        self.preview_label = QLabel("—")
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setObjectName("pageSubtitle")
+        grid.addWidget(self.preview_label, row, 1, 1, 3)
+        row += 1
+
+        outer.addLayout(grid)
+
+        buttons = QHBoxLayout()
+        self.build_btn = QPushButton("Build preview")
+        self.import_btn = QPushButton("Import CSV/NPY…")
+        self.upload_btn = QPushButton("Upload")
+        self.upload_btn.setObjectName("primary")
+        self.select_btn = QPushButton("Use on CH")
+        self.cancel_btn = QPushButton("Cancel")
+        for button in (self.build_btn, self.import_btn, self.upload_btn,
+                       self.select_btn, self.cancel_btn):
+            buttons.addWidget(button)
+        outer.addLayout(buttons)
+
+        self.channel_box = QComboBox()
+        self.channel_box.addItem("CH1", 1)
+        self.channel_box.addItem("CH2", 2)
+        outer.addWidget(self.channel_box)
+
+        self.status = QLabel("No waveform loaded")
+        self.status.setWordWrap(True)
+        self.status.setObjectName("pageSubtitle")
+        outer.addWidget(self.status)
+
+        # ---- 预览图 ----
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        self.figure = Figure(figsize=(5.2, 1.6), layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.setMinimumHeight(150)
+        outer.addWidget(self.canvas)
+
+        self.build_btn.clicked.connect(self.build_preview)
+        self.import_btn.clicked.connect(self.import_file)
+        self.upload_btn.clicked.connect(self.upload)
+        self.select_btn.clicked.connect(self.use_on_channel)
+        self.cancel_btn.clicked.connect(self.cancel)
+
+    # ------------------------------------------------------------------
+    def samples(self):
+        return self._samples
+
+    def build_preview(self) -> None:
+        key = self.template_box.currentData()
+        points = int(self.points_spin.value())
+        try:
+            if key == "sine":
+                self._samples = define_sine(points)
+            elif key == "sine_noise":
+                self._samples = define_sine_noise(points)
+            elif key == "step":
+                self._samples = define_step(points)
+            elif key == "rect_pulse":
+                self._samples = define_rect_pulse(points)
+            else:
+                raise ValueError(f"Unknown template {key!r}")
+            self._describe()
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            self._samples = None
+
+    def import_file(self) -> None:
+        path, _f = QFileDialog.getOpenFileName(
+            self, "Import waveform", "",
+            "Waveform data (*.csv *.npy);;All files (*)")
+        if not path:
+            return
+        try:
+            import numpy as np
+            if path.lower().endswith(".npy"):
+                data = np.load(path)
+            else:
+                data = np.loadtxt(path, delimiter=",")
+            flat = np.asarray(data, dtype=float).reshape(-1)
+            wave = normalise_waveform(flat)
+        except Exception as exc:                     # noqa: BLE001
+            self.status.setText(f"Import failed: {exc}")
+            self._samples = None
+            return
+        self._samples = flat
+        self.status.setText(
+            f"Imported {wave.points} points from {path.split('/')[-1]} "
+            f"(peak {wave.peak:.4g})")
+        self._redraw()
+
+    def _describe(self) -> None:
+        wave = normalise_waveform(self._samples)
+        key = self.template_box.currentData()
+        text = (f"{wave.points} points, peak {wave.peak:.4g}, "
+                f"DAC {min(wave.dac)}..{max(wave.dac)}")
+        if key == "step":
+            text += (" · one period; the ramp restarts every period, "
+                     "this is not a single step")
+        self.status.setText(text)
+        self._redraw()
+
+    def _redraw(self) -> None:
+        self.figure.clear()
+        if self._samples is None:
+            self.canvas.draw_idle()
+            return
+        import numpy as np
+        ax = self.figure.add_subplot(111)
+        ax.plot(np.asarray(self._samples, dtype=float), linewidth=1.0,
+                color="#2f6fb0")
+        ax.set_title("One period (normalised to peak)", fontsize=8)
+        ax.tick_params(labelsize=7)
+        ax.grid(True, alpha=0.25)
+        self.canvas.draw_idle()
+
+    # ------------------------------------------------------------------
+    def upload(self) -> None:
+        if self._samples is None:
+            self.status.setText("Build or import a waveform first")
+            return
+        slot = int(self.slot_box.currentData())
+        self._owner.upload_waveform(self._samples, slot, self)
+
+    def use_on_channel(self) -> None:
+        if self._samples is None:
+            self.status.setText("Build or import a waveform first")
+            return
+        slot = int(self.slot_box.currentData())
+        channel = int(self.channel_box.currentData())
+        self._owner.select_user_waveform(channel, slot, self)
+
+    def cancel(self) -> None:
+        self._owner.cancel_operations()
+
+    def set_busy(self, busy: bool) -> None:
+        for button in (self.build_btn, self.import_btn, self.upload_btn,
+                       self.select_btn, self.cancel_btn):
+            button.setEnabled(not busy)
+        for widget in (self.template_box, self.points_spin, self.slot_box,
+                       self.channel_box):
+            widget.setEnabled(not busy)
+
+
 class Afg3102Page(QWidget):
     def __init__(self) -> None:
         super().__init__()
@@ -267,9 +471,20 @@ class Afg3102Page(QWidget):
             panel.off_btn.clicked.connect(
                 lambda _=False, c=channel: self.set_output(c, False))
 
+        # 通道和波形放进**同一个**滚动区：否则波形面板会把通道区
+        # 挤成只剩标题行。
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(10)
+        content_layout.addWidget(body)
+        self.waveform_panel = _WaveformPanel(self)
+        content_layout.addWidget(self.waveform_panel)
+        content_layout.addStretch(1)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setWidget(body)
+        scroll.setWidget(content)
         outer.addWidget(scroll, 1)
 
         global_row = QHBoxLayout()
@@ -494,6 +709,106 @@ class Afg3102Page(QWidget):
                            still_valid=lambda: True)
 
     # ------------------------------------------------------------------
+    def upload_waveform(self, samples, slot: int, panel) -> None:
+        """上传事务。
+
+        **上传本身不可中途取消** —— VISA 的二进制传输一旦开始就要等它
+        结束或超时。Cancel 只作废这次的回调，避免旧事务的结果覆盖界面；
+        仪器端的状态以事务结束后的读回为准。
+        """
+        device = self.device
+        if device is None:
+            panel.status.setText("Connect to the AFG first")
+            return
+        if self._busy:
+            panel.status.setText("Busy, try again in a moment")
+            return
+        self._session += 1
+        session = self._session
+        self._busy = True
+        self._update_controls()
+        panel.set_busy(True)
+        panel.status.setText(f"Uploading to USER{slot}…")
+
+        def progress(message: str) -> None:
+            # 只更新文本，不碰其它控件；后台线程里调用是安全的
+            panel.status.setText(message)
+
+        def work():
+            return device.upload_waveform(samples, slot=slot,
+                                          on_progress=progress)
+
+        def done(wave) -> None:
+            self._busy = False
+            self._update_controls()
+            panel.set_busy(False)
+            if session != self._session:
+                return
+            panel.status.setText(
+                f"USER{slot} ready: {wave.points} points, "
+                f"peak {wave.peak:.4g}. Output is unchanged — use "
+                f"«Use on CH» then Output ON when ready.")
+            self._log(f"Uploaded {wave.points} points to USER{slot}")
+
+        def failed(message: str) -> None:
+            self._busy = False
+            self._update_controls()
+            panel.set_busy(False)
+            if session != self._session:
+                self._log(f"Upload failed (superseded): {message}")
+                return
+            panel.status.setText(f"Upload failed: {message}")
+            self._log(f"Upload failed: {message}")
+
+        self.waveform_panel.set_busy(True)
+        self._tasks.submit(work, on_done=done, on_failed=failed,
+                           still_valid=lambda: True)
+
+    def select_user_waveform(self, channel: int, slot: int, panel) -> None:
+        device = self.device
+        if device is None:
+            panel.status.setText("Connect to the AFG first")
+            return
+        if self._busy:
+            panel.status.setText("Busy, try again in a moment")
+            return
+
+        def work():
+            device.select_user_waveform(channel, slot)
+            return device.read_channel_state(channel)
+
+        def done(state) -> None:
+            self.panels[channel].show_state(state)
+            panel.status.setText(
+                f"CH{channel} now outputs USER{slot}. Output is "
+                f"{'ON' if state.output_on else 'OFF'}.")
+
+        self._busy = True
+        self._update_controls()
+        self._tasks.submit(work, on_done=lambda s: (
+            setattr(self, "_busy", False), done(s), self._update_controls())[1],
+            on_failed=lambda m: (
+                setattr(self, "_busy", False),
+                panel.status.setText(f"Select failed: {m}"),
+                self._log(f"Select USER{slot} failed: {m}"),
+                self._update_controls())[3])
+
+    def cancel_operations(self) -> None:
+        """作废当前会话的回调。
+
+        注意：**不会**中止已经开始的 VISA 传输 —— 那需要仪器支持，
+        这里只保证旧事务的结果不再改动界面。
+        """
+        self._session += 1
+        self._busy = False
+        self._update_controls()
+        self.waveform_panel.set_busy(False)
+        self.waveform_panel.status.setText(
+            "Cancelled in the UI; any transfer already in progress will "
+            "finish or time out on its own.")
+        self._log("Cancelled pending callbacks")
+
+    # ------------------------------------------------------------------
     def _log(self, text: str) -> None:
         if hasattr(self, "log"):
             self.log.append(text)
@@ -502,6 +817,8 @@ class Afg3102Page(QWidget):
         connected = self.device is not None
         idle = connected and not self._busy
         self.all_off_btn.setEnabled(idle)
+        if hasattr(self, "waveform_panel"):
+            self.waveform_panel.set_busy(self._busy)
         for panel in self.panels.values():
             for widget in (panel.apply_btn, panel.read_btn, panel.on_btn,
                            panel.off_btn, panel.waveform_box,

@@ -160,6 +160,26 @@ class Transport(ABC):
         """
         self.timeout = float(seconds)
 
+    # ---- 二进制块（可选能力）----------------------------------------
+    def write_binary_values(self, command: str, values, *,
+                            datatype: str = "H",
+                            is_big_endian: bool = True) -> None:
+        """发送一条命令加一个二进制数据块。
+
+        只有消息式 transport（VISA）支持这个；不支持的实现抛
+        :class:`TransportError`，**不要**静默把数据丢掉。
+        """
+        raise TransportError(
+            f"{type(self).__name__} does not support binary block writes")
+
+    def query_binary_values(self, command: str, *,
+                            datatype: str = "H",
+                            is_big_endian: bool = True,
+                            container=None):
+        """查询并解析一个二进制数据块。"""
+        raise TransportError(
+            f"{type(self).__name__} does not support binary block queries")
+
     def __repr__(self) -> str:              # pragma: no cover - 调试用
         return f"<{type(self).__name__} {self.description}>"
 
@@ -508,6 +528,41 @@ class GpibTransport(Transport):
             self._require().write(command)
         except Exception as exc:
             raise TransportError(f"VISA write failed: {exc}") from exc
+
+    def write_binary_values(self, command: str, values, *,
+                            datatype: str = "H",
+                            is_big_endian: bool = True) -> None:
+        """把一组数值按二进制块跟命令一起发出去。
+
+        ``datatype`` / ``is_big_endian`` 由调用方按仪器的数据格式给出 ——
+        transport 不猜某个型号用哪种字节序。
+        """
+        res = self._require()
+        try:
+            count = res.write_binary_values(
+                command, values, datatype=datatype,
+                is_big_endian=is_big_endian)
+        except Exception as exc:                     # noqa: BLE001
+            raise TransportError(
+                f"VISA binary write failed for {command!r}: {exc}") from exc
+        return count
+
+    def query_binary_values(self, command: str, *,
+                            datatype: str = "H",
+                            is_big_endian: bool = True,
+                            container=None):
+        res = self._require()
+        try:
+            return res.query_binary_values(
+                command, datatype=datatype,
+                is_big_endian=is_big_endian,
+                container=container) if container is not None else \
+                res.query_binary_values(
+                    command, datatype=datatype,
+                    is_big_endian=is_big_endian)
+        except Exception as exc:                     # noqa: BLE001
+            raise TransportError(
+                f"VISA binary query failed for {command!r}: {exc}") from exc
 
     def write(self, data: bytes) -> None:
         res = self._require()

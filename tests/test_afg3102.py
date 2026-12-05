@@ -469,3 +469,187 @@ class PlaceholderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ----------------------------------------------------------------------
+# 第二阶段：任意波形
+# ----------------------------------------------------------------------
+import numpy as np  # noqa: E402
+
+from core.afg3102 import (  # noqa: E402
+    DAC_MAX,
+    MAX_WAVEFORM_POINTS,
+    normalise_waveform,
+    check_waveform,
+    define_sine,
+    define_sine_noise,
+    define_step,
+    define_rect_pulse,
+    define_pulse_sequence,
+    template_times,
+    quantise_seconds,
+)
+
+
+class WaveformValidationTests(unittest.TestCase):
+    def test_rejects_non_finite(self):
+        # 长度必须合法，否则先报的是点数不足（那也是对的，只是不是
+        # 这个用例要测的东西）
+        for bad in (np.array([1.0, np.nan, 2.0]),
+                    np.array([1.0, np.inf]),
+                    np.array([np.nan, 1.0])):
+            with self.assertRaises(ValueError) as ctx:
+                normalise_waveform(bad)
+            self.assertIn("non-finite", str(ctx.exception))
+
+    def test_rejects_two_dimensional(self):
+        with self.assertRaises(ValueError) as ctx:
+            normalise_waveform(np.zeros((4, 4)) + 1.0)
+        self.assertIn("one-dimensional", str(ctx.exception))
+
+    def test_rejects_too_short_and_too_long(self):
+        with self.assertRaises(ValueError):
+            normalise_waveform(np.array([1.0]))
+        with self.assertRaises(ValueError):
+            normalise_waveform(np.ones(MAX_WAVEFORM_POINTS + 1))
+
+    def test_rejects_constant_zero(self):
+        with self.assertRaises(ValueError) as ctx:
+            normalise_waveform(np.zeros(100))
+        self.assertIn("constant zero", str(ctx.exception))
+
+    def test_dac_range_matches_the_manual_example(self):
+        wave = normalise_waveform(define_sine(1000))
+        self.assertEqual(min(wave.dac), 0)
+        self.assertEqual(max(wave.dac), DAC_MAX)
+        self.assertEqual(DAC_MAX, 16382)
+        self.assertTrue(all(0 <= v <= DAC_MAX for v in wave.dac))
+
+    def test_peak_and_scale_are_reported(self):
+        wave = normalise_waveform(np.array([-3.0, 0.0, 3.0]))
+        self.assertAlmostEqual(wave.peak, 3.0)
+        self.assertEqual(wave.points, 3)
+
+
+class TemplateTests(unittest.TestCase):
+    def test_sine_is_one_period(self):
+        wave = define_sine(8)
+        self.assertAlmostEqual(float(wave[0]), 0.0, places=6)
+        self.assertAlmostEqual(float(wave[4]), 0.0, places=6)
+        self.assertAlmostEqual(float(wave[2]), 1.0, places=6)
+
+    def test_sine_noise_is_seeded(self):
+        a = define_sine_noise(64, noise_std=0.3, seed=7)
+        b = define_sine_noise(64, noise_std=0.3, seed=7)
+        np.testing.assert_allclose(a, b)
+        self.assertAlmostEqual(float(np.max(np.abs(a))), 1.0, places=6)
+
+    def test_step_is_periodic_not_a_single_step(self):
+        """阶跃模板是一个周期的数据，重复播放会每周期回到低值。"""
+        wave = define_step(100, rise_frac=0.1)
+        self.assertEqual(len(wave), 100)
+        self.assertLess(float(wave[0]), 0.0)     # 周期开头是低的
+        self.assertGreater(float(wave[-1]), 0.0)  # 周期末尾是高的
+        # 重复播放时边界会跳回去 —— 这正是"不是单次阶跃"的意思
+        repeated = np.concatenate([wave, wave])
+        jump = float(repeated[100]) - float(repeated[99])
+        self.assertLess(jump, 0.0, "边界应该跳回低值")
+
+    def test_rect_pulse_rejects_zero_and_full_duty(self):
+        for duty in (0.0, 1.0, -0.1, 1.5):
+            with self.assertRaises(ValueError) as ctx:
+                define_rect_pulse(100, duty=duty)
+            self.assertIn("strictly between", str(ctx.exception))
+
+    def test_rect_pulse_duty_is_quantised_visibly(self):
+        wave = define_rect_pulse(100, duty=0.25)
+        high = int(np.sum(wave > 0))
+        self.assertEqual(high, 25)
+        # 量化后的实际占空比与请求值一致到这个样本
+        self.assertAlmostEqual(high / 100.0, 0.25)
+
+    def test_pulse_sequence_places_windows(self):
+        wave = define_pulse_sequence(
+            100, frequency_hz=1000.0,
+            pulses=[(0.0, 0.0002, 1.0)])
+        self.assertAlmostEqual(float(wave[0]), 1.0)
+        self.assertAlmostEqual(float(wave[50]), -1.0)
+
+
+class TimeGridTests(unittest.TestCase):
+    def test_grid_spacing_is_one_over_n_f(self):
+        points, freq = 1000, 1000.0
+        grid = template_times(points, freq)
+        self.assertAlmostEqual(float(grid[1] - grid[0]),
+                               1.0 / (points * freq), places=15)
+
+    def test_quantise_seconds_reports_the_actual_value(self):
+        count, actual = quantise_seconds(0.0004, 1000, 1000.0)
+        self.assertEqual(count, 400)
+        self.assertAlmostEqual(actual, 0.0004, places=12)
+
+    def test_quantise_rounds_to_the_grid(self):
+        count, actual = quantise_seconds(0.00045, 1000, 1000.0)
+        self.assertIn(count, (450,))
+        # 实际值必须落在网格上
+        self.assertAlmostEqual(actual, count * 1e-6, places=12)
+
+
+class UploadTests(unittest.TestCase):
+    def setUp(self):
+        self.device = PlaceholderAFG3102().connect()
+
+    def test_upload_stores_and_reports(self):
+        messages: list[str] = []
+        wave = self.device.upload_waveform(
+            define_sine(128), slot=1, on_progress=messages.append)
+        self.assertEqual(wave.points, 128)
+        self.assertEqual(len(self.device.user_slot_contents(1)), 128)
+        self.assertTrue(any("USER1 ready" in m for m in messages))
+
+    def test_upload_does_not_enable_output(self):
+        self.device.set_output(1, True)
+        self.device.set_output(1, False)
+        self.device.upload_waveform(define_sine(64), slot=2)
+        self.assertFalse(self.device.read_output(1))
+        self.assertFalse(self.device.read_output(2))
+
+    def test_overwriting_a_slot_in_use_turns_that_output_off(self):
+        """覆盖正在被通道使用的槽，必须先关掉那个通道的输出。"""
+        self.device.upload_waveform(define_sine(64), slot=2)
+        self.device.select_user_waveform(1, 2)
+        self.device.set_output(1, True)
+        self.assertTrue(self.device.read_output(1))
+
+        self.device.upload_waveform(define_rect_pulse(64, 0.3), slot=2)
+        self.assertFalse(
+            self.device.read_output(1),
+            "覆盖槽之前必须关掉引用它的通道输出")
+
+    def test_slot_holders_reports_the_referencing_channels(self):
+        self.device.upload_waveform(define_sine(32), slot=3)
+        self.device.select_user_waveform(2, 3)
+        self.assertEqual(self.device.user_slot_holders(3), [2])
+        self.assertEqual(self.device.user_slot_holders(1), [])
+
+    def test_select_requires_a_previous_upload(self):
+        with self.assertRaises(AfgError):
+            self.device.select_user_waveform(1, 4)
+
+    def test_upload_failure_is_raised(self):
+        self.device.fail_next = 1
+        with self.assertRaises(AfgError):
+            self.device.upload_waveform(define_sine(32), slot=1)
+
+    def test_bad_slot_rejected(self):
+        for slot in (0, 5, -1):
+            with self.assertRaises(ValueError):
+                self.device.upload_waveform(define_sine(32), slot=slot)
+
+    def test_output_is_not_restored_after_upload(self):
+        """上传结束后不能"顺手"把输出重新打开。"""
+        self.device.upload_waveform(define_sine(32), slot=1)
+        self.device.select_user_waveform(1, 1)
+        self.device.set_output(1, True)
+        self.device.upload_waveform(define_sine(32), slot=1)
+        self.assertFalse(self.device.read_output(1))

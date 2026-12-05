@@ -163,8 +163,8 @@ def create_device_window(kind: str):
 #: 其余的（stage / filterwheel / camera / laser / scope / others）不画图，
 #: 导入 matplotlib 纯粹是浪费 —— 它占启动时间里相当一块。
 #:
-#: 注意 DAQ **要**画：光子计数的实时曲线用 matplotlib。
-DRAWS_PLOTS = {"daq"}
+#: 注意 AFG 也要画：任意波形有预览图。
+DRAWS_PLOTS = {"daq", "afg3102"}
 
 
 def run_device_app(kind: str) -> int:

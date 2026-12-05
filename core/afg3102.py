@@ -29,6 +29,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from core.transport import Transport, TransportError
 
 #: 支持的波形助记符（SCPI）
@@ -52,6 +54,22 @@ KNOWN_MODELS = ("AFG3102", "AFG3101", "AFG3022", "AFG3021", "AFG3252", "AFG3251"
 
 #: 仪器错误队列最多读这么多条，不用 while True
 MAX_ERROR_READS = 32
+
+#: 编辑内存支持的点数范围（AFG3000 编程手册）
+MIN_WAVEFORM_POINTS = 2
+MAX_WAVEFORM_POINTS = 131_072
+
+#: DAC 编码范围。**采用手册上传示例的 0..16382**，不是 14 bit 的
+#: 0..16383 —— 手册示例如此，且实机会拒绝越界值。不要凭"14 bit"
+#: 就推断所有编码可用。
+DAC_MIN = 0
+DAC_MAX = 16_382
+
+#: USER 存储槽的数量（USER1..USER4）
+USER_SLOTS = (1, 2, 3, 4)
+
+#: 模板种类（给界面用的稳定 key）
+TEMPLATES = ("sine", "sine_noise", "step", "rect_pulse", "pulse_sequence")
 
 
 class AfgError(RuntimeError):
@@ -86,6 +104,148 @@ class WaveformData:
     peak: float
     scale: float
     warnings: list[str] = field(default_factory=list)
+
+
+# ----------------------------------------------------------------------
+# 波形处理（纯数组，不碰仪器）
+# ----------------------------------------------------------------------
+def check_waveform(samples) -> np.ndarray:
+    """把输入变成**可上传的一维浮点数组**，不合法就抛 ValueError。
+
+    拒绝：多维、长度越界、含 NaN/Inf、常量（peak 为 0，归一化没有意义）。
+    """
+    try:
+        array = np.asarray(samples, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Waveform is not numeric: {exc}") from exc
+    if array.ndim != 1:
+        raise ValueError(
+            f"Waveform must be one-dimensional, got shape {array.shape}")
+    if not (MIN_WAVEFORM_POINTS <= array.size <= MAX_WAVEFORM_POINTS):
+        raise ValueError(
+            f"Waveform must have {MIN_WAVEFORM_POINTS}.."
+            f"{MAX_WAVEFORM_POINTS} points, got {array.size}")
+    if not np.all(np.isfinite(array)):
+        bad = int(np.sum(~np.isfinite(array)))
+        raise ValueError(
+            f"Waveform contains {bad} non-finite value(s) (NaN or Inf).")
+    peak = float(np.max(np.abs(array)))
+    if peak <= 0.0:
+        raise ValueError("Waveform is constant zero; nothing to upload.")
+    return array
+
+
+def normalise_waveform(samples, *, dac_max: int = DAC_MAX) -> WaveformData:
+    """检查并归一化成一串 DAC 码。
+
+    归一化约定：按**峰值**缩放到 ±1，再线性映射到 ``[0, dac_max]``。
+    峰值本身和所用比例都留在返回值里 —— 上传的幅度由仪器的 Vpp 设置
+    决定，归一化只消除波形自身的尺度，不改变它的形状。
+    """
+    array = check_waveform(samples)
+    peak = float(np.max(np.abs(array)))
+    normalised = array / peak
+    dac = np.rint((normalised + 1.0) * (dac_max / 2.0))
+    dac = np.clip(dac, DAC_MIN, dac_max).astype(np.int64)
+    return WaveformData(dac=[int(v) for v in dac], points=int(dac.size),
+                        peak=peak, scale=dac_max / 2.0)
+
+
+def template_times(points: int, frequency_hz: float) -> np.ndarray:
+    """一个周期的时间网格。
+
+    一个周期用 N 个离散样本、重复频率 f 时，间隔是 ``1 / (N * f)``。
+    这是**模板的时间语义**，不等于仪器 DAC 的实际采样时钟。
+    """
+    if points < MIN_WAVEFORM_POINTS:
+        raise ValueError("points must be at least 2")
+    freq = _finite(frequency_hz, "Frequency")
+    if freq <= 0:
+        raise ValueError("Frequency must be positive")
+    return np.arange(points, dtype=float) / (points * freq)
+
+
+def quantise_seconds(seconds: float, points: int,
+                     frequency_hz: float) -> tuple[int, float]:
+    """把一段时长换算成样本数，并返回**量化后**的实际时长（秒）。"""
+    value = _finite(seconds, "Duration")
+    grid = template_times(points, frequency_hz)
+    step = float(grid[1] - grid[0])
+    count = int(round(value / step))
+    return count, count * step
+
+
+def define_sine(points: int = 1000) -> np.ndarray:
+    """一个周期的正弦，峰值 ±1。"""
+    t = np.linspace(0.0, 2.0 * np.pi, points, endpoint=False)
+    return np.sin(t)
+
+
+def define_sine_noise(points: int = 8192, noise_std: float = 0.2,
+                      seed: int | None = None) -> np.ndarray:
+    """一个周期的正弦 + 高斯白噪声，按峰值归一化到 1。"""
+    if noise_std < 0:
+        raise ValueError("noise_std must be >= 0")
+    rng = np.random.default_rng(seed)
+    t = np.linspace(0.0, 2.0 * np.pi, points, endpoint=False)
+    noisy = np.sin(t) + noise_std * rng.standard_normal(points)
+    peak = float(np.max(np.abs(noisy))) or 1.0
+    return noisy / peak
+
+
+def define_step(points: int = 1000, rise_frac: float = 0.05,
+                low: float = -1.0, high: float = 1.0) -> np.ndarray:
+    """**一个周期**的阶跃：先在 ``rise_frac`` 内线性上升，然后保持高位。
+
+    注意：这是按周期重复输出的一段数据。重复播放时**周期边界会跳回
+    起始低值**，所以它不是"只跳一次"的单次阶跃，界面上不要那样标。
+    """
+    if not (0.0 <= rise_frac <= 1.0):
+        raise ValueError("rise_frac must be between 0 and 1")
+    rise_points = max(1, int(points * rise_frac))
+    steady_points = points - rise_points
+    rise = np.linspace(low, high, rise_points, endpoint=False)
+    return np.concatenate([rise, np.full(steady_points, high, dtype=float)])
+
+
+def define_rect_pulse(points: int = 1000, duty: float = 0.5,
+                      low: float = -1.0, high: float = 1.0) -> np.ndarray:
+    """一个周期的矩形脉冲，占空比精确到样本。
+
+    ``duty`` 在 (0, 1) 之间。**不允许 0 或 1** —— 原脚本用
+    ``max(1, ...)`` 把 duty=0 也变成一个高电平点，等于静默改了请求。
+    """
+    if not (0.0 < duty < 1.0):
+        raise ValueError(
+            f"duty must be strictly between 0 and 1, got {duty!r} "
+            f"(a 0% or 100% pulse is not a pulse)")
+    high_points = max(1, int(round(points * duty)))
+    high_points = min(high_points, points - 1)
+    low_points = points - high_points
+    return np.concatenate([np.full(high_points, high, dtype=float),
+                           np.full(low_points, low, dtype=float)])
+
+
+def define_pulse_sequence(points: int = 10000, frequency_hz: float = 1000.0,
+                          pulses: list | None = None,
+                          low: float = -1.0,
+                          high: float = 1.0) -> np.ndarray:
+    """在一个周期内按时间窗口画若干高电平脉冲。
+
+    ``pulses`` 是 ``[(start_s, width_s, level), ...]``。重叠的窗口取
+    后写的那个；超出周期的部分被裁掉。返回**一个周期**的数据。
+    """
+    grid = template_times(points, frequency_hz)
+    period = float(grid[0] + points * (grid[1] - grid[0])) if points > 1 else 0.0
+    waveform = np.full(points, low, dtype=float)
+    for start, width, level in pulses or []:
+        start = _finite(start, "Pulse start")
+        width = _finite(width, "Pulse width")
+        if width <= 0:
+            raise ValueError("Pulse width must be positive")
+        mask = (grid >= start) & (grid < start + width)
+        waveform[mask] = float(level)
+    return waveform
 
 
 # ----------------------------------------------------------------------
@@ -434,6 +594,138 @@ class AFG3102:
         with self._lock:
             return not self.read_output(1) and not self.read_output(2)
 
+    # ---- 任意波形 ----------------------------------------------------
+    def wait_complete(self, timeout_s: float = 10.0) -> None:
+        """用 ``*OPC?`` 等到前面的操作真正结束。
+
+        比固定 sleep 可靠：仪器什么时候做完由它自己回答。
+        """
+        with self._lock:
+            previous = None
+            try:
+                previous = self.timeout_ms
+                self.transport.set_timeout(timeout_s)
+                self._query("*OPC?")
+            finally:
+                if previous is not None:
+                    self.transport.set_timeout(previous / 1000.0)
+
+    def user_slot_holders(self, slot: int) -> list[int]:
+        """哪些通道当前选中的就是 USER<slot>。"""
+        if slot not in USER_SLOTS:
+            raise ValueError(f"USER slot must be one of {USER_SLOTS}")
+        target = f"USER{slot}"
+        holders = []
+        with self._lock:
+            for channel in (1, 2):
+                try:
+                    if self.read_waveform(channel) == target:
+                        holders.append(channel)
+                except AfgError:
+                    continue
+        return holders
+
+    def upload_waveform(self, samples, *, slot: int = 1,
+                        verify: bool = True,
+                        on_progress=None) -> WaveformData:
+        """把一维数组处理成 DAC 数据、上传、验证，并复制到 USER 槽。
+
+        事务顺序（手册 + 实测惯例）::
+
+            校验数据与目标槽
+            → 关掉正在使用目标槽的通道输出
+            → 上传 EMEM
+            → *OPC? 等完成 + 查错
+            → 二进制回读**逐点**核对
+            → 复制到 USER<slot>
+            → *OPC? 等完成 + 查错
+
+        **不打开输出** —— 选择波形、应用参数之后由调用方显式开启。
+        """
+        if slot not in USER_SLOTS:
+            raise ValueError(f"USER slot must be one of {USER_SLOTS}")
+        wave = normalise_waveform(samples)
+        progress = on_progress or (lambda _m: None)
+
+        with self._lock:
+            holders = self.user_slot_holders(slot)
+            if holders:
+                progress(f"USER{slot} is in use by CH"
+                         f"{', CH'.join(str(c) for c in holders)}; "
+                         f"switching those outputs off first")
+                for channel in holders:
+                    self.set_output(channel, False)
+
+            progress(f"Uploading {wave.points} points to EMEM…")
+            self._upload_binary(wave.dac)
+            self.wait_complete()
+            errors = self.check_error()
+            if errors:
+                raise AfgError(
+                    f"Upload reported errors: {'; '.join(errors)}")
+
+            if verify:
+                progress("Reading back EMEM for verification…")
+                readback = self._readback_binary()
+                if len(readback) != wave.points:
+                    raise AfgError(
+                        f"Readback length mismatch: sent {wave.points}, "
+                        f"got {len(readback)}")
+                if list(readback) != wave.dac:
+                    differing = sum(
+                        1 for a, b in zip(readback, wave.dac) if a != b)
+                    raise AfgError(
+                        f"Readback content mismatch: {differing} of "
+                        f"{wave.points} points differ")
+
+            progress(f"Copying EMEM to USER{slot}…")
+            self._write(f"DATA:COPY USER{slot},EMEMory")
+            self.wait_complete()
+            errors = self.check_error()
+            if errors:
+                raise AfgError(
+                    f"DATA:COPY reported errors: {'; '.join(errors)}")
+            progress(f"USER{slot} ready ({wave.points} points)")
+            return wave
+
+    def _upload_binary(self, dac: list[int]) -> None:
+        writer = getattr(self.transport, "write_binary_values", None)
+        if not callable(writer):
+            raise AfgError(
+                "This transport cannot send binary blocks; "
+                "arbitrary waveform upload needs a VISA transport")
+        try:
+            writer("DATA:DATA EMEMory,", dac,
+                   datatype="H", is_big_endian=True)
+        except Exception as exc:                     # noqa: BLE001
+            raise AfgError(f"Binary upload failed: {exc}") from exc
+
+    def _readback_binary(self) -> list[int]:
+        reader = getattr(self.transport, "query_binary_values", None)
+        if not callable(reader):
+            raise AfgError(
+                "This transport cannot read binary blocks; "
+                "arbitrary waveform verification needs a VISA transport")
+        try:
+            values = reader("DATA:DATA? EMEMory",
+                            datatype="H", is_big_endian=True)
+        except Exception as exc:                     # noqa: BLE001
+            raise AfgError(f"Binary readback failed: {exc}") from exc
+        return [int(v) for v in values]
+
+    def select_user_waveform(self, channel: int, slot: int) -> None:
+        """让一个通道输出 USER<slot>。不打开输出。"""
+        channel = _check_channel(channel)
+        if slot not in USER_SLOTS:
+            raise ValueError(f"USER slot must be one of {USER_SLOTS}")
+        with self._lock:
+            self._write(f"SOUR{channel}:FUNC:SHAP USER{slot}")
+            errors = self.check_error()
+            if errors:
+                raise AfgError(
+                    f"Selecting USER{slot} on CH{channel} reported: "
+                    f"{'; '.join(errors)}")
+
 
 # ----------------------------------------------------------------------
 class PlaceholderAFG3102:
@@ -454,6 +746,9 @@ class PlaceholderAFG3102:
         self._lock = threading.RLock()
         self._connected = False
         self._states = {1: ChannelState(channel=1), 2: ChannelState(channel=2)}
+        #: 模拟的 EMEM 与 USER1..4
+        self._emem: list[int] = []
+        self._user_slots: dict[int, list[int]] = {}
         #: 让测试可以注入通信失败
         self.fail_next = 0
         self.closed = False
@@ -485,7 +780,7 @@ class PlaceholderAFG3102:
     # ---- 设置 --------------------------------------------------------
     def set_waveform(self, channel: int, shape: str) -> None:
         shape = str(shape).strip().upper()
-        if shape not in WAVEFORMS:
+        if shape not in WAVEFORMS and not shape.startswith("USER"):
             raise ValueError(f"Unsupported waveform {shape!r}")
         self._tick("FUNC")
         self._state(channel).waveform = shape
@@ -575,6 +870,56 @@ class PlaceholderAFG3102:
 
     def clear_error_queue(self) -> None:
         return None
+
+    # ---- 任意波形（内存里模拟）--------------------------------------
+    def wait_complete(self, timeout_s: float = 10.0) -> None:
+        return None
+
+    def user_slot_holders(self, slot: int) -> list[int]:
+        if slot not in USER_SLOTS:
+            raise ValueError(f"USER slot must be one of {USER_SLOTS}")
+        target = f"USER{slot}"
+        return [c for c in (1, 2)
+                if self._states[c].waveform == target]
+
+    def upload_waveform(self, samples, *, slot: int = 1,
+                        verify: bool = True,
+                        on_progress=None) -> WaveformData:
+        if slot not in USER_SLOTS:
+            raise ValueError(f"USER slot must be one of {USER_SLOTS}")
+        wave = normalise_waveform(samples)
+        progress = on_progress or (lambda _m: None)
+        with self._lock:
+            holders = self.user_slot_holders(slot)
+            for channel in holders:
+                progress(f"USER{slot} in use by CH{channel}; output off")
+                self.set_output(channel, False)
+            progress(f"Simulating upload of {wave.points} points to EMEM")
+            # 让测试能注入传输失败
+            self.fail_next = getattr(self, "fail_next", 0)
+            if self.fail_next > 0:
+                self.fail_next -= 1
+                raise AfgError("upload failed: simulated communication error")
+            self._emem = list(wave.dac)
+            if verify and len(self._emem) != wave.points:
+                raise AfgError(
+                    f"Readback length mismatch: {wave.points} vs "
+                    f"{len(self._emem)}")
+            progress(f"Copying EMEM to USER{slot}")
+            self._user_slots[slot] = list(wave.dac)
+            progress(f"USER{slot} ready ({wave.points} points)")
+            return wave
+
+    def select_user_waveform(self, channel: int, slot: int) -> None:
+        channel = _check_channel(channel)
+        if slot not in USER_SLOTS:
+            raise ValueError(f"USER slot must be one of {USER_SLOTS}")
+        if slot not in getattr(self, "_user_slots", {}):
+            raise AfgError(f"USER{slot} has not been uploaded yet")
+        self._state(channel).waveform = f"USER{slot}"
+
+    def user_slot_contents(self, slot: int) -> list[int] | None:
+        return list(getattr(self, "_user_slots", {}).get(slot) or []) or None
 
 
 # ----------------------------------------------------------------------
