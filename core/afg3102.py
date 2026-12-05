@@ -1,0 +1,589 @@
+"""Tektronix AFG3102 双通道任意函数发生器的驱动层。
+
+**不含 Qt**，独立于 GUI，便于以后被 Experiment 直接调用。
+
+连接方式统一走 VISA：LAN / USB / GPIB 都是同一个资源地址字符串，
+驱动本身不维护三套 SCPI 实现。
+
+与原脚本（用户提供的 303 行 ``AFG3102Device``）相比，这里刻意去掉了
+它的这些行为：
+
+  * 构造即连接 —— 现在 ``__init__`` 只保存配置，``connect()`` 才开会话。
+  * 通信异常被 print 掉 —— 现在抛出带上下文的 :class:`AfgError`，
+    调用方无法在失败后继续"设置成功→打开输出"。
+  * ``verify=True`` 只比较点数 —— 第二阶段的上传会逐点比对内容。
+  * 非有限数据 — 归一化前就拒绝 NaN / Inf。
+
+两侧通道共享一台仪器，所以所有 I/O 由一把设备级锁串行化：两个通道
+的命令不会交错，共享的 EMEM / USER 存储操作也在同一把锁里。
+
+单位约定：幅度一律 **Vpp**（发命令时显式带 ``VPP``），偏置是 **V**，
+相位对外是 **度**。``OUTP<n>:IMP`` 设置的是**负载设置**（用于幅度/偏置
+换算），不是仪器内部物理输出阻抗；物理阻抗固定 50 Ω。
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from dataclasses import dataclass, field
+
+from core.transport import Transport, TransportError
+
+#: 支持的波形助记符（SCPI）
+WAVEFORMS = ("SIN", "SQU", "RAMP", "PULS", "DC", "PRN")
+
+#: 面板显示名 -> SCPI 助记符
+WAVEFORM_LABELS = {
+    "Sine": "SIN",
+    "Square": "SQU",
+    "Ramp": "RAMP",
+    "Pulse": "PULS",
+    "DC": "DC",
+    "Noise": "PRN",
+}
+
+#: High Z 的负载设置。仪器接受 INF / MAX，查询通常返回 9.9E+37 或 MAX。
+HIGH_Z = None
+
+#: 认得的型号前缀。AFG3102C / AFG31000 等规格不同，不在这里冒充支持。
+KNOWN_MODELS = ("AFG3102", "AFG3101", "AFG3022", "AFG3021", "AFG3252", "AFG3251")
+
+#: 仪器错误队列最多读这么多条，不用 while True
+MAX_ERROR_READS = 32
+
+
+class AfgError(RuntimeError):
+    """AFG 通信或设置失败。调用方必须处理，不能当作成功继续。"""
+
+
+@dataclass
+class ChannelState:
+    """一个通道的完整状态（读回值，不是请求值）。"""
+
+    channel: int
+    waveform: str = "SIN"
+    frequency_hz: float = 1000.0
+    amplitude_vpp: float = 1.0
+    offset_v: float = 0.0
+    #: 负载设置（Ω）；HIGH_Z 表示无限阻抗/High Z
+    load_ohm: float | None = 50.0
+    phase_deg: float = 0.0
+    output_on: bool = False
+
+    @property
+    def load_label(self) -> str:
+        return "High Z" if self.load_ohm is None else f"{self.load_ohm:g} Ω"
+
+
+@dataclass
+class WaveformData:
+    """归一化后准备上传的波形（第二阶段用）。"""
+
+    dac: list[int]
+    points: int
+    peak: float
+    scale: float
+    warnings: list[str] = field(default_factory=list)
+
+
+# ----------------------------------------------------------------------
+def _check_channel(channel: int) -> int:
+    if channel not in (1, 2):
+        raise ValueError(f"Channel must be 1 or 2, got {channel!r}")
+    return channel
+
+
+def _finite(value: float, what: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{what} must be a number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{what} must be finite, got {value!r}")
+    return number
+
+
+class AFG3102:
+    """一台 AFG3102 的两个通道。
+
+    公开方法：``connect`` / ``close`` / ``describe`` / 各 ``set_*`` /
+    ``read_channel_state`` / ``read_output`` / ``apply_channel`` /
+    ``all_outputs_off`` / ``check_error`` / ``clear_error_queue``。
+    """
+
+    def __init__(self, transport: Transport, *,
+                 timeout_ms: int = 5000) -> None:
+        self.transport = transport
+        self.timeout_ms = int(timeout_ms)
+        self.idn = ""
+        self.model = ""
+        self.firmware = ""
+        self.serial = ""
+        self._lock = threading.RLock()
+        self._connected = False
+
+    # ---- 连接 --------------------------------------------------------
+    def connect(self) -> "AFG3102":
+        """打开会话、读 ``*IDN?``、核对型号，并读取两个通道的现有状态。
+
+        **不发 ``*RST``**，也不打开输出 —— 仪器保持我们接手时的样子。
+        """
+        with self._lock:
+            if self._connected:
+                return self
+            try:
+                if not self.transport.is_open:
+                    self.transport.open()
+            except TransportError as exc:
+                raise AfgError(f"Could not open AFG3102: {exc}") from exc
+
+            try:
+                configure = getattr(self.transport, "configure_scpi", None)
+                if callable(configure):
+                    # 原脚本用 \n 读写；先用它，实机核对后可改。
+                    configure(read_termination="\n",
+                              write_termination="\n")
+                self.transport.set_timeout(self.timeout_ms / 1000.0)
+                self.idn = self._query("*IDN?")
+                self._parse_idn(self.idn)
+                self._write("*CLS")
+            except Exception:
+                self.close()
+                raise
+            self._connected = True
+            return self
+
+    def _parse_idn(self, idn: str) -> None:
+        """``TEKTRONIX,AFG3102,<serial>,<firmware>`` 这种格式。"""
+        parts = [p.strip() for p in idn.split(",")]
+        if len(parts) < 4:
+            raise AfgError(f"Unrecognised *IDN? reply: {idn!r}")
+        vendor, model, serial, firmware = parts[0], parts[1], parts[2], parts[3]
+        if "TEKTRONIX" not in vendor.upper() and "TEK" not in vendor.upper():
+            raise AfgError(
+                f"{idn!r} is not a Tektronix instrument. "
+                f"Check the VISA resource address.")
+        if not any(model.upper().startswith(k) for k in KNOWN_MODELS):
+            raise AfgError(
+                f"Unsupported model {model!r}. This driver is written for "
+                f"AFG3102-class generators ({', '.join(KNOWN_MODELS)}). "
+                f"Other models need their own capability profile.")
+        self.model, self.serial, self.firmware = model, serial, firmware
+
+    def close(self) -> None:
+        """关掉**本驱动**的 transport。
+
+        不碰共享的 ``ResourceManager`` —— 别的仪器可能在用同一个管理器。
+        """
+        self._connected = False
+        try:
+            self.transport.close()
+        except Exception:                            # noqa: BLE001
+            pass
+
+    @property
+    def is_open(self) -> bool:
+        return self._connected
+
+    def describe(self) -> str:
+        if not self._connected:
+            return type(self).__name__
+        return (f"{self.model}  S/N {self.serial}  fw {self.firmware}")
+
+    # ---- 底层 SCPI ---------------------------------------------------
+    def _query(self, command: str) -> str:
+        with self._lock:
+            try:
+                query = getattr(self.transport, "query_text", None)
+                if callable(query):
+                    return query(command).strip()
+                self.transport.write((command + "\n").encode("ascii"))
+                raw = self.transport.read_until(b"\n")
+            except Exception as exc:                 # noqa: BLE001
+                raise AfgError(f"{command} failed: {exc}") from exc
+            return raw.decode("ascii", errors="replace").strip()
+
+    def _write(self, command: str) -> None:
+        with self._lock:
+            try:
+                write = getattr(self.transport, "write_text", None)
+                if callable(write):
+                    write(command)
+                else:
+                    self.transport.write((command + "\n").encode("ascii"))
+            except Exception as exc:                 # noqa: BLE001
+                raise AfgError(f"{command} failed: {exc}") from exc
+
+    def _query_float(self, command: str) -> float:
+        text = self._query(command)
+        try:
+            return float(text)
+        except ValueError as exc:
+            raise AfgError(f"{command} returned a non-number: {text!r}") from exc
+
+    # ---- 错误队列 ----------------------------------------------------
+    def check_error(self) -> list[str]:
+        """读空错误队列，返回非零条目。
+
+        按**数值错误码**判断，不依赖 "No error" 文本；读取次数有上限。
+        """
+        errors: list[str] = []
+        for _ in range(MAX_ERROR_READS):
+            text = self._query("SYST:ERR?")
+            head, _, tail = text.partition(",")
+            try:
+                code = int(float(head.strip()))
+            except ValueError:
+                errors.append(f"unparsable SYST:ERR? reply: {text!r}")
+                break
+            if code == 0:
+                break
+            errors.append(tail.strip().strip('"') or text)
+        return errors
+
+    def clear_error_queue(self) -> None:
+        self.check_error()
+
+    # ---- 设置 --------------------------------------------------------
+    def set_waveform(self, channel: int, shape: str) -> None:
+        channel = _check_channel(channel)
+        shape = str(shape).strip().upper()
+        if shape not in WAVEFORMS:
+            raise ValueError(
+                f"Unsupported waveform {shape!r}; use one of {WAVEFORMS}")
+        with self._lock:
+            self._write(f"SOUR{channel}:FUNC {shape}")
+
+    def set_frequency(self, channel: int, frequency_hz: float) -> None:
+        channel = _check_channel(channel)
+        value = _finite(frequency_hz, "Frequency")
+        if value <= 0:
+            raise ValueError(f"Frequency must be positive, got {value!r}")
+        with self._lock:
+            self._write(f"SOUR{channel}:FREQ {value:.10g}")
+
+    def set_amplitude_vpp(self, channel: int, amplitude_vpp: float) -> None:
+        """设幅度。先确认 ``VOLT:UNIT`` 是 VPP，再写带单位的数值。"""
+        channel = _check_channel(channel)
+        value = _finite(amplitude_vpp, "Amplitude")
+        if value < 0:
+            raise ValueError(f"Amplitude must be >= 0, got {value!r}")
+        with self._lock:
+            self._write(f"SOUR{channel}:VOLT:UNIT VPP")
+            self._write(f"SOUR{channel}:VOLT:AMPL {value:.10g}VPP")
+
+    def set_offset(self, channel: int, offset_v: float) -> None:
+        channel = _check_channel(channel)
+        value = _finite(offset_v, "Offset")
+        with self._lock:
+            self._write(f"SOUR{channel}:VOLT:OFFS {value:.10g}")
+
+    def set_load(self, channel: int, load_ohm: float | None) -> None:
+        """设置**负载设置**（用于幅度换算），不是物理输出阻抗。
+
+        ``None`` = High Z。High Z 发 ``INF``，与数值 ``MAX`` 不是一回事。
+        """
+        channel = _check_channel(channel)
+        with self._lock:
+            if load_ohm is None:
+                self._write(f"OUTP{channel}:IMP INF")
+                return
+            value = _finite(load_ohm, "Load")
+            if not (1.0 <= value <= 10000.0):
+                raise ValueError(
+                    f"Load must be 1..10000 Ω or High Z, got {value!r}")
+            self._write(f"OUTP{channel}:IMP {value:.10g}")
+
+    def set_phase(self, channel: int, phase_deg: float) -> None:
+        """设相位。对外单位是**度**，命令里显式带 ``DEG``。
+
+        只对支持相位调整的波形有意义；DC / Noise / Pulse 不接受，
+        调用方应当先检查波形再调用。
+        """
+        channel = _check_channel(channel)
+        value = _finite(phase_deg, "Phase")
+        with self._lock:
+            self._write(f"SOUR{channel}:PHAS:ADJ {value:.10g}DEG")
+
+    def set_output(self, channel: int, enabled: bool) -> None:
+        channel = _check_channel(channel)
+        with self._lock:
+            self._write(f"OUTP{channel}:STAT {'ON' if enabled else 'OFF'}")
+
+    # ---- 回读 --------------------------------------------------------
+    def read_waveform(self, channel: int) -> str:
+        channel = _check_channel(channel)
+        return self._query(f"SOUR{channel}:FUNC?").upper()
+
+    def read_frequency(self, channel: int) -> float:
+        channel = _check_channel(channel)
+        return self._query_float(f"SOUR{channel}:FREQ?")
+
+    def read_amplitude_vpp(self, channel: int) -> float:
+        """读幅度（Vpp）。
+
+        先读 ``VOLT:UNIT?`` 确认单位 —— 只给设置命令加 ``VPP`` **不能**
+        保证之后的无单位查询一定返回 Vpp，所以这里不假设。
+        """
+        channel = _check_channel(channel)
+        with self._lock:
+            unit = self._query(f"SOUR{channel}:VOLT:UNIT?").upper()
+            value = self._query_float(f"SOUR{channel}:VOLT:AMPL?")
+        if "VPP" in unit:
+            return value
+        if "VRMS" in unit:
+            # Vpp = 2√2 × Vrms（正弦）
+            return value * 2.0 * math.sqrt(2.0)
+        if "DBM" in unit:
+            raise AfgError(
+                f"CH{channel} amplitude is in dBm; set VOLT:UNIT VPP first")
+        raise AfgError(f"Unknown amplitude unit {unit!r} on CH{channel}")
+
+    def read_offset(self, channel: int) -> float:
+        channel = _check_channel(channel)
+        return self._query_float(f"SOUR{channel}:VOLT:OFFS?")
+
+    def read_load(self, channel: int) -> float | None:
+        """读负载设置。High Z 的返回值按其**数值大小**识别，不靠文本。"""
+        channel = _check_channel(channel)
+        text = self._query(f"OUTP{channel}:IMP?").strip().upper()
+        if text in ("INF", "MAX"):
+            return None
+        try:
+            value = float(text)
+        except ValueError as exc:
+            raise AfgError(
+                f"OUTP{channel}:IMP? returned {text!r}") from exc
+        # 手册里无限阻抗会以 9.9E+37 这类大数返回
+        if value >= 1e30 or value > 10000.0:
+            return None
+        return value
+
+    def read_phase_deg(self, channel: int) -> float:
+        channel = _check_channel(channel)
+        text = self._query(f"SOUR{channel}:PHAS:ADJ?").strip().upper()
+        value = float(text.rstrip("DEGRAD").strip() or "0")
+        if text.endswith("RAD"):
+            return value * 180.0 / math.pi
+        return value
+
+    def read_output(self, channel: int) -> bool:
+        channel = _check_channel(channel)
+        text = self._query(f"OUTP{channel}:STAT?").strip().upper()
+        return text.startswith("ON") or text.startswith("1")
+
+    def read_channel_state(self, channel: int) -> ChannelState:
+        """一次读全一个通道。每个查询独立失败都会抛异常。"""
+        channel = _check_channel(channel)
+        with self._lock:
+            state = ChannelState(channel=channel)
+            state.waveform = self.read_waveform(channel)
+            state.frequency_hz = self.read_frequency(channel)
+            state.amplitude_vpp = self.read_amplitude_vpp(channel)
+            state.offset_v = self.read_offset(channel)
+            state.load_ohm = self.read_load(channel)
+            state.output_on = self.read_output(channel)
+            try:
+                state.phase_deg = self.read_phase_deg(channel)
+            except AfgError:
+                # 某些波形下相位查询会被拒绝；不影响其余状态
+                state.phase_deg = 0.0
+            return state
+
+    # ---- 复合操作 ----------------------------------------------------
+    def apply_channel(self, channel: int, state: ChannelState) -> ChannelState:
+        """按固定顺序设置一组参数，然后**回读**并返回实际状态。
+
+        设置顺序是有意选的：先波形，再频率，再幅度/偏置/负载，最后相位。
+        幅度与偏置受负载设置影响，所以负载要在它们之前。
+
+        **不打开输出** —— 开启是独立的显式动作。
+        """
+        channel = _check_channel(channel)
+        with self._lock:
+            self.set_waveform(channel, state.waveform)
+            self.set_frequency(channel, state.frequency_hz)
+            self.set_load(channel, state.load_ohm)
+            self.set_amplitude_vpp(channel, state.amplitude_vpp)
+            self.set_offset(channel, state.offset_v)
+            if state.waveform not in ("DC", "PRN", "PULS"):
+                self.set_phase(channel, state.phase_deg)
+            errors = self.check_error()
+            if errors:
+                raise AfgError(
+                    f"CH{channel} apply reported errors: {'; '.join(errors)}")
+            return self.read_channel_state(channel)
+
+    def all_outputs_off(self) -> None:
+        """两个通道一起关。串行执行，失败抛异常。"""
+        with self._lock:
+            first_error: Exception | None = None
+            for channel in (1, 2):
+                try:
+                    self.set_output(channel, False)
+                except Exception as exc:             # noqa: BLE001
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise AfgError(f"All Outputs OFF failed: {first_error}")
+
+    def outputs_off_confirmed(self) -> bool:
+        """确认两个通道都真的关了 —— 用于"已确认关闭"和 UNKNOWN 的区分。"""
+        with self._lock:
+            return not self.read_output(1) and not self.read_output(2)
+
+
+# ----------------------------------------------------------------------
+class PlaceholderAFG3102:
+    """没有硬件时的替身。**同样的方法、同样的返回值**，不碰真实仪器。
+
+    状态存在内存里，``connect()`` 永远成功，``*IDN?`` 返回一个合法的
+    Tektronix 标识，便于在没有 AFG 的机器上把整个界面流程走一遍。
+
+    它**不假装**是真实测量：``describe()`` 明确写着 simulated。
+    """
+
+    def __init__(self, *, timeout_ms: int = 5000) -> None:
+        self.timeout_ms = int(timeout_ms)
+        self.idn = "TEKTRONIX,AFG3102,SIM0001,3.0.0"
+        self.model = "AFG3102"
+        self.firmware = "3.0.0"
+        self.serial = "SIM0001"
+        self._lock = threading.RLock()
+        self._connected = False
+        self._states = {1: ChannelState(channel=1), 2: ChannelState(channel=2)}
+        #: 让测试可以注入通信失败
+        self.fail_next = 0
+        self.closed = False
+
+    def connect(self) -> "PlaceholderAFG3102":
+        self._connected = True
+        self.closed = False
+        return self
+
+    def close(self) -> None:
+        self._connected = False
+        self.closed = True
+
+    @property
+    def is_open(self) -> bool:
+        return self._connected
+
+    def describe(self) -> str:
+        return "AFG3102 (simulated)  S/N SIM0001  fw 3.0.0"
+
+    def _tick(self, command: str) -> None:
+        if self.fail_next > 0:
+            self.fail_next -= 1
+            raise AfgError(f"{command} failed: simulated communication error")
+
+    def _state(self, channel: int) -> ChannelState:
+        return self._states[_check_channel(channel)]
+
+    # ---- 设置 --------------------------------------------------------
+    def set_waveform(self, channel: int, shape: str) -> None:
+        shape = str(shape).strip().upper()
+        if shape not in WAVEFORMS:
+            raise ValueError(f"Unsupported waveform {shape!r}")
+        self._tick("FUNC")
+        self._state(channel).waveform = shape
+
+    def set_frequency(self, channel: int, frequency_hz: float) -> None:
+        value = _finite(frequency_hz, "Frequency")
+        if value <= 0:
+            raise ValueError("Frequency must be positive")
+        self._tick("FREQ")
+        self._state(channel).frequency_hz = value
+
+    def set_amplitude_vpp(self, channel: int, amplitude_vpp: float) -> None:
+        value = _finite(amplitude_vpp, "Amplitude")
+        if value < 0:
+            raise ValueError("Amplitude must be >= 0")
+        self._tick("VOLT")
+        self._state(channel).amplitude_vpp = value
+
+    def set_offset(self, channel: int, offset_v: float) -> None:
+        self._tick("OFFS")
+        self._state(channel).offset_v = _finite(offset_v, "Offset")
+
+    def set_load(self, channel: int, load_ohm: float | None) -> None:
+        if load_ohm is not None:
+            value = _finite(load_ohm, "Load")
+            if not (1.0 <= value <= 10000.0):
+                raise ValueError("Load must be 1..10000 Ω or High Z")
+            load_ohm = value
+        self._tick("IMP")
+        self._state(channel).load_ohm = load_ohm
+
+    def set_phase(self, channel: int, phase_deg: float) -> None:
+        self._tick("PHAS")
+        self._state(channel).phase_deg = _finite(phase_deg, "Phase")
+
+    def set_output(self, channel: int, enabled: bool) -> None:
+        self._tick("OUTP")
+        self._state(channel).output_on = bool(enabled)
+
+    # ---- 回读 --------------------------------------------------------
+    def read_waveform(self, channel: int) -> str:
+        return self._state(channel).waveform
+
+    def read_frequency(self, channel: int) -> float:
+        return self._state(channel).frequency_hz
+
+    def read_amplitude_vpp(self, channel: int) -> float:
+        return self._state(channel).amplitude_vpp
+
+    def read_offset(self, channel: int) -> float:
+        return self._state(channel).offset_v
+
+    def read_load(self, channel: int) -> float | None:
+        return self._state(channel).load_ohm
+
+    def read_phase_deg(self, channel: int) -> float:
+        return self._state(channel).phase_deg
+
+    def read_output(self, channel: int) -> bool:
+        return self._state(channel).output_on
+
+    def read_channel_state(self, channel: int) -> ChannelState:
+        state = self._state(channel)
+        return ChannelState(**vars(state))
+
+    def apply_channel(self, channel: int, state: ChannelState) -> ChannelState:
+        with self._lock:
+            self.set_waveform(channel, state.waveform)
+            self.set_frequency(channel, state.frequency_hz)
+            self.set_load(channel, state.load_ohm)
+            self.set_amplitude_vpp(channel, state.amplitude_vpp)
+            self.set_offset(channel, state.offset_v)
+            if state.waveform not in ("DC", "PRN", "PULS"):
+                self.set_phase(channel, state.phase_deg)
+            return self.read_channel_state(channel)
+
+    def all_outputs_off(self) -> None:
+        with self._lock:
+            for channel in (1, 2):
+                self.set_output(channel, False)
+
+    def outputs_off_confirmed(self) -> bool:
+        return not self.read_output(1) and not self.read_output(2)
+
+    def check_error(self) -> list[str]:
+        return []
+
+    def clear_error_queue(self) -> None:
+        return None
+
+
+# ----------------------------------------------------------------------
+def make_afg(kind: str, transport: Transport | None = None, **options):
+    """按 ``core/devices.py`` 里的型号 key 造一个 AFG。"""
+    if kind == "tektronix_afg3102":
+        if transport is None:
+            raise AfgError("A real AFG3102 needs a VISA transport")
+        return AFG3102(transport, **options)
+    if kind == "placeholder":
+        return PlaceholderAFG3102(**options)
+    raise AfgError(f"Unknown AFG model: {kind!r}")

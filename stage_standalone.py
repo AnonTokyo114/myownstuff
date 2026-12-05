@@ -2208,6 +2208,15 @@ def _make_placeholder_pm(transport: Transport, **options):
     return pm_mod.PlaceholderPowerMeter(**options)
 
 
+def _make_afg(transport: Transport, **options):
+    # connect() 由页面的 DeviceSelector 触发，这里只建对象
+    return afg_mod.AFG3102(transport, **options)
+
+
+def _make_placeholder_afg(transport: Transport, **options):
+    return afg_mod.PlaceholderAFG3102(**options)
+
+
 def _make_nidaq(transport: Transport, **options):
     return NIDaqDevice(transport, **options)
 
@@ -2316,6 +2325,25 @@ DEVICES["pm100d"] = [
         transports=("gpib",),
         description="No hardware. Lets you try the readout flow safely.",
         factory=_make_placeholder_pm,
+    ),
+]
+
+#: AFG3102 任意函数发生器：VISA 资源；无硬件时用 Placeholder
+DEVICES["afg3102"] = [
+    DeviceSpec(
+        key="tektronix_afg3102",
+        name="Tektronix AFG3102",
+        transports=("gpib",),
+        description="Dual-channel arbitrary function generator over VISA "
+                    "(USB / GPIB / LAN). Needs pyvisa and a VISA runtime.",
+        factory=_make_afg,
+    ),
+    DeviceSpec(
+        key="placeholder",
+        name="Placeholder device",
+        transports=("gpib",),
+        description="No hardware. Exercises the full two-channel flow safely.",
+        factory=_make_placeholder_afg,
     ),
 ]
 
@@ -3182,7 +3210,7 @@ log = logging.getLogger("device_selector")
 TRANSPORT_LABELS = {
     "serial": "Serial (COM)",
     "lan": "LAN (TCP/IP)",
-    "gpib": "VISA (USB / GPIB)",
+    "gpib": "VISA (USB / GPIB / LAN)",
     "local": "Local board (NI-DAQmx)",
 }
 

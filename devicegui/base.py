@@ -90,7 +90,7 @@ DEVICE_APPS: dict[str, DeviceApp] = {
         module="devicegui.others_app",
         # Others 是一个「收纳类」入口：卡片上会列出下面这些设备，
         # 选一个再 Launch。它们不单独占卡片。
-        members=("filterwheel", "pm100d"),
+        members=("filterwheel", "pm100d", "afg3102"),
     ),
     # 被 Others 收纳的设备：仍然要在这里登记（供启动与查找），
     # 但 top_level_apps() 会把它过滤掉，所以界面上只出现在 Others 的下拉里。
@@ -108,6 +108,13 @@ DEVICE_APPS: dict[str, DeviceApp] = {
         summary="Optical power readout over VISA, with wavelength "
                 "and averaging settings.",
         module="devicegui.pm100d_app",
+    ),
+    "afg3102": DeviceApp(
+        key="afg3102",
+        title="Function Generator (Tektronix AFG3102)",
+        icon="∿",
+        summary="Dual-channel arbitrary function generator over VISA.",
+        module="devicegui.afg3102_app",
     ),
 }
 
@@ -143,6 +150,10 @@ def create_device_window(kind: str):
     if kind == "pm100d":
         from ui.pages.pm100d_page import Pm100dPage
         return Pm100dPage()
+
+    if kind == "afg3102":
+        from ui.pages.afg3102_page import Afg3102Page
+        return Afg3102Page()
 
     from ui.pages.placeholder_page import create_device_subpage
     return create_device_subpage(kind)

@@ -1,0 +1,471 @@
+"""AFG3102 驱动的离线测试。
+
+全部用假的 transport，不连接真实仪器。测的是驱动契约：连接、识别、
+双通道独立、复合事务串行、单位换算、错误传播、关闭语义。
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from core.afg3102 import (  # noqa: E402
+    AFG3102,
+    HIGH_Z,
+    AfgError,
+    ChannelState,
+    PlaceholderAFG3102,
+    make_afg,
+)
+from core.transport import Transport, TransportError  # noqa: E402
+
+
+class FakeResource:
+    """假 VISA resource：记录命令，按命令返回预设值。"""
+
+    def __init__(self, idn="TEKTRONIX,AFG3102,C012345,3.0.12"):
+        self.idn = idn
+        self.commands: list[str] = []
+        self.queries: list[str] = []
+        self.closed = False
+        self.timeout = 5000
+        self.read_termination = "\n"
+        self.write_termination = "\n"
+        #: 状态：通道 -> 字段
+        self.state = {
+            1: {"func": "SIN", "freq": 1000.0, "vpp": 1.0, "offs": 0.0,
+                "imp": 50.0, "phas": 0.0, "on": False, "unit": "VPP"},
+            2: {"func": "SQU", "freq": 2000.0, "vpp": 2.0, "offs": 0.5,
+                "imp": 50.0, "phas": 0.0, "on": False, "unit": "VPP"},
+        }
+        self.errors: list[str] = []
+        self.fail_on: str | None = None
+
+    # ---- VISA 文本接口 ------------------------------------------------
+    def query(self, command: str) -> str:
+        self.queries.append(command)
+        if self.fail_on and self.fail_on in command:
+            raise RuntimeError(f"simulated visa timeout on {command}")
+        cmd = command.strip().upper()
+        if cmd == "*IDN?":
+            return self.idn
+        if cmd == "SYST:ERR?":
+            return self.errors.pop(0) if self.errors else '0,"No error"'
+        if "VOLT:UNIT?" in cmd:
+            ch = int(cmd[4])
+            return self.state[ch]["unit"]
+        if "VOLT:AMPL?" in cmd:
+            ch = int(cmd[4])
+            return f"{self.state[ch]['vpp']:.10g}"
+        if "VOLT:OFFS?" in cmd:
+            ch = int(cmd[4])
+            return f"{self.state[ch]['offs']:.10g}"
+        if "FREQ?" in cmd:
+            ch = int(cmd[4])
+            return f"{self.state[ch]['freq']:.10g}"
+        if "FUNC?" in cmd:
+            ch = int(cmd[4])
+            return self.state[ch]["func"]
+        if "OUTP" in cmd and "IMP?" in cmd:
+            ch = int(cmd[4])
+            imp = self.state[ch]["imp"]
+            if imp is None:
+                return "MAX"
+            if isinstance(imp, str):
+                return imp          # 测试里直接给 "9.9E+37" 这种大数
+            return f"{imp:.10g}"
+        if "OUTP" in cmd and "STAT?" in cmd:
+            ch = int(cmd[4])
+            return "1" if self.state[ch]["on"] else "0"
+        if "PHAS" in cmd:
+            ch = int(cmd[4])
+            return f"{self.state[ch]['phas']:.10g}"
+        return "0"
+
+    def write(self, command: str) -> None:
+        self.commands.append(command)
+        if self.fail_on and self.fail_on in command:
+            raise RuntimeError(f"simulated visa timeout on {command}")
+        cmd = command.strip().upper()
+        if cmd.startswith("*CLS"):
+            return
+        if "VOLT:UNIT" in cmd and "?" not in cmd:
+            self.state[int(cmd[4])]["unit"] = cmd.split()[-1]
+            return
+        if "VOLT:AMPL" in cmd:
+            ch = int(cmd[4])
+            self.state[ch]["vpp"] = float(
+                cmd.split()[-1].replace("VPP", ""))
+            return
+        if "VOLT:OFFS" in cmd:
+            ch = int(cmd[4])
+            self.state[ch]["offs"] = float(cmd.split()[-1])
+            return
+        if cmd.startswith("SOUR") and "FREQ" in cmd:
+            ch = int(cmd[4])
+            self.state[ch]["freq"] = float(cmd.split()[-1])
+            return
+        if "FUNC" in cmd and "?" not in cmd:
+            ch = int(cmd[4])
+            self.state[ch]["func"] = cmd.split()[-1]
+            return
+        if "OUTP" in cmd and "IMP" in cmd:
+            ch = int(cmd[4])
+            token = cmd.split()[-1]
+            self.state[ch]["imp"] = None if token in ("INF", "MAX") else float(token)
+            return
+        if "OUTP" in cmd and "STAT" in cmd:
+            ch = int(cmd[4])
+            self.state[ch]["on"] = cmd.split()[-1] == "ON"
+            return
+        if "PHAS" in cmd:
+            ch = int(cmd[4])
+            token = cmd.split()[-1]
+            value = float(token.replace("DEG", "").replace("RAD", ""))
+            if token.endswith("RAD"):
+                value = value * 180.0 / math.pi
+            self.state[ch]["phas"] = value
+            return
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeTransport(Transport):
+    """把 FakeResource 包成项目的 Transport 形状。"""
+
+    kind = "fake"
+
+    def __init__(self, resource: FakeResource | None = None):
+        self.resource = resource or FakeResource()
+        self._open = False
+        self.description = "fake VISA"
+
+    def open(self) -> None:
+        self._open = True
+
+    def close(self) -> None:
+        self._open = False
+        self.resource.close()
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    def configure_scpi(self, *, read_termination, write_termination) -> None:
+        self.resource.read_termination = read_termination
+        self.resource.write_termination = write_termination
+
+    def query_text(self, command: str) -> str:
+        if not self._open:
+            raise TransportError("transport is not open")
+        return self.resource.query(command)
+
+    def write_text(self, command: str) -> None:
+        if not self._open:
+            raise TransportError("transport is not open")
+        self.resource.write(command)
+
+    # ---- 字节接口（本驱动不用，但 Transport 要求）--------------------
+    def write(self, data: bytes) -> None:
+        self.write_text(data.decode("ascii").rstrip("\r\n"))
+
+    def read_until(self, terminator: bytes) -> bytes:
+        return b"0\n"
+
+    def read(self, n: int) -> bytes:
+        return b""
+
+    @property
+    def in_waiting(self) -> int:
+        return 0
+
+    def reset_buffers(self) -> None:
+        return None
+
+    def set_timeout(self, seconds: float) -> None:
+        self.resource.timeout = int(seconds * 1000)
+
+
+# ----------------------------------------------------------------------
+class ConnectTests(unittest.TestCase):
+    def test_constructor_does_not_connect(self):
+        transport = FakeTransport()
+        meter = AFG3102(transport)
+        self.assertFalse(transport.is_open)
+        self.assertFalse(meter.is_open)
+        self.assertEqual(transport.resource.commands, [])
+
+    def test_connect_reads_idn(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        self.assertTrue(afg.is_open)
+        self.assertEqual(afg.model, "AFG3102")
+        self.assertEqual(afg.serial, "C012345")
+        self.assertIn("AFG3102", afg.describe())
+        afg.close()
+
+    def test_connect_does_not_reset_or_enable_outputs(self):
+        transport = FakeTransport()
+        AFG3102(transport).connect()
+        joined = " ".join(transport.resource.commands)
+        self.assertNotIn("*RST", joined)
+        self.assertNotIn("OUTP1:STAT ON", joined)
+        self.assertNotIn("OUTP2:STAT ON", joined)
+
+    def test_rejects_non_tektronix(self):
+        transport = FakeTransport()
+        transport.resource.idn = "KEYSIGHT,33500B,MY123,1.0"
+        with self.assertRaises(AfgError) as ctx:
+            AFG3102(transport).connect()
+        self.assertIn("not a Tektronix", str(ctx.exception))
+        self.assertFalse(transport.is_open, "失败后应清理连接")
+
+    def test_rejects_unknown_model(self):
+        transport = FakeTransport()
+        transport.resource.idn = "TEKTRONIX,AFG9999,X1,1.0"
+        with self.assertRaises(AfgError) as ctx:
+            AFG3102(transport).connect()
+        self.assertIn("Unsupported model", str(ctx.exception))
+
+    def test_communication_failure_is_raised_not_swallowed(self):
+        transport = FakeTransport()
+        transport.resource.fail_on = "*IDN?"
+        with self.assertRaises(AfgError):
+            AFG3102(transport).connect()
+        self.assertFalse(transport.is_open)
+
+    def test_close_is_idempotent(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        afg.close()
+        afg.close()
+        self.assertFalse(afg.is_open)
+
+    def test_close_does_not_touch_a_shared_resource_manager(self):
+        """驱动只关自己的 transport —— 没有 ResourceManager 字段可被误关。"""
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        self.assertFalse(hasattr(afg, "rm"))
+        afg.close()
+
+
+class ChannelTests(unittest.TestCase):
+    def setUp(self):
+        self.transport = FakeTransport()
+        self.afg = AFG3102(self.transport).connect()
+
+    def tearDown(self):
+        self.afg.close()
+
+    def test_channels_are_independent(self):
+        self.afg.set_frequency(1, 5000.0)
+        self.assertEqual(self.afg.read_frequency(1), 5000.0)
+        self.assertEqual(self.afg.read_frequency(2), 2000.0)
+
+        self.afg.set_amplitude_vpp(2, 3.5)
+        self.assertEqual(self.afg.read_amplitude_vpp(2), 3.5)
+        self.assertEqual(self.afg.read_amplitude_vpp(1), 1.0)
+
+    def test_waveform_validation(self):
+        with self.assertRaises(ValueError):
+            self.afg.set_waveform(1, "TRIANGLE")
+        self.afg.set_waveform(1, "squ")
+        self.assertEqual(self.afg.read_waveform(1), "SQU")
+
+    def test_channel_must_be_1_or_2(self):
+        for bad in (0, 3, -1):
+            with self.assertRaises(ValueError):
+                self.afg.set_frequency(bad, 1000.0)
+
+    def test_amplitude_uses_vpp_unit(self):
+        self.afg.set_amplitude_vpp(1, 2.5)
+        joined = " ".join(self.transport.resource.commands)
+        self.assertIn("VOLT:UNIT VPP", joined)
+        self.assertIn("VOLT:AMPL 2.5VPP", joined)
+
+    def test_amplitude_readback_honours_the_instrument_unit(self):
+        """查询单位是 VRMS 时不能把数值当成 Vpp。"""
+        self.transport.resource.state[1]["unit"] = "VRMS"
+        self.transport.resource.state[1]["vpp"] = 1.0
+        value = self.afg.read_amplitude_vpp(1)
+        self.assertAlmostEqual(value, 2.0 * math.sqrt(2.0), places=6)
+
+    def test_load_high_z_and_50_ohm(self):
+        self.afg.set_load(1, None)
+        self.assertIsNone(self.afg.read_load(1))
+        self.afg.set_load(1, 50.0)
+        self.assertEqual(self.afg.read_load(1), 50.0)
+        self.afg.set_load(1, 75.0)
+        self.assertEqual(self.afg.read_load(1), 75.0)
+
+    def test_load_out_of_range_rejected(self):
+        with self.assertRaises(ValueError):
+            self.afg.set_load(1, 0.5)
+        with self.assertRaises(ValueError):
+            self.afg.set_load(1, 20000.0)
+
+    def test_load_readback_recognises_the_high_z_number(self):
+        """手册里无限阻抗会以 9.9E+37 这种大数返回。"""
+        self.transport.resource.state[1]["imp"] = "9.9E+37"
+        self.assertIsNone(self.afg.read_load(1))
+
+    def test_phase_in_degrees(self):
+        self.afg.set_phase(1, 90.0)
+        self.assertIn("PHAS:ADJ 90DEG",
+                      " ".join(self.transport.resource.commands))
+        self.assertAlmostEqual(self.afg.read_phase_deg(1), 90.0, places=6)
+
+    def test_output_on_off(self):
+        self.afg.set_output(1, True)
+        self.assertTrue(self.afg.read_output(1))
+        self.assertFalse(self.afg.read_output(2))
+        self.afg.set_output(1, False)
+        self.assertFalse(self.afg.read_output(1))
+
+    def test_read_channel_state(self):
+        state = self.afg.read_channel_state(2)
+        self.assertIsInstance(state, ChannelState)
+        self.assertEqual(state.channel, 2)
+        self.assertEqual(state.waveform, "SQU")
+        self.assertEqual(state.frequency_hz, 2000.0)
+        self.assertEqual(state.amplitude_vpp, 2.0)
+
+    def test_non_finite_values_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                self.afg.set_frequency(1, bad)
+            with self.assertRaises(ValueError):
+                self.afg.set_amplitude_vpp(1, bad)
+
+
+class ApplyTests(unittest.TestCase):
+    def setUp(self):
+        self.transport = FakeTransport()
+        self.afg = AFG3102(self.transport).connect()
+
+    def tearDown(self):
+        self.afg.close()
+
+    def test_apply_does_not_enable_output(self):
+        state = ChannelState(channel=1, waveform="SIN", frequency_hz=1000.0,
+                             amplitude_vpp=1.0, offset_v=0.0)
+        self.afg.apply_channel(1, state)
+        joined = " ".join(self.transport.resource.commands)
+        self.assertNotIn("OUTP1:STAT ON", joined)
+        self.assertFalse(self.afg.read_output(1))
+
+    def test_apply_returns_readback_values(self):
+        state = ChannelState(channel=1, waveform="RAMP", frequency_hz=2500.0,
+                             amplitude_vpp=1.5, offset_v=0.25,
+                             load_ohm=50.0, phase_deg=45.0)
+        actual = self.afg.apply_channel(1, state)
+        self.assertEqual(actual.waveform, "RAMP")
+        self.assertAlmostEqual(actual.frequency_hz, 2500.0)
+        self.assertAlmostEqual(actual.amplitude_vpp, 1.5)
+        self.assertAlmostEqual(actual.offset_v, 0.25)
+
+    def test_apply_skips_phase_for_dc_and_noise(self):
+        for waveform in ("DC", "PRN", "PULS"):
+            self.transport.resource.commands.clear()
+            state = ChannelState(channel=1, waveform=waveform,
+                                 frequency_hz=1000.0, amplitude_vpp=1.0)
+            self.afg.apply_channel(1, state)
+            joined = " ".join(self.transport.resource.commands)
+            self.assertNotIn("PHAS:ADJ", joined,
+                             f"{waveform} 不该发相位命令")
+
+    def test_apply_reports_instrument_errors(self):
+        self.transport.resource.errors = ['-222,"Data out of range"']
+        state = ChannelState(channel=1, waveform="SIN", frequency_hz=1e9)
+        with self.assertRaises(AfgError) as ctx:
+            self.afg.apply_channel(1, state)
+        self.assertIn("Data out of range", str(ctx.exception))
+
+    def test_all_outputs_off_serialises_both_channels(self):
+        self.afg.set_output(1, True)
+        self.afg.set_output(2, True)
+        self.afg.all_outputs_off()
+        self.assertFalse(self.afg.read_output(1))
+        self.assertFalse(self.afg.read_output(2))
+        self.assertTrue(self.afg.outputs_off_confirmed())
+
+    def test_compound_operations_do_not_interleave(self):
+        """两个线程同时 apply，命令不能交错。"""
+        started = threading.Barrier(2)
+        errors: list[Exception] = []
+
+        def worker(channel: int):
+            try:
+                started.wait(timeout=5)
+                state = ChannelState(channel=channel, waveform="SIN",
+                                     frequency_hz=1000.0 * channel,
+                                     amplitude_vpp=1.0)
+                self.afg.apply_channel(channel, state)
+            except Exception as exc:                 # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(c,))
+                   for c in (1, 2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+
+        # 每个通道的最终状态必须是自己的，不能被对方覆盖
+        self.assertAlmostEqual(self.afg.read_frequency(1), 1000.0)
+        self.assertAlmostEqual(self.afg.read_frequency(2), 2000.0)
+
+
+class ErrorQueueTests(unittest.TestCase):
+    def test_stops_on_numeric_zero(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        self.assertEqual(afg.check_error(), [])
+        afg.close()
+
+    def test_bounded_reads(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        transport.resource.errors = ['-100,"Command error"'] * 100
+        errors = afg.check_error()
+        self.assertLessEqual(len(errors), 32,
+                             "错误队列读取必须有上限")
+        afg.close()
+
+
+class PlaceholderTests(unittest.TestCase):
+    def test_same_interface(self):
+        place = make_afg("placeholder")
+        place.connect()
+        self.assertIn("simulated", place.describe())
+        place.set_waveform(1, "RAMP")
+        place.set_frequency(1, 3000.0)
+        self.assertEqual(place.read_waveform(1), "RAMP")
+        self.assertEqual(place.read_frequency(1), 3000.0)
+        state = place.read_channel_state(1)
+        self.assertEqual(state.waveform, "RAMP")
+
+    def test_outputs_and_all_off(self):
+        place = PlaceholderAFG3102().connect()
+        place.set_output(1, True)
+        place.set_output(2, True)
+        place.all_outputs_off()
+        self.assertTrue(place.outputs_off_confirmed())
+
+    def test_injected_failure_raises(self):
+        place = PlaceholderAFG3102().connect()
+        place.fail_next = 1
+        with self.assertRaises(AfgError):
+            place.set_frequency(1, 1000.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

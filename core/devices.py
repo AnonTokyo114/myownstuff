@@ -20,6 +20,7 @@ from typing import Callable
 
 from core import filterwheel as fw_mod
 from core import nidaq as nidaq_mod
+from core import afg3102 as afg_mod
 from core import pm100d as pm_mod
 from core import stage as stage_mod
 from core.transport import Transport
@@ -159,6 +160,15 @@ def _make_placeholder_pm(transport: Transport, **options):
     return pm_mod.PlaceholderPowerMeter(**options)
 
 
+def _make_afg(transport: Transport, **options):
+    # connect() 由页面的 DeviceSelector 触发，这里只建对象
+    return afg_mod.AFG3102(transport, **options)
+
+
+def _make_placeholder_afg(transport: Transport, **options):
+    return afg_mod.PlaceholderAFG3102(**options)
+
+
 def _make_nidaq(transport: Transport, **options):
     return nidaq_mod.NIDaqDevice(transport, **options)
 
@@ -267,5 +277,24 @@ DEVICES["pm100d"] = [
         transports=("gpib",),
         description="No hardware. Lets you try the readout flow safely.",
         factory=_make_placeholder_pm,
+    ),
+]
+
+#: AFG3102 任意函数发生器：VISA 资源；无硬件时用 Placeholder
+DEVICES["afg3102"] = [
+    DeviceSpec(
+        key="tektronix_afg3102",
+        name="Tektronix AFG3102",
+        transports=("gpib",),
+        description="Dual-channel arbitrary function generator over VISA "
+                    "(USB / GPIB / LAN). Needs pyvisa and a VISA runtime.",
+        factory=_make_afg,
+    ),
+    DeviceSpec(
+        key="placeholder",
+        name="Placeholder device",
+        transports=("gpib",),
+        description="No hardware. Exercises the full two-channel flow safely.",
+        factory=_make_placeholder_afg,
     ),
 ]

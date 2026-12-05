@@ -45,7 +45,7 @@ log = logging.getLogger("device_selector")
 TRANSPORT_LABELS = {
     "serial": "Serial (COM)",
     "lan": "LAN (TCP/IP)",
-    "gpib": "VISA (USB / GPIB)",
+    "gpib": "VISA (USB / GPIB / LAN)",
     "local": "Local board (NI-DAQmx)",
 }
 
