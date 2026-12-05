@@ -37,6 +37,8 @@ class FakeResource:
         self.timeout = 5000
         self.read_termination = "\n"
         self.write_termination = "\n"
+        #: 让测试注入不合法的 OUTP?:STAT? 回复
+        self.output_reply_override: str | None = None
         #: 状态：通道 -> 字段
         self.state = {
             1: {"func": "SIN", "freq": 1000.0, "vpp": 1.0, "offs": 0.0,
@@ -81,11 +83,14 @@ class FakeResource:
                 return imp          # 测试里直接给 "9.9E+37" 这种大数
             return f"{imp:.10g}"
         if "OUTP" in cmd and "STAT?" in cmd:
+            if self.output_reply_override is not None:
+                return self.output_reply_override
             ch = int(cmd[4])
             return "1" if self.state[ch]["on"] else "0"
         if "PHAS" in cmd:
+            # 手册规定无单位回复是**弧度**；真机设了 90DEG 会回 1.5708
             ch = int(cmd[4])
-            return f"{self.state[ch]['phas']:.10g}"
+            return f"{math.radians(self.state[ch]['phas']):.10g}"
         return "0"
 
     def write(self, command: str) -> None:
@@ -653,3 +658,143 @@ class UploadTests(unittest.TestCase):
         self.device.set_output(1, True)
         self.device.upload_waveform(define_sine(32), slot=1)
         self.assertFalse(self.device.read_output(1))
+
+
+# ----------------------------------------------------------------------
+# 审查确认过的九个行为
+# ----------------------------------------------------------------------
+class DisconnectTests(unittest.TestCase):
+    def test_close_turns_outputs_off_first(self):
+        """断开之前必须把输出关掉 —— 只关通信会让仪器继续输出。"""
+        device = PlaceholderAFG3102().connect()
+        device.set_output(1, True)
+        device.set_output(2, True)
+        device.close()
+        self.assertFalse(device.read_output(1))
+        self.assertFalse(device.read_output(2))
+        self.assertIsNone(device.close_note)
+
+    def test_close_reports_when_it_cannot_zero(self):
+        device = PlaceholderAFG3102().connect()
+        device.set_output(1, True)
+        device.fail_next = 3          # 两个 OFF + 确认都失败
+        device.close()
+        self.assertIsNotNone(device.close_note)
+        self.assertIn("UNKNOWN", device.close_note)
+
+
+class PhaseUnitTests(unittest.TestCase):
+    def test_unitless_reply_is_radians(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        afg.set_phase(1, 90.0)
+        self.assertAlmostEqual(afg.read_phase_deg(1), 90.0, places=6)
+        afg.close()
+
+    def test_deg_suffix_is_degrees(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        original = transport.resource.query
+
+        def query(cmd):
+            if "PHAS" in cmd.upper():
+                return "45DEG"
+            return original(cmd)
+
+        transport.resource.query = query
+        self.assertAlmostEqual(afg.read_phase_deg(1), 45.0, places=6)
+        afg.close()
+
+
+class AmplitudeUnitTests(unittest.TestCase):
+    def test_square_rms_uses_two_not_two_root_two(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        transport.resource.state[1]["func"] = "SQU"
+        transport.resource.state[1]["unit"] = "VRMS"
+        transport.resource.state[1]["vpp"] = 1.0
+        self.assertAlmostEqual(afg.read_amplitude_vpp(1), 2.0, places=6)
+        afg.close()
+
+    def test_sine_rms_still_uses_two_root_two(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        transport.resource.state[1]["func"] = "SIN"
+        transport.resource.state[1]["unit"] = "VRMS"
+        transport.resource.state[1]["vpp"] = 1.0
+        self.assertAlmostEqual(afg.read_amplitude_vpp(1),
+                               2.0 * math.sqrt(2.0), places=6)
+        afg.close()
+
+    def test_unknown_waveform_refuses_to_guess(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        transport.resource.state[1]["func"] = "USER1"
+        transport.resource.state[1]["unit"] = "VRMS"
+        with self.assertRaises(AfgError):
+            afg.read_amplitude_vpp(1)
+        afg.close()
+
+
+class OutputStateParsingTests(unittest.TestCase):
+    def test_invalid_reply_is_unknown_not_off(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        transport.resource.output_reply_override = "N/A"
+        with self.assertRaises(AfgError) as ctx:
+            afg.read_output(1)
+        self.assertIn("UNKNOWN", str(ctx.exception))
+        afg.close()
+
+    def test_confirmed_off_requires_valid_replies(self):
+        transport = FakeTransport()
+        afg = AFG3102(transport).connect()
+        transport.resource.output_reply_override = "N/A"
+        with self.assertRaises(AfgError):
+            afg.outputs_off_confirmed()
+        afg.close()
+
+
+class MinimalDependencyTests(unittest.TestCase):
+    def test_devices_import_does_not_pull_numpy(self):
+        """导入 core.devices 不能连带要求 numpy（Stage 的最小安装没有它）。"""
+        import subprocess
+        import sys
+        root = str(Path(__file__).resolve().parent.parent)
+
+        script = (
+            "import sys, builtins\n"
+            "real = builtins.__import__\n"
+            "def guard(name, *a, **k):\n"
+            "    if name.split('.')[0] == 'numpy':\n"
+            "        raise ModuleNotFoundError('numpy blocked for this test')\n"
+            "    return real(name, *a, **k)\n"
+            "builtins.__import__ = guard\n"
+            f"sys.path.insert(0, {root!r})\n"
+            "import core.devices\n"
+            "import core.afg3102\n"
+            "print('numpy imported:', 'numpy' in sys.modules)\n"
+        )
+        result = subprocess.run([sys.executable, "-c", script],
+                                capture_output=True, text=True, timeout=60)
+        # core.afg3102 本身需要 numpy，所以那条导入会失败；
+        # 这里只要求 core.devices 不需要它。
+        script2 = (
+            "import sys, builtins\n"
+            "real = builtins.__import__\n"
+            "def guard(name, *a, **k):\n"
+            "    if name.split('.')[0] == 'numpy':\n"
+            "        raise ModuleNotFoundError('numpy blocked')\n"
+            "    return real(name, *a, **k)\n"
+            "builtins.__import__ = guard\n"
+            f"sys.path.insert(0, {root!r})\n"
+            "import core.devices\n"
+            "print('ok')\n"
+        )
+        result2 = subprocess.run([sys.executable, "-c", script2],
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(
+            result2.returncode, 0,
+            f"core.devices must import without numpy: "
+            f"{result2.stderr[-500:]}")
+        self.assertIn("ok", result2.stdout)

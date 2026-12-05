@@ -20,7 +20,6 @@ from typing import Callable
 
 from core import filterwheel as fw_mod
 from core import nidaq as nidaq_mod
-from core import afg3102 as afg_mod
 from core import pm100d as pm_mod
 from core import stage as stage_mod
 from core.transport import Transport
@@ -161,11 +160,15 @@ def _make_placeholder_pm(transport: Transport, **options):
 
 
 def _make_afg(transport: Transport, **options):
-    # connect() 由页面的 DeviceSelector 触发，这里只建对象
+    # **延迟导入**：afg3102 依赖 numpy，而 Stage 的最小安装
+    # （requirements-stage.txt）只有 PySide6 + pyserial。在模块顶层
+    # 导入会把 numpy 变成 Stage 的硬依赖。
+    from core import afg3102 as afg_mod
     return afg_mod.AFG3102(transport, **options)
 
 
 def _make_placeholder_afg(transport: Transport, **options):
+    from core import afg3102 as afg_mod
     return afg_mod.PlaceholderAFG3102(**options)
 
 

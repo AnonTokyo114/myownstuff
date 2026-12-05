@@ -333,10 +333,27 @@ class AFG3102:
         self.model, self.serial, self.firmware = model, serial, firmware
 
     def close(self) -> None:
-        """关掉**本驱动**的 transport。
+        """先关两个通道的输出，再关**本驱动**的 transport。
 
-        不碰共享的 ``ResourceManager`` —— 别的仪器可能在用同一个管理器。
+        只关通信资源是不够的：断开之后仪器仍按最后的设置持续输出，
+        而界面已经不再控制它。所以这里在会话还在的时候先发 OFF。
+
+        关输出失败**不会**阻止关闭（通信可能已经坏了），但也不会被
+        当成成功 —— 记在 :attr:`close_note` 里供界面显示 UNKNOWN。
+        不碰共享的 ``ResourceManager``。
         """
+        self.close_note = None
+        if self._connected:
+            try:
+                self.all_outputs_off()
+                if not self.outputs_off_confirmed():
+                    self.close_note = (
+                        "Outputs were told to turn off but the instrument "
+                        "did not confirm it; the output state is UNKNOWN.")
+            except Exception as exc:                 # noqa: BLE001
+                self.close_note = (
+                    f"Could not turn the outputs off before disconnecting: "
+                    f"{exc}. The output state is UNKNOWN.")
         self._connected = False
         try:
             self.transport.close()
@@ -481,25 +498,46 @@ class AFG3102:
         channel = _check_channel(channel)
         return self._query_float(f"SOUR{channel}:FREQ?")
 
+    #: 峰均比：Vpp = factor × Vrms，**取决于波形**
+    _VRMS_TO_VPP = {
+        "SIN": 2.0 * math.sqrt(2.0),      # 正弦：2√2
+        "SQU": 2.0,                        # 方波（零均值）：2
+        "RAMP": 2.0 * math.sqrt(3.0),      # 三角/斜坡：2√3
+    }
+
     def read_amplitude_vpp(self, channel: int) -> float:
         """读幅度（Vpp）。
 
         先读 ``VOLT:UNIT?`` 确认单位 —— 只给设置命令加 ``VPP`` **不能**
         保证之后的无单位查询一定返回 Vpp，所以这里不假设。
+
+        VRMS 换算**按波形**取峰均比：把正弦的 2√2 套到方波上会把
+        1 Vrms 报成 2.83 Vpp，而零均值方波实际是 2 Vpp。
+        不认识的波形宁可报错，也不猜一个系数。
         """
         channel = _check_channel(channel)
         with self._lock:
             unit = self._query(f"SOUR{channel}:VOLT:UNIT?").upper()
             value = self._query_float(f"SOUR{channel}:VOLT:AMPL?")
-        if "VPP" in unit:
-            return value
-        if "VRMS" in unit:
-            # Vpp = 2√2 × Vrms（正弦）
-            return value * 2.0 * math.sqrt(2.0)
-        if "DBM" in unit:
+            if "VPP" in unit:
+                return value
+            if "DBM" in unit:
+                raise AfgError(
+                    f"CH{channel} amplitude is in dBm; set VOLT:UNIT VPP "
+                    f"first")
+            if "VRMS" not in unit:
+                raise AfgError(
+                    f"Unknown amplitude unit {unit!r} on CH{channel}")
+            waveform = self._query(
+                f"SOUR{channel}:FUNC?").strip().upper()
+        factor = self._VRMS_TO_VPP.get(waveform)
+        if factor is None:
             raise AfgError(
-                f"CH{channel} amplitude is in dBm; set VOLT:UNIT VPP first")
-        raise AfgError(f"Unknown amplitude unit {unit!r} on CH{channel}")
+                f"CH{channel} reports amplitude in Vrms with waveform "
+                f"{waveform!r}; the Vpp conversion depends on the waveform "
+                f"and is not known for this one. Set VOLT:UNIT VPP to read "
+                f"Vpp directly.")
+        return value * factor
 
     def read_offset(self, channel: int) -> float:
         channel = _check_channel(channel)
@@ -522,17 +560,37 @@ class AFG3102:
         return value
 
     def read_phase_deg(self, channel: int) -> float:
+        """读相位并换成**度**。
+
+        手册规定 ``SOUR<n>:PHAS:ADJ?`` 的**无单位回复是弧度** —— 只有
+        明确带 ``DEG`` 后缀时才是度。设进去 90DEG、查回来
+        1.570796… 是正常的，不能把它当成 1.57 度。
+        """
         channel = _check_channel(channel)
-        text = self._query(f"SOUR{channel}:PHAS:ADJ?").strip().upper()
-        value = float(text.rstrip("DEGRAD").strip() or "0")
-        if text.endswith("RAD"):
-            return value * 180.0 / math.pi
-        return value
+        text = self._query(f"SOUR{channel}:PHAS:ADJ?").strip()
+        upper = text.upper()
+        if upper.endswith("DEG"):
+            return float(upper[:-3].strip() or "0")
+        if upper.endswith("RAD"):
+            return float(upper[:-3].strip() or "0") * 180.0 / math.pi
+        # 无单位：弧度
+        return float(text or "0") * 180.0 / math.pi
 
     def read_output(self, channel: int) -> bool:
+        """读输出开关。
+
+        **严格解析**：只接受手册里的合法值。``N/A`` 或别的任何回包都
+        不能当成 OFF —— 那会让界面在仪器状态未知时显示"已关闭"。
+        """
         channel = _check_channel(channel)
         text = self._query(f"OUTP{channel}:STAT?").strip().upper()
-        return text.startswith("ON") or text.startswith("1")
+        if text in ("ON", "1"):
+            return True
+        if text in ("OFF", "0"):
+            return False
+        raise AfgError(
+            f"OUTP{channel}:STAT? returned {text!r}, which is not a valid "
+            f"output state; the state is UNKNOWN")
 
     def read_channel_state(self, channel: int) -> ChannelState:
         """一次读全一个通道。每个查询独立失败都会抛异常。"""
@@ -752,6 +810,7 @@ class PlaceholderAFG3102:
         #: 让测试可以注入通信失败
         self.fail_next = 0
         self.closed = False
+        self.close_note: str | None = None
 
     def connect(self) -> "PlaceholderAFG3102":
         self._connected = True
@@ -759,6 +818,14 @@ class PlaceholderAFG3102:
         return self
 
     def close(self) -> None:
+        self.close_note = None
+        if self._connected:
+            try:
+                self.all_outputs_off()
+            except Exception as exc:                 # noqa: BLE001
+                self.close_note = (
+                    f"Could not turn outputs off before disconnecting: "
+                    f"{exc}. The output state is UNKNOWN.")
         self._connected = False
         self.closed = True
 

@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -87,6 +87,10 @@ class _ChannelPanel(QFrame):
         self.waveform_box = QComboBox()
         for label, mnemonic in WAVEFORM_LABELS.items():
             self.waveform_box.addItem(label, mnemonic)
+        # 已上传的用户波形也要能显示和保留：否则选择 USER1 之后
+        # 面板仍显示 Sine，Apply 会把仪器改回 SIN。
+        for slot in USER_SLOTS:
+            self.waveform_box.addItem(f"USER{slot}", f"USER{slot}")
         grid.addWidget(self.waveform_box, row, 1, 1, 3)
         row += 1
 
@@ -166,7 +170,9 @@ class _ChannelPanel(QFrame):
     # ------------------------------------------------------------------
     def _update_phase_state(self) -> None:
         mnemonic = self.waveform()
-        self.phase_spin.setEnabled(mnemonic not in NO_PHASE_WAVEFORMS)
+        self.phase_spin.setEnabled(
+            mnemonic not in NO_PHASE_WAVEFORMS
+            and not mnemonic.startswith("USER"))
 
     def _update_load_state(self) -> None:
         self.load_spin.setVisible(self.load_box.currentData() == "custom")
@@ -226,12 +232,16 @@ class _ChannelPanel(QFrame):
 class _WaveformPanel(QFrame):
     """任意波形的模板、预览与上传。只发信号，不做 I/O。"""
 
+    #: 上传进度。后台线程只能 emit，不能直接改控件。
+    progress = Signal(str)
+
     def __init__(self, owner: "Afg3102Page") -> None:
         super().__init__()
         self.setObjectName("formBox")
         self._owner = owner
         self._samples = None
         self._build()
+        self.progress.connect(self.status.setText)
 
     def _build(self) -> None:
         outer = QVBoxLayout(self)
@@ -353,13 +363,20 @@ class _WaveformPanel(QFrame):
                 data = np.load(path)
             else:
                 data = np.loadtxt(path, delimiter=",")
-            flat = np.asarray(data, dtype=float).reshape(-1)
-            wave = normalise_waveform(flat)
+            array = np.asarray(data, dtype=float)
+            # **不 reshape**：两列 "time,voltage" 的 CSV 打平之后会
+            # 变成一条时间与电压交错的假波形。多维输入直接拒绝。
+            if array.ndim != 1:
+                raise ValueError(
+                    f"{array.shape} is not a single-column waveform. "
+                    f"Export just the voltage column (or a .npy of shape "
+                    f"(N,)) and import that.")
+            wave = normalise_waveform(array)
         except Exception as exc:                     # noqa: BLE001
             self.status.setText(f"Import failed: {exc}")
             self._samples = None
             return
-        self._samples = flat
+        self._samples = array
         self.status.setText(
             f"Imported {wave.points} points from {path.split('/')[-1]} "
             f"(peak {wave.peak:.4g})")
@@ -423,6 +440,8 @@ class Afg3102Page(QWidget):
         super().__init__()
         self._session = 0
         self._busy = False
+        #: 忙碌期间排队的关断请求："all" / "ch1" / "ch2"
+        self._pending_off: str | None = None
         self._tasks = DeviceTaskSession(self)
         self._build()
 
@@ -550,12 +569,14 @@ class Afg3102Page(QWidget):
             if on_done is not None:
                 on_done(value)
             self._update_controls()
+            self._drain_pending_off()
 
         def failed(message: str) -> None:
             self._busy = False
             self._log(f"Operation failed: {message}")
             self.identify_label.setText(f"Failed: {message}")
             self._update_controls()
+            self._drain_pending_off()
 
         self._tasks.submit(action, on_done=done, on_failed=failed)
 
@@ -625,6 +646,14 @@ class Afg3102Page(QWidget):
         if device is None:
             return
         panel = self.panels[channel]
+        # 关输出在忙碌时排队；开输出不排队（那需要明确的当前状态）
+        if self._busy and not enabled:
+            self._pending_off = f"ch{channel}"
+            panel.status.setText(
+                f"CH{channel} output OFF queued — will run when the current "
+                f"operation returns")
+            self._log(f"CH{channel} OFF queued")
+            return
 
         def work():
             device.set_output(channel, enabled)
@@ -662,10 +691,21 @@ class Afg3102Page(QWidget):
         )
 
     def all_outputs_off(self) -> None:
-        """两个通道一起关，并核对结果。"""
+        """两个通道一起关，并核对结果。
+
+        操作进行中时**排队**：当前通信返回后再执行，而不是把按钮禁掉。
+        否则上传卡住时用户没有任何办法关输出。
+        """
         device = self.device
         if device is None:
             self._log("Connect to the AFG first")
+            return
+        if self._busy:
+            self._pending_off = "all"
+            self.identify_label.setText(
+                "All Outputs OFF queued — will run when the current "
+                "operation returns")
+            self._log("All Outputs OFF queued")
             return
         # 作废在途任务：否则旧任务可能在关断之后又把输出打开
         self._session += 1
@@ -731,8 +771,9 @@ class Afg3102Page(QWidget):
         panel.status.setText(f"Uploading to USER{slot}…")
 
         def progress(message: str) -> None:
-            # 只更新文本，不碰其它控件；后台线程里调用是安全的
-            panel.status.setText(message)
+            # 这个回调在**后台线程**里跑：只能 emit，真正的 setText
+            # 由面板的 progress 信号排到主线程执行。
+            panel.progress.emit(message)
 
         def work():
             return device.upload_waveform(samples, slot=slot,
@@ -743,6 +784,7 @@ class Afg3102Page(QWidget):
             self._update_controls()
             panel.set_busy(False)
             if session != self._session:
+                self._drain_pending_off()
                 return
             panel.status.setText(
                 f"USER{slot} ready: {wave.points} points, "
@@ -759,6 +801,7 @@ class Afg3102Page(QWidget):
                 return
             panel.status.setText(f"Upload failed: {message}")
             self._log(f"Upload failed: {message}")
+            self._drain_pending_off()
 
         self.waveform_panel.set_busy(True)
         self._tasks.submit(work, on_done=done, on_failed=failed,
@@ -808,6 +851,20 @@ class Afg3102Page(QWidget):
             "finish or time out on its own.")
         self._log("Cancelled pending callbacks")
 
+    def _drain_pending_off(self) -> None:
+        """把排队中的关断请求执行掉（在当前操作已经结束后）。"""
+        pending, self._pending_off = self._pending_off, None
+        if pending is None:
+            return
+        self._log(f"Running queued {pending} request")
+        if pending == "all":
+            self.all_outputs_off()
+        elif pending.startswith("ch"):
+            try:
+                self.set_output(int(pending[2:]), False)
+            except ValueError:
+                self._log(f"Bad queued channel {pending!r}")
+
     # ------------------------------------------------------------------
     def _log(self, text: str) -> None:
         if hasattr(self, "log"):
@@ -816,15 +873,18 @@ class Afg3102Page(QWidget):
     def _update_controls(self) -> None:
         connected = self.device is not None
         idle = connected and not self._busy
-        self.all_off_btn.setEnabled(idle)
+        # **关断类**在操作进行中依然可点：它们会排队，等当前通信返回
+        # 再执行。把这个也禁掉的话，上传卡住时连输出都关不了。
+        self.all_off_btn.setEnabled(connected)
         if hasattr(self, "waveform_panel"):
             self.waveform_panel.set_busy(self._busy)
         for panel in self.panels.values():
             for widget in (panel.apply_btn, panel.read_btn, panel.on_btn,
-                           panel.off_btn, panel.waveform_box,
-                           panel.freq_spin, panel.amp_spin, panel.offset_spin,
+                           panel.waveform_box, panel.freq_spin,
+                           panel.amp_spin, panel.offset_spin,
                            panel.phase_spin, panel.load_box, panel.load_spin):
                 widget.setEnabled(idle)
+            panel.off_btn.setEnabled(connected)
             if idle:
                 panel._update_phase_state()
 
