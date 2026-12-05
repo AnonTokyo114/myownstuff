@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import csvdata as cd
+from core import fitting as fit_mod
 from ui.workers import run_async
 
 
@@ -447,6 +448,29 @@ class PlotterPage(QWidget):
         app_grid.addWidget(size_wrap, 4, 3)
         layout.addWidget(app)
 
+        # ---- 曲线拟合 ----
+        fit_frame = QFrame()
+        fit_frame.setObjectName("formBox")
+        fit_grid = QGridLayout(fit_frame)
+        fit_grid.setContentsMargins(10, 8, 10, 8)
+        fit_grid.setSpacing(6)
+        fit_grid.addWidget(_label("Curve fitting"), 0, 0, 1, 4)
+
+        self.fit_box = QComboBox()
+        for kind in fit_mod.FIT_KINDS:
+            self.fit_box.addItem(fit_mod.FIT_LABELS[kind], kind)
+        fit_grid.addWidget(QLabel("Model:"), 1, 0)
+        fit_grid.addWidget(self.fit_box, 1, 1, 1, 3)
+
+        self.fit_hint = QLabel(
+            "A dashed line is drawn per series, and the equation with R² "
+            "(coefficient of determination) is shown on the plot. R² is "
+            "undefined when y is constant.")
+        self.fit_hint.setObjectName("pageSubtitle")
+        self.fit_hint.setWordWrap(True)
+        fit_grid.addWidget(self.fit_hint, 2, 0, 1, 4)
+        layout.addWidget(fit_frame)
+
         layout.addStretch(1)
         scroll.setWidget(holder)
         outer = QVBoxLayout(page)
@@ -600,6 +624,7 @@ class PlotterPage(QWidget):
                 figsize=(figw, figh),
                 separate=self.layout_separate.isChecked(),
                 sharex=self.sharex_cb.isChecked(),
+                fit=self.fit_box.currentData() or "none",
             )
         except ValueError as exc:
             raise ValueError(str(exc)) from exc

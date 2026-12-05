@@ -218,6 +218,8 @@ class PlotSpec:
     figsize: tuple[float, float] = (9.0, 6.0)
     separate: bool = False
     sharex: bool = True
+    #: 拟合模型："none" / "linear" / "quadratic" / "exponential"
+    fit: str = "none"
 
 
 #: 一条曲线：(x 数据, y 数据, 图例文字, x 列名, y 列名)
@@ -289,6 +291,31 @@ def draw_series(ax, x, y, label: str, plot_type: str,
                 markersize=markersize, label=label)
 
 
+def _draw_fit(ax, x, y, kind: str, label: str,
+              collected: list[str]) -> None:
+    """画一条拟合曲线并把 "label: 方程, R²" 记进 collected。
+
+    数据点画在图上之后调用；拟合失败不影响其它系列，只记一条说明。
+    """
+    if kind in ("", "none"):
+        return
+    from core import fitting as fit_mod
+    try:
+        result = fit_mod.fit(x, y, kind)
+    except fit_mod.FitError as exc:
+        collected.append(f"{label}: {exc}")
+        return
+    import numpy as np
+    xs = np.asarray(x, dtype=float)
+    grid = np.linspace(float(xs.min()), float(xs.max()), 200)
+    ax.plot(grid, result.predict(grid), linewidth=1.4,
+            linestyle="--", color="#b3261e", alpha=0.85,
+            label=f"{kind} fit")
+    # 单系列时不重复系列名，避免文本框比图还宽
+    collected.append(f"{label}: {result.summary()}" if len(label) < 40
+                     else result.summary())
+
+
 def render(fig, series: list[Series], spec: PlotSpec) -> None:
     """把 series 画到 fig 上（会先 clear）。
 
@@ -312,11 +339,14 @@ def render(fig, series: list[Series], spec: PlotSpec) -> None:
     marker = spec.marker or None
     linestyle = None if spec.linestyle == "None" else spec.linestyle
 
+    fit_lines: list[str] = []
+
     try:
         if separate:
             for ax, (x, y, label, xcol, ycol) in zip(axes, series):
                 draw_series(ax, x, y, label, spec.plot_type,
                             marker, linestyle, spec.markersize)
+                _draw_fit(ax, x, y, spec.fit, label, fit_lines)
                 ax.set_title(label, fontsize=10)
                 ax.set_xlabel(spec.xlabel or xcol)
                 ax.set_ylabel(spec.ylabel or ycol)
@@ -325,6 +355,7 @@ def render(fig, series: list[Series], spec: PlotSpec) -> None:
             for x, y, label, _xcol, _ycol in series:
                 draw_series(ax, x, y, label, spec.plot_type,
                             marker, linestyle, spec.markersize)
+                _draw_fit(ax, x, y, spec.fit, label, fit_lines)
             default_ylabel = series[0][4] if len(series) == 1 else ""
             ax.set_xlabel(spec.xlabel or series[0][3])
             ax.set_ylabel(spec.ylabel or default_ylabel)
@@ -334,6 +365,18 @@ def render(fig, series: list[Series], spec: PlotSpec) -> None:
         for ax in axes:
             if spec.grid:
                 ax.grid(True, alpha=0.3)
+            if fit_lines and spec.legend:
+                # 拟合结果放在图内左下：方程 + R²，跟着图一起保存。
+                # 左对齐而不是右对齐 —— 右对齐时文本框的左边缘会随内容
+                # 变长向左长，窄画布上容易被裁掉开头。
+                first_ax = axes[0]
+                first_ax.text(
+                    0.01, 0.02, "\n".join(fit_lines),
+                    transform=first_ax.transAxes, ha="left", va="bottom",
+                    fontsize=8, family="monospace",
+                    bbox=dict(boxstyle="round,pad=0.3",
+                              facecolor="white", alpha=0.75,
+                              edgecolor="#c8ccd4"))
             if spec.logx:
                 ax.set_xscale("log")
             if spec.logy:
