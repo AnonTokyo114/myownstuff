@@ -813,6 +813,15 @@ class DeviceSelector(QFrame):
             # 设备已经 close 之后才释放占用：在 close 还在跑的时候
             # 让别人拿到占用，等于两边的端口操作重叠。
             self._release_lease()
+            # 有些驱动在关闭时会尝试收尾（例如把输出关掉），失败写进
+            # close_note。那个失败必须让用户看到 —— 否则界面只说
+            # "Disconnected"，而仪器其实还在输出。
+            note = getattr(device, "close_note", None)
+            if note:
+                self._set_busy(False, f"Disconnected — {note}")
+                self.log.emit(f"Disconnect warning: {note}")
+                self.failed.emit(note)
+                return
             self._set_busy(False, "Disconnected.")
             self._update_controls()
             self.disconnected.emit()

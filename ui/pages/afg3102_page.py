@@ -428,8 +428,10 @@ class _WaveformPanel(QFrame):
 
     def set_busy(self, busy: bool) -> None:
         for button in (self.build_btn, self.import_btn, self.upload_btn,
-                       self.select_btn, self.cancel_btn):
+                       self.select_btn):
             button.setEnabled(not busy)
+        # Cancel 在忙的时候也要能点：它至少能作废回调、让界面恢复可用。
+        self.cancel_btn.setEnabled(True)
         for widget in (self.template_box, self.points_spin, self.slot_box,
                        self.channel_box):
             widget.setEnabled(not busy)
@@ -440,8 +442,10 @@ class Afg3102Page(QWidget):
         super().__init__()
         self._session = 0
         self._busy = False
-        #: 忙碌期间排队的关断请求："all" / "ch1" / "ch2"
-        self._pending_off: str | None = None
+        #: 忙碌期间排队的关断请求。用集合合并，且**全关优先** ——
+        #: 先点 All Outputs OFF 再点 CH1 OFF，不能退化成只关 CH1。
+        self._pending_all_off = False
+        self._pending_channels: set[int] = set()
         self._tasks = DeviceTaskSession(self)
         self._build()
 
@@ -565,18 +569,14 @@ class Afg3102Page(QWidget):
             self.identify_label.setText(label)
 
         def done(value) -> None:
-            self._busy = False
             if on_done is not None:
                 on_done(value)
-            self._update_controls()
-            self._drain_pending_off()
+            self._finish_operation()
 
         def failed(message: str) -> None:
-            self._busy = False
             self._log(f"Operation failed: {message}")
             self.identify_label.setText(f"Failed: {message}")
-            self._update_controls()
-            self._drain_pending_off()
+            self._finish_operation()
 
         self._tasks.submit(action, on_done=done, on_failed=failed)
 
@@ -648,7 +648,7 @@ class Afg3102Page(QWidget):
         panel = self.panels[channel]
         # 关输出在忙碌时排队；开输出不排队（那需要明确的当前状态）
         if self._busy and not enabled:
-            self._pending_off = f"ch{channel}"
+            self._queue_off(channel)
             panel.status.setText(
                 f"CH{channel} output OFF queued — will run when the current "
                 f"operation returns")
@@ -671,24 +671,18 @@ class Afg3102Page(QWidget):
                 panel.status.setText(
                     f"CH{channel} did not change state (still "
                     f"{'ON' if on_now else 'OFF'})")
+            self._finish_operation()
 
         def failed(message: str) -> None:
             # 开输出失败时状态是 UNKNOWN，不能显示成已经关了
             panel.output_label.setText("UNKNOWN")
             panel.status.setText(f"CH{channel} output state UNKNOWN: {message}")
             self._log(f"CH{channel} output change failed: {message}")
-            self._update_controls()
+            self._finish_operation()
 
         self._busy = True
         self._update_controls()
-        self._tasks.submit(
-            work,
-            on_done=lambda value: (
-                setattr(self, "_busy", False), done(value),
-                self._update_controls())[1],
-            on_failed=lambda message: (
-                setattr(self, "_busy", False), failed(message))[1],
-        )
+        self._tasks.submit(work, on_done=done, on_failed=failed)
 
     def all_outputs_off(self) -> None:
         """两个通道一起关，并核对结果。
@@ -701,7 +695,7 @@ class Afg3102Page(QWidget):
             self._log("Connect to the AFG first")
             return
         if self._busy:
-            self._pending_off = "all"
+            self._queue_off(None)
             self.identify_label.setText(
                 "All Outputs OFF queued — will run when the current "
                 "operation returns")
@@ -780,28 +774,26 @@ class Afg3102Page(QWidget):
                                           on_progress=progress)
 
         def done(wave) -> None:
-            self._busy = False
-            self._update_controls()
             panel.set_busy(False)
             if session != self._session:
-                self._drain_pending_off()
+                self._finish_operation()
                 return
             panel.status.setText(
                 f"USER{slot} ready: {wave.points} points, "
                 f"peak {wave.peak:.4g}. Output is unchanged — use "
                 f"«Use on CH» then Output ON when ready.")
             self._log(f"Uploaded {wave.points} points to USER{slot}")
+            self._finish_operation()
 
         def failed(message: str) -> None:
-            self._busy = False
-            self._update_controls()
             panel.set_busy(False)
             if session != self._session:
                 self._log(f"Upload failed (superseded): {message}")
+                self._finish_operation()
                 return
             panel.status.setText(f"Upload failed: {message}")
             self._log(f"Upload failed: {message}")
-            self._drain_pending_off()
+            self._finish_operation()
 
         self.waveform_panel.set_busy(True)
         self._tasks.submit(work, on_done=done, on_failed=failed,
@@ -828,13 +820,7 @@ class Afg3102Page(QWidget):
 
         self._busy = True
         self._update_controls()
-        self._tasks.submit(work, on_done=lambda s: (
-            setattr(self, "_busy", False), done(s), self._update_controls())[1],
-            on_failed=lambda m: (
-                setattr(self, "_busy", False),
-                panel.status.setText(f"Select failed: {m}"),
-                self._log(f"Select USER{slot} failed: {m}"),
-                self._update_controls())[3])
+        self._tasks.submit(work, on_done=done, on_failed=failed)
 
     def cancel_operations(self) -> None:
         """作废当前会话的回调。
@@ -849,26 +835,50 @@ class Afg3102Page(QWidget):
         self.waveform_panel.status.setText(
             "Cancelled in the UI; any transfer already in progress will "
             "finish or time out on its own.")
+        self._drain_pending_off()
         self._log("Cancelled pending callbacks")
+
+    def _queue_off(self, channel: int | None) -> None:
+        """记录一个排队的关断请求。
+
+        ``None`` 表示全关。全关一旦被请求就压过单通道请求 —— 否则
+        "All OFF → CH1 OFF" 的点击顺序会让 CH2 继续输出。
+        """
+        if channel is None:
+            self._pending_all_off = True
+            self._pending_channels.clear()
+        elif not self._pending_all_off:
+            self._pending_channels.add(int(channel))
 
     def _drain_pending_off(self) -> None:
         """把排队中的关断请求执行掉（在当前操作已经结束后）。"""
-        pending, self._pending_off = self._pending_off, None
-        if pending is None:
-            return
-        self._log(f"Running queued {pending} request")
-        if pending == "all":
+        if self._pending_all_off:
+            self._pending_all_off = False
+            self._pending_channels.clear()
+            self._log("Running queued All Outputs OFF")
             self.all_outputs_off()
-        elif pending.startswith("ch"):
-            try:
-                self.set_output(int(pending[2:]), False)
-            except ValueError:
-                self._log(f"Bad queued channel {pending!r}")
+            return
+        channels, self._pending_channels = self._pending_channels, set()
+        if not channels:
+            return
+        for channel in sorted(channels):
+            self._log(f"Running queued CH{channel} OFF")
+            self.set_output(channel, False)
 
     # ------------------------------------------------------------------
     def _log(self, text: str) -> None:
         if hasattr(self, "log"):
             self.log.append(text)
+
+    def _finish_operation(self) -> None:
+        """一次后台操作结束后的统一收尾。
+
+        **每个** done/failed 都要走这里 —— 之前上传成功路径漏了排空，
+        排队中的关断请求就一直不执行。
+        """
+        self._busy = False
+        self._update_controls()
+        self._drain_pending_off()
 
     def _update_controls(self) -> None:
         connected = self.device is not None

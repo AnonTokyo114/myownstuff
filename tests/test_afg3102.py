@@ -798,3 +798,152 @@ class MinimalDependencyTests(unittest.TestCase):
             f"core.devices must import without numpy: "
             f"{result2.stderr[-500:]}")
         self.assertIn("ok", result2.stdout)
+
+
+# ----------------------------------------------------------------------
+# 界面层的关断排队与 USER 波形
+# ----------------------------------------------------------------------
+class QueuedOffTests(unittest.TestCase):
+    """排队关断：必须真的执行，且全关不能被单通道覆盖。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _page_with_device(self):
+        from ui.pages.afg3102_page import Afg3102Page
+        page = Afg3102Page()
+        device = PlaceholderAFG3102().connect()
+        page.selector._device = device
+        page._on_connected(device)
+        return page, device
+
+    def _wait(self, predicate, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def test_queued_all_off_runs_when_the_busy_period_ends(self):
+        page, device = self._page_with_device()
+        try:
+            device.set_output(1, True)
+            device.set_output(2, True)
+            page._busy = True                 # 假装上传进行中
+            page.all_outputs_off()            # -> 排队
+            self.assertTrue(device.read_output(1),
+                            "排队期间不应该立刻动输出")
+            page._finish_operation()          # 上传结束
+            self.assertTrue(
+                self._wait(lambda: not device.read_output(1)
+                           and not device.read_output(2)),
+                "排队中的 All Outputs OFF 在上传结束后没有执行")
+        finally:
+            page.cleanup()
+
+    def test_all_off_wins_over_a_later_single_channel_request(self):
+        page, device = self._page_with_device()
+        try:
+            device.set_output(1, True)
+            device.set_output(2, True)
+            page._busy = True
+            page.all_outputs_off()            # 先
+            page.set_output(1, False)         # 后 —— 不能压掉全关
+            page._finish_operation()
+            self.assertTrue(
+                self._wait(lambda: not device.read_output(1)
+                           and not device.read_output(2)),
+                "后点的 CH1 OFF 覆盖了 All Outputs OFF，CH2 仍在输出")
+        finally:
+            page.cleanup()
+
+    def test_single_channel_requests_merge(self):
+        page, device = self._page_with_device()
+        try:
+            device.set_output(1, True)
+            device.set_output(2, True)
+            page._busy = True
+            page.set_output(1, False)
+            page.set_output(2, False)
+            page._finish_operation()
+            self.assertTrue(
+                self._wait(lambda: not device.read_output(1)
+                           and not device.read_output(2)),
+                "两个单通道关断请求应合并执行")
+        finally:
+            page.cleanup()
+
+    def test_cancel_button_stays_available_while_busy(self):
+        page, _device = self._page_with_device()
+        try:
+            page.waveform_panel.set_busy(True)
+            self.assertTrue(page.waveform_panel.cancel_btn.isEnabled(),
+                            "Cancel 在忙的时候也应该能点")
+            self.assertFalse(page.waveform_panel.upload_btn.isEnabled())
+        finally:
+            page.cleanup()
+
+
+class UserWaveformApplyTests(unittest.TestCase):
+    def test_set_waveform_accepts_user_slots(self):
+        device = PlaceholderAFG3102().connect()
+        for slot in (1, 2, 3, 4):
+            device.set_waveform(1, f"USER{slot}")
+            self.assertEqual(device.read_waveform(1), f"USER{slot}")
+
+    def test_set_waveform_still_rejects_nonsense(self):
+        device = PlaceholderAFG3102().connect()
+        for bad in ("USER5", "USER0", "USERX", "TRIANGLE"):
+            with self.assertRaises(ValueError):
+                device.set_waveform(1, bad)
+
+    def test_apply_keeps_a_user_waveform(self):
+        """Apply 不能把 USER 波形改回内建波形。"""
+        device = PlaceholderAFG3102().connect()
+        device.upload_waveform(define_sine(64), slot=1)
+        device.select_user_waveform(1, 1)
+        state = device.read_channel_state(1)
+        state.frequency_hz = 1234.0
+        actual = device.apply_channel(1, state)
+        self.assertEqual(actual.waveform, "USER1")
+        self.assertAlmostEqual(actual.frequency_hz, 1234.0)
+
+    def test_is_valid_waveform(self):
+        from core.afg3102 import is_valid_waveform
+        for good in ("SIN", "SQU", "RAMP", "PULS", "DC", "PRN",
+                     "USER1", "USER4", "user2"):
+            self.assertTrue(is_valid_waveform(good), good)
+        for bad in ("USER5", "USER0", "TRIANGLE", ""):
+            self.assertFalse(is_valid_waveform(bad), bad)
+
+
+class CloseNoteTests(unittest.TestCase):
+    def test_selector_surfaces_close_note(self):
+        """断开时驱动报出的收尾失败要能让用户看到。"""
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        from ui.widgets.device_selector import DeviceSelector
+
+        selector = DeviceSelector(kind="afg3102")
+        reported: list[str] = []
+        selector.failed.connect(reported.append)
+        selector.log.connect(lambda _m: None)
+
+        device = PlaceholderAFG3102().connect()
+        device.set_output(1, True)
+        device.fail_next = 3          # 关输出与确认都失败
+        selector._device = device
+        selector._on_disconnect()
+
+        import time
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not reported:
+            app.processEvents()
+            time.sleep(0.005)
+        self.assertTrue(reported, "close_note 没有被上报")
+        self.assertIn("UNKNOWN", reported[0])

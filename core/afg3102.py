@@ -72,6 +72,16 @@ USER_SLOTS = (1, 2, 3, 4)
 TEMPLATES = ("sine", "sine_noise", "step", "rect_pulse", "pulse_sequence")
 
 
+def is_valid_waveform(shape: str) -> bool:
+    """内建波形助记符或已上传的 ``USER1``..``USER4``。"""
+    shape = str(shape).strip().upper()
+    if shape in WAVEFORMS:
+        return True
+    if shape.startswith("USER") and shape[4:].isdigit():
+        return int(shape[4:]) in USER_SLOTS
+    return False
+
+
 class AfgError(RuntimeError):
     """AFG 通信或设置失败。调用方必须处理，不能当作成功继续。"""
 
@@ -425,11 +435,17 @@ class AFG3102:
 
     # ---- 设置 --------------------------------------------------------
     def set_waveform(self, channel: int, shape: str) -> None:
+        """设置波形。除了内建波形，也接受已上传的 ``USER1``..``USER4``。
+
+        Apply 路径会把面板上显示着的波形原样写回去；如果面板显示的是
+        USER1 而这里拒绝它，改频率这种操作就会整组失败。
+        """
         channel = _check_channel(channel)
         shape = str(shape).strip().upper()
-        if shape not in WAVEFORMS:
+        if not is_valid_waveform(shape):
             raise ValueError(
-                f"Unsupported waveform {shape!r}; use one of {WAVEFORMS}")
+                f"Unsupported waveform {shape!r}; use one of {WAVEFORMS} "
+                f"or USER1..USER4")
         with self._lock:
             self._write(f"SOUR{channel}:FUNC {shape}")
 
@@ -847,7 +863,7 @@ class PlaceholderAFG3102:
     # ---- 设置 --------------------------------------------------------
     def set_waveform(self, channel: int, shape: str) -> None:
         shape = str(shape).strip().upper()
-        if shape not in WAVEFORMS and not shape.startswith("USER"):
+        if not is_valid_waveform(shape):
             raise ValueError(f"Unsupported waveform {shape!r}")
         self._tick("FUNC")
         self._state(channel).waveform = shape
