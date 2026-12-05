@@ -947,3 +947,156 @@ class CloseNoteTests(unittest.TestCase):
             time.sleep(0.005)
         self.assertTrue(reported, "close_note 没有被上报")
         self.assertIn("UNKNOWN", reported[0])
+
+
+class RealCallbackPathTests(unittest.TestCase):
+    """排队逻辑要走过真实的后台回调，而不是直接调收尾函数。
+
+    审查用按钮操作链发现了两个只在真实回调路径上出现的问题：
+    全关的成功/失败回调漏了排空，以及 select 的 on_failed 引用了未定义
+    的名字。这里都走 DeviceTaskSession 的真实提交。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _page_with_device(self):
+        from ui.pages.afg3102_page import Afg3102Page
+        page = Afg3102Page()
+        device = PlaceholderAFG3102().connect()
+        page.selector._device = device
+        page._on_connected(device)
+        # _on_connected 会自动读回两个通道；等它结束再操作，否则
+        # 后续请求会因为页面还忙而被拒绝。
+        self._wait(lambda: not page._busy)
+        return page, device
+
+    def _wait(self, predicate, timeout=15.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def test_all_off_success_callback_drains_the_queue(self):
+        """全关的成功回调必须排空 —— 它以前没走统一收尾。"""
+        import threading
+        page, device = self._page_with_device()
+        try:
+            device.set_output(1, True)
+            device.set_output(2, True)
+
+            gate = threading.Event()
+            original = device.all_outputs_off
+
+            def slow_off():
+                gate.wait(5)
+                return original()
+
+            device.all_outputs_off = slow_off
+            page.all_outputs_off()                  # 真实提交，卡在 gate
+            self.assertTrue(self._wait(lambda: page._busy),
+                            "全关操作没有进入忙碌状态")
+
+            page.set_output(2, False)               # 忙碌期间排队
+            gate.set()                              # 放行第一次
+            self.assertTrue(
+                self._wait(lambda: not page._busy),
+                "全关操作没有结束")
+            self.assertTrue(
+                self._wait(lambda: not device.read_output(2)),
+                "排队中的 CH2 OFF 没有在成功回调之后执行")
+        finally:
+            page.cleanup()
+
+    def test_all_off_failure_callback_drains_the_queue(self):
+        """全关的**失败**回调也要排空 —— 重试不能丢。"""
+        import threading
+        page, device = self._page_with_device()
+        try:
+            device.set_output(2, True)
+
+            gate = threading.Event()
+            original = device.all_outputs_off
+
+            def failing_off():
+                gate.wait(5)
+                raise AfgError("simulated timeout during all-off")
+
+            device.all_outputs_off = failing_off
+            page.all_outputs_off()
+            self.assertTrue(self._wait(lambda: page._busy))
+
+            device.all_outputs_off = original
+            page.set_output(2, False)               # 排队重试
+            gate.set()
+            self.assertTrue(self._wait(lambda: not page._busy))
+            self.assertTrue(
+                self._wait(lambda: not device.read_output(2)),
+                "全关失败后，排队中的 CH2 OFF 没有执行")
+        finally:
+            page.cleanup()
+
+    def test_select_user_waveform_submits_and_finishes(self):
+        """Use on CH 不能再 NameError，也不能把页面卡在忙碌。"""
+        page, device = self._page_with_device()
+        try:
+            device.upload_waveform(define_sine(32), slot=1)
+            panel = page.waveform_panel
+            page.select_user_waveform(1, 1, panel)
+            self.assertTrue(
+                self._wait(lambda: not page._busy),
+                "Use on CH 之后页面卡在忙碌状态")
+            self.assertEqual(device.read_waveform(1), "USER1")
+        finally:
+            page.cleanup()
+
+    def test_select_user_waveform_failure_is_reported(self):
+        page, device = self._page_with_device()
+        try:
+            panel = page.waveform_panel
+            # 没上传过就直接选 USER4 -> 驱动抛错
+            page.select_user_waveform(1, 4, panel)
+            self.assertTrue(self._wait(lambda: not page._busy))
+            self.assertIn("failed", panel.status.text().lower())
+        finally:
+            page.cleanup()
+
+
+class DisconnectWarningRefreshTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_warning_branch_still_emits_disconnected(self):
+        """断开带警告时，控件也必须刷新、disconnected 必须发出。"""
+        from ui.widgets.device_selector import DeviceSelector
+        selector = DeviceSelector(kind="afg3102")
+        disconnected: list[bool] = []
+        warnings: list[str] = []
+        selector.disconnected.connect(lambda: disconnected.append(True))
+        selector.failed.connect(warnings.append)
+
+        device = PlaceholderAFG3102().connect()
+        device.set_output(1, True)
+        device.fail_next = 3          # 关输出与确认都失败
+        selector._device = device
+        selector._on_disconnect()
+
+        import time
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not disconnected:
+            self.app.processEvents()
+            time.sleep(0.005)
+        self.assertTrue(disconnected, "警告分支没有发出 disconnected")
+        self.assertTrue(warnings, "警告没有上报")
+        self.assertIsNone(selector.device, "设备应该已经解绑")
+        self.assertFalse(selector.connect_btn.isEnabled()
+                         and selector._busy,
+                         "控件不应停在忙碌状态")

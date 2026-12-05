@@ -728,16 +728,16 @@ class Afg3102Page(QWidget):
                 else "All outputs OFF: NOT confirmed")
             self._log("All Outputs OFF" if confirmed
                       else "All Outputs OFF was not confirmed")
-            self._update_controls()
+            # 走统一收尾：不然排队中的重试永远不会执行
+            self._finish_operation()
 
         def failed(message: str) -> None:
-            self._busy = False
             for panel in self.panels.values():
                 panel.output_label.setText("UNKNOWN")
                 panel.status.setText(f"Output state UNKNOWN: {message}")
             self.identify_label.setText(f"All Outputs OFF failed: {message}")
             self._log(f"All Outputs OFF failed: {message}")
-            self._update_controls()
+            self._finish_operation()
 
         self._tasks.submit(work, on_done=done, on_failed=failed,
                            still_valid=lambda: True)
@@ -817,6 +817,12 @@ class Afg3102Page(QWidget):
             panel.status.setText(
                 f"CH{channel} now outputs USER{slot}. Output is "
                 f"{'ON' if state.output_on else 'OFF'}.")
+            self._finish_operation()
+
+        def failed(message: str) -> None:
+            panel.status.setText(f"Select USER{slot} failed: {message}")
+            self._log(f"Select USER{slot} on CH{channel} failed: {message}")
+            self._finish_operation()
 
         self._busy = True
         self._update_controls()

@@ -818,8 +818,12 @@ class DeviceSelector(QFrame):
             # "Disconnected"，而仪器其实还在输出。
             note = getattr(device, "close_note", None)
             if note:
+                # 有警告也要走完整收尾：设备已经解绑，控件必须跟着刷新、
+                # disconnected 必须发出 —— 否则页面停在"已连接"的样子。
                 self._set_busy(False, f"Disconnected — {note}")
                 self.log.emit(f"Disconnect warning: {note}")
+                self._update_controls()
+                self.disconnected.emit()
                 self.failed.emit(note)
                 return
             self._set_busy(False, "Disconnected.")
