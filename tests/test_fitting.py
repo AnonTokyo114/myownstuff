@@ -322,3 +322,79 @@ class SubplotAnnotationTests(unittest.TestCase):
         self.assertEqual(len(texts), 1)
         self.assertIn("A:", texts[0])
         self.assertIn("B:", texts[0])
+
+
+class ConstantDataTests(unittest.TestCase):
+    """常量 y 的 R² 必须先判"是否全相同"，不能靠 ss_tot 是否为 0。
+
+    均值本身有舍入误差：10 个 1e-6 可能算出 ss_tot == 0（报 R²=1），
+    20 个 1e-6 可能算出 1e-38（报 R²=-0.4）。两者都该是 undefined。
+    """
+
+    def test_constant_small_values_are_undefined_at_every_length(self):
+        for count in (4, 5, 9, 10, 11, 15, 20, 50, 101):
+            for value in (1e-6, 0.1, 1.0, 1e6, -3.5):
+                x = np.arange(count, dtype=float)
+                y = np.full(count, value)
+                result = fit(x, y, "linear")
+                self.assertIsNone(
+                    result.r_squared,
+                    f"{count} × {value!r} 的 R² 应该是 undefined，"
+                    f"却得到 {result.r_squared}")
+                self.assertIn("undefined", result.summary())
+
+    def test_constant_values_are_undefined_for_all_models(self):
+        x = np.linspace(0.0, 5.0, 12)
+        y = np.full(12, 2e-7)
+        for kind in ("linear", "quadratic"):
+            result = fit(x, y, kind)
+            self.assertIsNone(result.r_squared, kind)
+
+    def test_near_constant_but_not_identical_still_gets_r_squared(self):
+        """差一个 ulp 就不是常量 —— 这时 R² 是有定义的。"""
+        x = np.arange(10, dtype=float)
+        y = np.full(10, 1e-6)
+        y[5] = np.nextafter(1e-6, 2e-6)
+        result = fit(x, y, "linear")
+        self.assertIsNotNone(result.r_squared)
+
+
+class OffsetPrecisionTests(unittest.TestCase):
+    """指数方程的参考原点不能被舍入成 1.7e+09。"""
+
+    def test_equation_keeps_the_full_offset(self):
+        x = 1700000000.0 + np.arange(5.0)
+        y = np.exp(-(x - 1700000002.0))
+        result = fit(x, y, "exponential")
+        self.assertEqual(result.x_offset, 1700000002.0)
+        self.assertIn("1700000002", result.equation,
+                      f"方程把原点舍入掉了：{result.equation}")
+
+    def test_equation_matches_the_prediction(self):
+        """照图注上的方程手算，结果要和 predict 一致。"""
+        import re
+        x = 1700000000.0 + np.arange(5.0)
+        y = np.exp(-(x - 1700000002.0))
+        result = fit(x, y, "exponential")
+
+        text = result.equation
+        a = float(re.search(r"y = ([-\d.e+]+)·exp", text).group(1))
+        b = float(re.search(r"exp\(([-\d.e+]+)·", text).group(1))
+        offset = abs(float(
+            re.search(r"\(x [−+] ?([-\d.e+]+)\)", text).group(1)))
+
+        for value in x:
+            from_equation = a * np.exp(b * (value - offset))
+            self.assertAlmostEqual(
+                float(from_equation), float(result.predict(value)),
+                places=6,
+                msg=f"x={value}: 方程算出 {from_equation}，"
+                    f"predict 给出 {result.predict(value)}")
+
+    def test_small_offset_is_not_padded_with_noise(self):
+        """普通量级下不要出现 1.9999999999999998 这种尾巴。"""
+        x = np.linspace(0.0, 4.0, 20)
+        y = 3.0 * np.exp(0.5 * x)
+        result = fit(x, y, "exponential")
+        self.assertIn("(x − 2)", result.equation,
+                      f"原点应显示为 2：{result.equation}")

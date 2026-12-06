@@ -122,7 +122,16 @@ def _clean(x, y) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _r_squared(ys: np.ndarray, predicted: np.ndarray) -> float | None:
-    """决定系数。y 全相同时返回 None（分母为 0，没有定义）。"""
+    """决定系数。y 全相同时返回 None（分母为 0，没有定义）。
+
+    **先直接比较 y 是否全相同**，再看 ss_tot 是否为 0。
+    用 ``sum((y - mean)**2)`` 判断是不够的：均值本身带舍入误差，
+    10 个 1e-6 算出来的 ss_tot 可能正好是 0（于是报 R²=1），
+    20 个 1e-6 却可能是 1e-38 这种微小正数（于是报出 -0.4 这种
+    毫无意义的数值）。两种都不该有 R²。
+    """
+    if ys.size and bool(np.all(ys == ys[0])):
+        return None
     ss_res = float(np.sum((ys - predicted) ** 2))
     ss_tot = float(np.sum((ys - np.mean(ys)) ** 2))
     if ss_tot == 0.0:
@@ -155,6 +164,19 @@ def _finite_result(*values: float) -> None:
 
 def _format(value: float) -> str:
     return f"{value:.6g}"
+
+
+def _format_offset(value: float) -> str:
+    """参考原点要足够精确。
+
+    用 6 位有效数字会把 1700000002 显示成 1.7e+09 —— 照着图注上的公式
+    去算，结果和曲线差出好几个数量级。这里保留能还原原值的精度。
+    """
+    text = f"{value:.17g}"
+    # 去掉浮点表示常见的尾随零，但不牺牲有效位
+    if "." in text and "e" not in text.lower():
+        text = text.rstrip("0").rstrip(".")
+    return text
 
 
 def _term(value: float, symbol: str, *, first: bool) -> str:
@@ -279,7 +301,8 @@ def fit(x, y, kind: str) -> FitResult:
         kind=kind, coefficients=(a, b),
         r_squared=None,
         equation=(f"y = {_format(a)}·exp({_format(b)}·(x "
-                  f"{'−' if offset >= 0 else '+'} {_format(abs(offset))}))"),
+                  f"{'−' if offset >= 0 else '+'} "
+                  f"{_format_offset(abs(offset))}))"),
         points=int(xs.size),
         x_offset=offset, x_half=half,
         scaled_coefficients=(a, float(b_scaled)),
