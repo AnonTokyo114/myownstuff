@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import math
 
 import matplotlib
 
@@ -21,6 +22,7 @@ from matplotlib.backends.backend_qtagg import (
 )
 from matplotlib.figure import Figure
 from PySide6.QtCore import Qt
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -138,6 +140,7 @@ class PlotterPage(QWidget):
         self.df = None
         self.columns: list[str] = []
         self._pair_rows: list[PairRow] = []
+        self._plot_request = 0
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 16, 18, 16)
@@ -469,6 +472,32 @@ class PlotterPage(QWidget):
         self.fit_hint.setObjectName("pageSubtitle")
         self.fit_hint.setWordWrap(True)
         fit_grid.addWidget(self.fit_hint, 2, 0, 1, 4)
+        self.peak_options = QFrame()
+        peak_grid = QGridLayout(self.peak_options)
+        peak_grid.setContentsMargins(0, 4, 0, 0)
+        self.fit_initial_edits = {}
+        for row, (name, label) in enumerate((
+                ("background", "Background y0:"), ("amplitude", "Peak height A:"),
+                ("center", "Center x0:"), ("width", "Width:"))):
+            field_label = QLabel(label)
+            if name == "width":
+                self.fit_width_label = field_label
+            edit = _field("auto")
+            edit.setObjectName(f"fit_initial_{name}")
+            edit.setToolTip("Optional initial guess in the original data units; shared by selected series. Blank = automatic.")
+            self.fit_initial_edits[name] = edit
+            peak_grid.addWidget(field_label, row, 0)
+            peak_grid.addWidget(edit, row, 1)
+        self.fit_residuals_cb = QCheckBox("Show residuals (data − fit)")
+        self.fit_residuals_cb.setChecked(True)
+        peak_grid.addWidget(self.fit_residuals_cb, 4, 0, 1, 2)
+        peak_note = QLabel("Initial guesses are optional. Center stays within the data; width is positive. ± values are approximate 1σ from local covariance, using equal weights.")
+        peak_note.setWordWrap(True)
+        peak_note.setObjectName("pageSubtitle")
+        peak_grid.addWidget(peak_note, 5, 0, 1, 2)
+        fit_grid.addWidget(self.peak_options, 3, 0, 1, 4)
+        self.fit_box.currentIndexChanged.connect(self._on_fit_model_change)
+        self._on_fit_model_change()
         layout.addWidget(fit_frame)
 
         layout.addStretch(1)
@@ -479,6 +508,11 @@ class PlotterPage(QWidget):
         return page
 
     # ------------------------------------------------------------------ 交互
+    def _on_fit_model_change(self, *_args) -> None:
+        kind = self.fit_box.currentData()
+        self.peak_options.setVisible(kind in fit_mod.PEAK_KINDS)
+        self.fit_width_label.setText("gamma (HWHM):" if kind == "lorentzian" else "sigma:")
+
     def _on_mode_change(self, _checked=None) -> None:
         one_x = self.mode_one_x.isChecked()
         self.mode_pairs.setChecked(not one_x)
@@ -513,6 +547,7 @@ class PlotterPage(QWidget):
                                 f"File not found:\n{path}")
             return
 
+        self._cancel_fit()
         self._load_request = getattr(self, "_load_request", 0) + 1
         request = self._load_request
         self.info_label.setText("Loading…")
@@ -598,6 +633,17 @@ class PlotterPage(QWidget):
             return cd.parse_float(edit.text())
 
         try:
+            kind = self.fit_box.currentData() or "none"
+            initial = {}
+            if kind in fit_mod.PEAK_KINDS:
+                for name, edit in self.fit_initial_edits.items():
+                    if edit.text().strip():
+                        value = f(edit)
+                        if value is None or not math.isfinite(value):
+                            raise ValueError(f"Initial {name} must be a finite number.")
+                        initial[name] = value
+                if initial.get("width", 1.) <= 0:
+                    raise ValueError("Initial width must be positive.")
             figw = f(self.figw_edit) or 9.0
             figh = f(self.figh_edit) or 6.0
             try:
@@ -624,12 +670,16 @@ class PlotterPage(QWidget):
                 figsize=(figw, figh),
                 separate=self.layout_separate.isChecked(),
                 sharex=self.sharex_cb.isChecked(),
-                fit=self.fit_box.currentData() or "none",
+                fit=kind,
+                fit_initial=initial or None,
+                fit_residuals=kind in fit_mod.PEAK_KINDS and self.fit_residuals_cb.isChecked(),
             )
         except ValueError as exc:
             raise ValueError(str(exc)) from exc
 
     def plot_data(self) -> None:
+        self._cancel_fit()
+        request = self._plot_request
         try:
             series = self._collect_series()
             spec = self._build_spec()
@@ -637,8 +687,42 @@ class PlotterPage(QWidget):
             QMessageBox.warning(self, "Cannot plot", str(exc))
             return
 
+        if spec.fit in fit_mod.PEAK_KINDS:
+            # 只把数组和参数送到后台；所有 Matplotlib / Qt 更新仍在主线程。
+            series = [(x.copy(), y.copy(), *rest) for x, y, *rest in series]
+            self.plot_btn.setEnabled(False)
+            self.plot_btn.setText("Fitting…")
+
+            def work():
+                results = []
+                for x, y, *_ in series:
+                    try:
+                        results.append(fit_mod.fit(x, y, spec.fit, initial=spec.fit_initial))
+                    except fit_mod.FitError as exc:
+                        results.append(exc)
+                return results
+
+            def done(results):
+                if request != self._plot_request or not isValid(self):
+                    return
+                self.plot_btn.setEnabled(True)
+                self.plot_btn.setText("Plot")
+                self._render_plot(series, spec, fit_results=results)
+
+            def failed(message):
+                if request != self._plot_request or not isValid(self):
+                    return
+                self.plot_btn.setEnabled(True)
+                self.plot_btn.setText("Plot")
+                QMessageBox.critical(self, "Fit error", message)
+
+            run_async(work, done, failed)
+            return
+        self._render_plot(series, spec)
+
+    def _render_plot(self, series, spec, *, fit_results=None):
         try:
-            cd.render(self.figure, series, spec)
+            cd.render(self.figure, series, spec, fit_results=fit_results)
         except Exception as exc:
             QMessageBox.critical(self, "Plot error",
                                  f"Could not plot the selected data:\n\n{exc}")
@@ -648,5 +732,19 @@ class PlotterPage(QWidget):
         self.canvas.draw_idle()
 
     def clear_plot(self) -> None:
+        self._cancel_fit()
         self.figure.clear()
         self.canvas.draw_idle()
+
+    def _cancel_fit(self) -> None:
+        self._plot_request += 1
+        self.plot_btn.setEnabled(True)
+        self.plot_btn.setText("Plot")
+
+    def cleanup(self) -> None:
+        self._plot_request += 1
+        self._load_request = getattr(self, "_load_request", 0) + 1
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.cleanup()
+        super().closeEvent(event)

@@ -301,7 +301,7 @@ research-gui/
 | Formula Renderer | 已完成 |
 | Ray Tracer | 已完成 |
 | Matrix Calculator | 已完成（4 个标签页） |
-| Plotter | 已完成 |
+| Plotter | CSV/TSV 绘图、基本回归、[Lorentzian / Gaussian 单峰拟合](docs/PLOTTER_PEAK_FITS.md)（参数误差、FWHM、残差） |
 | Device Interface | 分组节点，显示概览 |
 | └ Stage Controller | **已完成**（ASI LX-4000） |
 | └ Data Acquisition | **已完成**（NI PCI-6229 / BNC-2120） |

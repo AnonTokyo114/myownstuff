@@ -1,17 +1,18 @@
 """对一组 (x, y) 数据做最小二乘拟合。
 
-支持三种模型，外加决定系数 R²：
+支持基本回归和带常量背景的单峰模型，外加决定系数 R²：
 
     linear       y = a·x + b
     quadratic    y = a·x² + b·x + c
     exponential  y = a·exp(b·x)        需要对 y 取对数后再线性拟合
+    lorentzian   y = y0 + A / (1 + ((x-x0)/gamma)²)
+    gaussian     y = y0 + A·exp(-0.5·((x-x0)/sigma)²)
 
 **不含 Qt**，界面只负责选择模型和显示结果。
 
 刻意处理的边界：
 
-  * 点数必须多于参数个数，否则是"过拟合出一个恰好穿过所有点的曲线"，
-    那不是拟合，R² 也恒为 1。
+  * 单峰拟合需要至少 5 个不同 x，给 4 个参数留出残差自由度。
   * x 全相同时无法定义斜率，直接报错而不是返回 inf/nan。
   * exponential 要求 y 同号且非零 —— log 对负值没有定义。这里只接受
     **全正**；全负时先取反再拟合，结果系数回带符号。
@@ -27,7 +28,8 @@ from dataclasses import dataclass
 import numpy as np
 
 #: 可选的拟合模型（界面下拉用这些 key）
-FIT_KINDS = ("none", "linear", "quadratic", "exponential")
+PEAK_KINDS = ("lorentzian", "gaussian")
+FIT_KINDS = ("none", "linear", "quadratic", "exponential", *PEAK_KINDS)
 
 #: 显示名（含方程形状，便于用户确认自己在拟合什么）
 FIT_LABELS = {
@@ -35,6 +37,8 @@ FIT_LABELS = {
     "linear": "Linear  y = a·x + b",
     "quadratic": "Quadratic  y = a·x² + b·x + c",
     "exponential": "Exponential  y = a·exp(b·x)",
+    "lorentzian": "Lorentzian  single peak + background",
+    "gaussian": "Gaussian  single peak + background",
 }
 
 
@@ -62,6 +66,10 @@ class FitResult:
     #: ``coefficients`` 是换算回原坐标的形式，只用于显示 —— 在
     #: 1.7e9 这种 x 上直接代入会因为 1e18 量级相减而失去精度。
     scaled_coefficients: tuple[float, ...] = ()
+    #: 单峰模型的物理参数顺序为 (background, amplitude, center, width)。
+    #: width 是 Lorentzian 的 gamma (HWHM) 或 Gaussian 的 sigma。
+    standard_errors: tuple[float, ...] | None = None
+    diagnostics: tuple[str, ...] = ()
 
     def _u(self, x):
         values = np.asarray(x, dtype=float)
@@ -85,10 +93,40 @@ class FitResult:
         if self.kind == "exponential":
             a, b = self.scaled_coefficients
             return a * np.exp(b * u)
+        if self.kind in PEAK_KINDS:
+            background, amplitude, center, width = self.scaled_coefficients
+            return background + amplitude * _peak_profile(u, center, width, self.kind)
         raise FitError(f"Model {self.kind!r} has no prediction")
 
+    @property
+    def fwhm(self) -> float | None:
+        if self.kind not in PEAK_KINDS:
+            return None
+        return self.coefficients[3] * _fwhm_factor(self.kind)
+
     def summary(self) -> str:
-        """一行说明：方程 + R²。"""
+        """用于图注的方程、参数和统计说明。"""
+        if self.kind in PEAK_KINDS:
+            def parameter(index, *, center=False):
+                value = self.coefficients[index]
+                text = _format_offset(value) if center else _format(value)
+                if self.standard_errors is not None:
+                    text += f" ± {_format(self.standard_errors[index])}"
+                return text
+            width_name = "gamma" if self.kind == "lorentzian" else "sigma"
+            width_error = ("" if self.standard_errors is None else
+                           f" ± {_format(self.standard_errors[3] * _fwhm_factor(self.kind))}")
+            r2 = "undefined" if self.r_squared is None else f"{self.r_squared:.6g}"
+            lines = [self.equation,
+                     f"y0={parameter(0)}; A={parameter(1)}",
+                     f"x0={parameter(2, center=True)}",
+                     f"{width_name}={parameter(3)}; FWHM={_format(self.fwhm)}{width_error}",
+                     f"R²={r2}; ± approximate 1σ (local covariance)"]
+            if self.standard_errors is None:
+                lines[-1] = f"R²={r2}; parameter uncertainty unavailable"
+            import textwrap
+            return "\n".join(textwrap.fill(line, 68, break_long_words=False)
+                             for line in lines + list(self.diagnostics))
         if self.r_squared is None:
             return f"{self.equation}    (R² undefined: y is constant)"
         return f"{self.equation}    R² = {self.r_squared:.6g}"
@@ -260,7 +298,7 @@ def _term(value: float, symbol: str, *, first: bool) -> str:
 
 
 # ----------------------------------------------------------------------
-def fit(x, y, kind: str) -> FitResult:
+def fit(x, y, kind: str, *, initial: dict[str, float] | None = None) -> FitResult:
     """按 ``kind`` 拟合；失败抛 :class:`FitError`。"""
     if kind == "none":
         raise FitError("No fit model selected.")
@@ -269,6 +307,8 @@ def fit(x, y, kind: str) -> FitResult:
             f"Unknown fit model {kind!r}; use one of {FIT_KINDS}.")
 
     xs, ys = _clean(x, y)
+    if kind in PEAK_KINDS:
+        return _fit_peak(xs, ys, kind, initial)
 
     if kind == "linear":
         if xs.size < 2:
@@ -409,3 +449,137 @@ def fit(x, y, kind: str) -> FitResult:
         x_offset=result.x_offset, x_half=result.x_half,
         scaled_coefficients=result.scaled_coefficients,
     )
+
+
+def _fwhm_factor(kind: str) -> float:
+    return 2.0 if kind == "lorentzian" else 2.0 * math.sqrt(2.0 * math.log(2.0))
+
+
+def _peak_profile(x, center, width, kind):
+    z = (np.asarray(x) - center) / width
+    return 1.0 / (1.0 + z*z) if kind == "lorentzian" else np.exp(-0.5*z*z)
+
+
+def _peak_initial(xs, ys, kind):
+    """估计常量背景、正/负峰、峰中心与半高宽；输入均为缩放坐标。"""
+    order = np.argsort(xs)
+    x, y = xs[order], ys[order]
+    edge = max(1, len(x) // 10)
+    background = float(np.median(np.r_[y[:edge], y[-edge:]]))
+    index = int(np.argmax(np.abs(y - background)))
+    amplitude = float(y[index] - background)
+    height = (y - background) / amplitude
+    left = right = index
+    while left > 0 and height[left - 1] >= .5:
+        left -= 1
+    while right < len(x)-1 and height[right + 1] >= .5:
+        right += 1
+    fwhm = float(x[right] - x[left])
+    width = (fwhm / _fwhm_factor(kind) if fwhm > 0 else float(np.ptp(x)) / 10.)
+    return [background, amplitude, float(x[index]), max(width, 1e-6)]
+
+
+def _fit_peak(xs, ys, kind, initial) -> FitResult:
+    """原 y 空间的等权非线性最小二乘，横纵坐标都缩放。
+
+    误差由局部 Jacobian 的协方差估计（残差估计噪声方差），不是置信区间。
+    中心限制在数据区间内；宽度必须为正；振幅允许为负。
+    """
+    import warnings
+    try:
+        from scipy.optimize import OptimizeWarning, curve_fit
+    except ImportError as exc:
+        raise FitError("Peak fitting needs scipy; install the project requirements.") from exc
+
+    if np.unique(xs).size < 5:
+        raise FitError("Single-peak fitting needs at least 5 distinct x values for 4 parameters.")
+    if np.all(ys == ys[0]):
+        raise FitError("Constant y data cannot determine a peak center or width.")
+    u, offset, half = _normalise_x(xs)
+    y_ref, y_scale = float(np.median(ys)), float(np.ptp(ys))
+    _finite_result(offset, half, y_ref, y_scale)
+    normalized = (ys - y_ref) / y_scale
+    p0 = _peak_initial(u, normalized, kind)
+    supplied = initial or {}
+    unknown = set(supplied) - {"background", "amplitude", "center", "width"}
+    if unknown:
+        raise FitError(f"Unknown initial parameter(s): {', '.join(sorted(unknown))}")
+    for index, name in enumerate(("background", "amplitude", "center", "width")):
+        if name not in supplied:
+            continue
+        try:
+            value = float(supplied[name])
+        except (TypeError, ValueError) as exc:
+            raise FitError(f"Initial {name} must be a finite number.") from exc
+        if not math.isfinite(value):
+            raise FitError(f"Initial {name} must be a finite number.")
+        p0[index] = ((value-y_ref)/y_scale if index == 0 else value/y_scale if index == 1
+                     else (value-offset)/half if index == 2 else value/half)
+    if not float(u.min()) <= p0[2] <= float(u.max()):
+        raise FitError("Initial center must lie inside the selected x range.")
+    if p0[3] <= 1e-12:
+        raise FitError("Initial width must be positive and resolvable in the selected x range.")
+
+    def model(values, background, amplitude, center, width):
+        return background + amplitude * _peak_profile(values, center, width, kind)
+
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", OptimizeWarning)
+            popt, covariance = curve_fit(
+                model, u, normalized, p0=p0,
+                bounds=([-np.inf, -np.inf, float(u.min()), 1e-12],
+                        [np.inf, np.inf, float(u.max()), np.inf]),
+                method="trf", x_scale="jac", max_nfev=4000,
+                ftol=1e-10, xtol=1e-10, gtol=1e-10)
+    except (RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+        raise FitError(f"{kind.title()} fit did not converge: {exc}") from exc
+
+    background, amplitude, center, width = map(float, popt)
+    physical = (y_ref+y_scale*background, y_scale*amplitude,
+                offset+half*center, half*width)
+    _finite_result(*physical)
+    profile = _peak_profile(u, center, width, kind)
+    z = (u-center)/width
+    if kind == "lorentzian":
+        dc = amplitude * 2*z*profile**2/width
+        dw = amplitude * 2*z*z*profile**2/width
+    else:
+        dc = amplitude * profile*z/width
+        dw = amplitude * profile*z*z/width
+    jacobian = np.column_stack((np.ones_like(u), profile, dc, dw))
+    norms = np.linalg.norm(jacobian, axis=0)
+    reliable = bool(np.all(norms > 0) and np.all(np.isfinite(covariance))
+                    and np.all(np.diag(covariance) >= 0))
+    if reliable:
+        try:
+            reliable = bool(np.linalg.cond(jacobian / norms) < 1e8)
+        except np.linalg.LinAlgError:
+            reliable = False
+    diagnostics = []
+    if caught or not reliable:
+        reliable = False
+        diagnostics.append("Parameter covariance is not reliable; try a wider range or different initial values.")
+    half_fwhm = width * _fwhm_factor(kind) / 2.
+    if center-half_fwhm < u.min() or center+half_fwhm > u.max():
+        diagnostics.append("Half-maximum points are outside the data; linewidth may be poorly constrained.")
+    if min(center-u.min(), u.max()-center) < 1e-5:
+        reliable = False
+        diagnostics.append("Center reached the data boundary; select a range containing the full peak.")
+    spacing = float(np.median(np.diff(np.unique(u))))
+    if width*_fwhm_factor(kind) < 2*spacing:
+        reliable = False
+        diagnostics.append("Peak is narrower than two sample intervals; linewidth is unresolved.")
+    errors = None
+    if reliable:
+        values = np.sqrt(np.diag(covariance)) * np.array([y_scale, y_scale, half, half])
+        if np.all(np.isfinite(values)):
+            errors = tuple(map(float, values))
+    equation = ("y = y0 + A / (1 + ((x − x0) / gamma)²)" if kind == "lorentzian"
+                else "y = y0 + A·exp(−0.5·((x − x0) / sigma)²)")
+    return FitResult(
+        kind=kind, coefficients=physical,
+        r_squared=_r_squared(normalized, model(u, *popt)),
+        equation=equation, points=int(xs.size), x_offset=offset, x_half=half,
+        scaled_coefficients=(physical[0], physical[1], center, width),
+        standard_errors=errors, diagnostics=tuple(diagnostics))
