@@ -649,6 +649,7 @@ class _WaveformPanel(QFrame):
             self._mark_dirty()
             self.status.setText(f"Draft error: {exc}")
             return
+        # 这一行现在合法了 —— 清掉可能残留的旧错误
         self._draft_error = None
         self._sync_boundary_cells(row)
         self._mark_dirty()
@@ -656,7 +657,7 @@ class _WaveformPanel(QFrame):
     def _on_table_edited(self, *_args) -> None:
         self._sync_hold_end()
         try:
-            self._recipe = self.recipe_from_table()
+            self._recipe = self.recipe_from_table(revalidate=True)
         except WaveformError as exc:
             # 时长/电平填了非数字之类：失效并保持非法状态
             self._draft_error = str(exc)
@@ -757,13 +758,17 @@ class _WaveformPanel(QFrame):
                             "channel.")
         self.segment_summary.setText("—")
 
-    def recipe_from_table(self) -> "Recipe":
+    def recipe_from_table(self, revalidate: bool = False) -> "Recipe":
         """从表格读出一份 recipe。任何一项不合法都抛 WaveformError。
 
-        先检查"上次编辑是否非法"：只把 _recipe 保留成上一份合法值会让
-        Preview/Upload 继续用旧参数，等于静默回退。
+        ``revalidate=False``（默认，给 Preview/Upload/Use 用）时，只要
+        上次编辑留下未修正的错误就直接拒绝，避免静默退回旧参数。
+
+        ``revalidate=True`` 只给**编辑回调**用：它们本来就该重新校验
+        当前输入，成功后才能把 ``_draft_error`` 清掉。否则输入改对了也
+        永远解不开。
         """
-        if self._draft_error is not None:
+        if self._draft_error is not None and not revalidate:
             raise WaveformError(
                 f"The draft has an uncorrected error: {self._draft_error}")
         scale = self.unit_scale()
@@ -1168,6 +1173,8 @@ class _WaveformPanel(QFrame):
             self.status.setText(f"Could not load: {exc}")
             return
         self._recipe = recipe
+        # 加载的是一份**已经整体校验过**的配置，旧的编辑错误作废
+        self._draft_error = None
         self.points_spin.blockSignals(True)
         self.points_spin.setValue(recipe.points)
         self.points_spin.blockSignals(False)
