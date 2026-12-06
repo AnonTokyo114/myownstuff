@@ -1,20 +1,24 @@
 """AFG3102 分段波形编辑器：分段、量化、电压映射。
 
-**纯逻辑** —— 不含 Qt，不做任何 I/O。界面只负责收集分段时间和电压、
-预览结果、把构建好的波形交给驱动的上传路径。
+**纯逻辑** —— 不含 Qt，不做任何 I/O。
 
-约定的核心是三条：
+一段可以是：
 
-1. **Points 是一个完整周期的等间隔采样点数**（不是周期数、不是脉冲数）。
-   ``T = sum(duration)``、``f = 1/T``、``Δt = T/N``、``t[k] = k·Δt``。
+  hold      保持一个恒定电压
+  ramp      从一个电压线性过渡到另一个
+  square    周期方波（Low/High + Duty + Cycles + Phase）
+  triangle  周期对称三角波（Low/High + Cycles + Phase）
+  sine      周期正弦（Low/High + Cycles + Phase）
 
-2. **段边界按累计时长量化**。逐段独立 round 会让总点数不等于 N
-   （N=10、时长 [1.4,1.4,1.4,5.8] µs 时独立 round 得到 1+1+1+6=9）。
-   这里用 ``b[i] = floor(N·cum/T + 0.5)``、``b[last] = N``。
+三条核心规则：
 
-3. **电压按定义范围映射，不按数组峰值归一化**。Ramp 的终点可能不在
-   采样数组里、段间也可能有跳变，所以采样出来的数据未必达到 ±1。
-   再除以峰值会改变用户填写的电平。这里的 DAC 映射只除 ``Vpp/2``。
+1. **Points 是一个完整周期的等间隔采样点数**（不是周期数）。
+   ``T = sum(duration)``、``f_repeat = 1/T``、``Δt = T/N``。
+
+2. **段边界按累计时长量化**。逐段独立 round 会让总点数不等于 N。
+
+3. **电压按定义范围映射，不按数组峰值归一化**。周期段的定义范围取
+   Low/High —— 不是只读的 Start/End，也不是离散样本的极值。
 """
 
 from __future__ import annotations
@@ -26,14 +30,21 @@ from pathlib import Path
 
 import numpy as np
 
-#: 配置文件格式版本
-SCHEMA_VERSION = 1
+#: 当前写出的配置文件版本
+SCHEMA_VERSION = 2
+#: 仍然能读的旧版本
+SUPPORTED_VERSIONS = (1, 2)
 
 #: 配置文件的类型标识
 KIND = "afg3102_piecewise"
 
-#: 支持的段类型
-MODES = ("hold", "ramp")
+#: 全部段类型
+MODES = ("hold", "ramp", "square", "triangle", "sine")
+#: 周期段
+PERIODIC_MODES = ("square", "triangle", "sine")
+
+#: 每种周期模式的默认相位（度）
+DEFAULT_PHASE = {"sine": -90.0, "square": 0.0, "triangle": 0.0}
 
 #: 显示用时间单位 -> 秒
 TIME_UNITS = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0}
@@ -43,11 +54,14 @@ DEFAULT_TIME_UNIT = "us"
 MIN_POINTS = 2
 MAX_POINTS = 131_072
 
+#: 每周期最少采样点数。这是**产品门槛**，不是"仪器能完美重建方波"
+#: 的保证；局部 Nyquist 另有 m > 2·cycles 的硬性检查。
+MIN_POINTS_PER_CYCLE = 8
+
 #: DAC 编码范围（沿用驱动的手册示例范围）
 DAC_MIN = 0
 DAC_MAX = 16_382
 
-#: 浮点比较的容差（电压在 [-1, 1] 归一化空间里）
 _EPS = 1e-9
 
 
@@ -55,41 +69,167 @@ class WaveformError(ValueError):
     """分段定义、量化或电压映射不合法。消息面向用户。"""
 
 
+def _finite(value, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise WaveformError(f"{what} must be a number, got {value!r}.")
+    number = float(value)
+    if not math.isfinite(number):
+        raise WaveformError(f"{what} must be finite, got {value!r}.")
+    return number
+
+
+def _positive_int(value, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise WaveformError(f"{what} must be an integer, got {value!r}.")
+    if value < 1:
+        raise WaveformError(f"{what} must be a positive integer, got {value}.")
+    return value
+
+
+# ----------------------------------------------------------------------
 @dataclass(frozen=True)
 class Segment:
-    """一段：在 duration_s 内保持或从一个电压线性过渡到另一个。"""
+    """一段波形。
+
+     hold / ramp 用 ``start_v``/``end_v``；周期段用 ``low_v``/``high_v``。
+     ``start_v``/``end_v`` 保持在前四个位置参数里，所以旧的
+     ``Segment(duration, start, end, mode)`` 写法继续有效。
+    """
 
     duration_s: float
-    start_v: float
-    end_v: float
+    start_v: float | None = None
+    end_v: float | None = None
     mode: str = "hold"
+    low_v: float | None = None
+    high_v: float | None = None
+    cycles: int = 1
+    phase_deg: float = 0.0
+    duty: float = 0.5
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
             raise WaveformError(
                 f"Unknown segment mode {self.mode!r}; use one of {MODES}.")
-        for name, value in (("duration_s", self.duration_s),
-                            ("start_v", self.start_v),
-                            ("end_v", self.end_v)):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise WaveformError(f"{name} must be a number, got {value!r}.")
-            if not math.isfinite(float(value)):
-                raise WaveformError(f"{name} must be finite, got {value!r}.")
-        if self.duration_s <= 0:
+        duration = _finite(self.duration_s, "Segment duration")
+        if duration <= 0:
             raise WaveformError(
-                f"Segment duration must be positive, got {self.duration_s!r}.")
-        if self.mode == "hold" and self.end_v != self.start_v:
+                f"Segment duration must be positive, got {duration!r}.")
+        object.__setattr__(self, "duration_s", duration)
+
+        if self.mode in ("hold", "ramp"):
+            if self.start_v is None:
+                raise WaveformError(
+                    f"A {self.mode} segment needs start_v.")
+            start = _finite(self.start_v, "start_v")
+            if self.mode == "hold":
+                end = start if self.end_v is None else \
+                    _finite(self.end_v, "end_v")
+                if end != start:
+                    raise WaveformError(
+                        "A hold segment has equal start and end voltage; "
+                        f"use ramp instead (got {start} → {end}).")
+            else:
+                if self.end_v is None:
+                    raise WaveformError("A ramp segment needs end_v.")
+                end = _finite(self.end_v, "end_v")
+            object.__setattr__(self, "start_v", start)
+            object.__setattr__(self, "end_v", end)
+            return
+
+        # 周期段
+        if self.low_v is None or self.high_v is None:
             raise WaveformError(
-                "A hold segment has equal start and end voltage; use ramp "
-                f"instead (got {self.start_v} → {self.end_v}).")
+                f"A {self.mode} segment needs low_v and high_v.")
+        low = _finite(self.low_v, "low_v")
+        high = _finite(self.high_v, "high_v")
+        if high <= low:
+            raise WaveformError(
+                f"high_v must be greater than low_v (got {low} → {high}). "
+                f"For a constant level use a hold segment.")
+        object.__setattr__(self, "low_v", low)
+        object.__setattr__(self, "high_v", high)
+        object.__setattr__(self, "cycles", _positive_int(self.cycles,
+                                                         "cycles"))
+        object.__setattr__(self, "phase_deg",
+                           _finite(self.phase_deg, "phase_deg"))
+        if self.mode == "square":
+            duty = _finite(self.duty, "duty")
+            if not (0.0 < duty < 1.0):
+                raise WaveformError(
+                    f"duty must be strictly between 0 and 1, got {duty!r}. "
+                    f"Use a hold segment for a constant level.")
+            object.__setattr__(self, "duty", duty)
+        else:
+            object.__setattr__(self, "duty", 0.5)
+
+    # ---- 派生 --------------------------------------------------------
+    @property
+    def is_periodic(self) -> bool:
+        return self.mode in PERIODIC_MODES
+
+    @property
+    def level_v(self) -> float | None:
+        """Hold 的电平（v2 用 level_v 表示）。"""
+        return self.start_v if self.mode == "hold" else None
 
     @property
     def min_v(self) -> float:
-        return min(self.start_v, self.end_v)
+        if self.is_periodic:
+            return float(self.low_v)
+        return min(float(self.start_v), float(self.end_v))
 
     @property
     def max_v(self) -> float:
-        return max(self.start_v, self.end_v)
+        if self.is_periodic:
+            return float(self.high_v)
+        return max(float(self.start_v), float(self.end_v))
+
+    # ---- 边界电压 ----------------------------------------------------
+    def start_voltage(self) -> float:
+        """段起点（t = 0⁺）的电压。"""
+        if not self.is_periodic:
+            return float(self.start_v)
+        sample = _periodic_voltages(self, 1, offset=0)
+        return float(sample[0])
+
+    def end_voltage(self) -> float:
+        """段结束前的**左极限**电压。
+
+        Square 尤其要注意：不能拿 ``u = 1`` 处的值 —— 那是下一周期的
+        右侧值。这里取一个"刚好在终点之前"的相位来算左极限。
+        """
+        if not self.is_periodic:
+            return float(self.end_v)
+        # 用一个远离边界的极小偏移采样最后一点之前的位置
+        u = 1.0 - 1e-12
+        q = self.cycles * u + self.phase_deg / 360.0
+        r = q - math.floor(q)
+        mid = (float(self.high_v) + float(self.low_v)) / 2.0
+        half = (float(self.high_v) - float(self.low_v)) / 2.0
+        if self.mode == "sine":
+            return float(mid + half * math.sin(2.0 * math.pi * q))
+        if self.mode == "square":
+            return float(self.high_v if r < self.duty else self.low_v)
+        return float(self.low_v + (float(self.high_v) - float(self.low_v))
+                     * (1.0 - abs(2.0 * r - 1.0)))
+
+
+def _periodic_voltages(segment: Segment, count: int,
+                       offset: int = 0) -> np.ndarray:
+    """按 j/count 的段内相位生成周期段电压。"""
+    j = np.arange(offset, offset + count, dtype=float)
+    u = j / count
+    q = segment.cycles * u + segment.phase_deg / 360.0
+    r = q - np.floor(q)
+    low = float(segment.low_v)
+    high = float(segment.high_v)
+    mid = (high + low) / 2.0
+    half = (high - low) / 2.0
+    if segment.mode == "sine":
+        return mid + half * np.sin(2.0 * np.pi * q)
+    if segment.mode == "square":
+        return np.where(r < segment.duty, high, low)
+    return low + (high - low) * (1.0 - np.abs(2.0 * r - 1.0))
 
 
 @dataclass
@@ -151,15 +291,7 @@ class Recipe:
             "kind": KIND,
             "points": self.points,
             "display_time_unit": self.display_time_unit,
-            "segments": [
-                {
-                    "duration_s": segment.duration_s,
-                    "start_v": segment.start_v,
-                    "end_v": segment.end_v,
-                    "mode": segment.mode,
-                }
-                for segment in self.segments
-            ],
+            "segments": [_segment_to_dict(s) for s in self.segments],
         }
 
     @classmethod
@@ -167,33 +299,20 @@ class Recipe:
         if not isinstance(data, dict):
             raise WaveformError("The configuration must be a JSON object.")
         version = data.get("schema_version")
-        if version != SCHEMA_VERSION:
+        if version not in SUPPORTED_VERSIONS:
             raise WaveformError(
                 f"Unsupported schema_version {version!r}; this build reads "
-                f"version {SCHEMA_VERSION}.")
+                f"versions {SUPPORTED_VERSIONS}.")
         kind = data.get("kind")
         if kind != KIND:
             raise WaveformError(
                 f"Unsupported kind {kind!r}; expected {KIND!r}.")
-        points = data.get("points")
         raw_segments = data.get("segments")
         if not isinstance(raw_segments, list):
             raise WaveformError("segments must be a list.")
-        segments = []
-        for index, item in enumerate(raw_segments, start=1):
-            if not isinstance(item, dict):
-                raise WaveformError(f"Segment {index} must be an object.")
-            for key in ("duration_s", "start_v", "end_v", "mode"):
-                if key not in item:
-                    raise WaveformError(
-                        f"Segment {index} is missing {key!r}.")
-            segments.append(Segment(
-                duration_s=item["duration_s"],
-                start_v=item["start_v"],
-                end_v=item["end_v"],
-                mode=item["mode"],
-            ))
-        return cls(points=points, segments=segments,
+        segments = [_segment_from_dict(item, version, index)
+                    for index, item in enumerate(raw_segments, start=1)]
+        return cls(points=data.get("points"), segments=segments,
                    display_time_unit=data.get("display_time_unit",
                                                DEFAULT_TIME_UNIT))
 
@@ -211,25 +330,113 @@ class Recipe:
         return cls.from_dict(data)
 
 
+# v2 里每种模式允许（且必需）的字段
+_V2_REQUIRED = {
+    "hold": ("duration_s", "level_v"),
+    "ramp": ("duration_s", "start_v", "end_v"),
+    "square": ("duration_s", "low_v", "high_v", "cycles", "phase_deg",
+               "duty"),
+    "triangle": ("duration_s", "low_v", "high_v", "cycles", "phase_deg"),
+    "sine": ("duration_s", "low_v", "high_v", "cycles", "phase_deg"),
+}
+_V2_OPTIONAL = {
+    "hold": (),
+    "ramp": (),
+    "square": (),
+    "triangle": (),
+    "sine": (),
+}
+
+
+def _segment_to_dict(segment: Segment) -> dict:
+    if segment.mode == "hold":
+        return {"mode": "hold", "duration_s": segment.duration_s,
+                "level_v": float(segment.start_v)}
+    if segment.mode == "ramp":
+        return {"mode": "ramp", "duration_s": segment.duration_s,
+                "start_v": float(segment.start_v),
+                "end_v": float(segment.end_v)}
+    out = {
+        "mode": segment.mode,
+        "duration_s": segment.duration_s,
+        "low_v": float(segment.low_v),
+        "high_v": float(segment.high_v),
+        "cycles": int(segment.cycles),
+        "phase_deg": float(segment.phase_deg),
+    }
+    if segment.mode == "square":
+        out["duty"] = float(segment.duty)
+    return out
+
+
+def _segment_from_dict(item, version: int, index: int) -> Segment:
+    if not isinstance(item, dict):
+        raise WaveformError(f"Segment {index} must be an object.")
+    mode = item.get("mode")
+    if mode not in MODES:
+        raise WaveformError(
+            f"Segment {index}: unknown mode {mode!r}.")
+
+    if version == 1:
+        # v1 只有 hold / ramp。不接受新模式挤进旧格式。
+        if mode not in ("hold", "ramp"):
+            raise WaveformError(
+                f"Segment {index}: mode {mode!r} needs schema_version 2.")
+        for key in ("duration_s", "start_v", "end_v"):
+            if key not in item:
+                raise WaveformError(
+                    f"Segment {index} is missing {key!r}.")
+        return Segment(duration_s=item["duration_s"],
+                       start_v=item["start_v"], end_v=item["end_v"],
+                       mode=mode)
+
+    # v2
+    required = _V2_REQUIRED[mode]
+    allowed = set(required) | {"mode"}
+    for key in required:
+        if key not in item:
+            raise WaveformError(
+                f"Segment {index} ({mode}) is missing {key!r}.")
+    unknown = set(item) - allowed
+    if unknown:
+        raise WaveformError(
+            f"Segment {index} ({mode}) has field(s) that do not belong to "
+            f"this mode: {sorted(unknown)}. Remove them or fix the spelling.")
+
+    if mode == "hold":
+        return Segment(duration_s=item["duration_s"],
+                       start_v=item["level_v"], mode="hold")
+    if mode == "ramp":
+        return Segment(duration_s=item["duration_s"],
+                       start_v=item["start_v"], end_v=item["end_v"],
+                       mode="ramp")
+    return Segment(
+        duration_s=item["duration_s"], mode=mode,
+        low_v=item["low_v"], high_v=item["high_v"],
+        cycles=item["cycles"], phase_deg=item["phase_deg"],
+        duty=item.get("duty", 0.5),
+    )
+
+
+# ----------------------------------------------------------------------
 @dataclass
 class BuiltWaveform:
     """构建结果：可直接预览和上传。"""
 
     recipe: Recipe
-    #: 每点的电压（V），长度 = points
     voltages: np.ndarray
-    #: 每段实际分配到的点数
     segment_points: list[int]
-    #: 每段量化后的实际时长（秒）
     segment_actual_s: list[float]
-    #: 段边界索引，长度 = 段数 + 1，首 0 尾 N
     boundaries: list[int]
-    #: DAC 码，长度 = points
     dac: list[int]
-    #: 周期边界处是否跳变，以及跳变量
     wrap_jump_v: float
-    #: 段间跳变：[(段索引, 跳变前的电压, 跳变后的电压), ...]
     segment_jumps: list[tuple[int, float, float]] = field(default_factory=list)
+    #: 每段的段内频率（Hz）；Hold/Ramp 为 None
+    segment_frequency_hz: list[float | None] = field(default_factory=list)
+    #: 每段的每周期点数（可能不是整数）；非周期段为 None
+    segment_points_per_cycle: list[float | None] = field(default_factory=list)
+    #: 方波的实际采样高电平比例；其它为 None
+    segment_high_fraction: list[float | None] = field(default_factory=list)
 
     @property
     def period_s(self) -> float:
@@ -272,10 +479,9 @@ class BuiltWaveform:
         return float(np.max(self.voltages))
 
     def summary_lines(self) -> list[str]:
-        """给界面显示的一组只读摘要。"""
         lines = [
             f"Period T = {self.period_s * 1e6:.6g} µs   "
-            f"f = {self.frequency_hz:.6g} Hz",
+            f"f_repeat = {self.frequency_hz:.6g} Hz",
             f"Points N = {self.points}   "
             f"Δt = {self.dt_s * 1e6:.6g} µs",
             f"Defined range {self.vmin_v:g} … {self.vmax_v:g} V   "
@@ -291,11 +497,21 @@ class BuiltWaveform:
             shown = actual * 1e6
             delta = "" if abs(requested - shown) < 1e-12 else \
                 f"   (requested {requested:.6g} µs)"
-            lines.append(
-                f"  seg {index}: {count} pts, {shown:.6g} µs{delta}")
+            line = (f"  seg {index} ({segment.mode}): {count} pts, "
+                    f"{shown:.6g} µs{delta}")
+            frequency = self.segment_frequency_hz[index - 1]
+            if frequency is not None:
+                per_cycle = self.segment_points_per_cycle[index - 1]
+                line += (f", {segment.cycles} cyc, "
+                         f"f_seg = {frequency:.6g} Hz, "
+                         f"{per_cycle:.6g} pts/cycle")
+            fraction = self.segment_high_fraction[index - 1]
+            if fraction is not None:
+                line += (f", sampled high {fraction * 100:.4g}% "
+                         f"(requested {segment.duty * 100:.4g}%)")
+            lines.append(line)
         if abs(self.wrap_jump_v) > _EPS:
-            lines.append(
-                f"  period boundary jumps {self.wrap_jump_v:+g} V")
+            lines.append(f"  period boundary jumps {self.wrap_jump_v:+g} V")
         for index, before, after in self.segment_jumps:
             lines.append(
                 f"  jump before seg {index + 1}: {before:g} → {after:g} V")
@@ -304,12 +520,7 @@ class BuiltWaveform:
 
 # ----------------------------------------------------------------------
 def quantise_boundaries(recipe: Recipe) -> list[int]:
-    """把每段时长换算成点索引，累计量化以保证总数恰好为 N。
-
-    ``b[i] = floor(N·cum/T + 0.5)``，最后一段强制到 N。
-    任何一段分配到的点数不满足最小值（Hold ≥ 1、Ramp ≥ 2）就报错 ——
-    不偷偷删段、不把零点段改成 1 点、也不改变总周期。
-    """
+    """把每段时长换算成点索引，累计量化以保证总数恰好为 N。"""
     total = recipe.period_s
     if not math.isfinite(total) or total <= 0:
         raise WaveformError("The total period must be a positive finite value.")
@@ -321,23 +532,54 @@ def quantise_boundaries(recipe: Recipe) -> list[int]:
         index = int(math.floor(n * cumulative / total + 0.5))
         boundaries.append(index)
     boundaries.append(n)
-
-    for position, segment in enumerate(recipe.segments):
-        count = boundaries[position + 1] - boundaries[position]
-        minimum = 2 if segment.mode == "ramp" else 1
-        if count < minimum:
-            needed = ("a ramp needs at least 2 points" if minimum == 2
-                      else "a hold needs at least 1 point")
-            raise WaveformError(
-                f"Segment {position + 1} ({segment.mode}, "
-                f"{segment.duration_s * 1e6:.6g} µs) got {count} of "
-                f"{minimum} required points — {needed}. Increase Points "
-                f"or lengthen that segment.")
     if boundaries != sorted(set(boundaries)):
         raise WaveformError(
             "The segment boundaries are not strictly increasing; the "
             "durations are too close for this many points.")
     return boundaries
+
+
+def _check_sampling(recipe: Recipe, boundaries: list[int],
+                    voltages: np.ndarray) -> None:
+    """逐段检查采样质量。**先分配点数，再检查**。"""
+    for index, segment in enumerate(recipe.segments):
+        count = boundaries[index + 1] - boundaries[index]
+        minimum = 2 if segment.mode == "ramp" else 1
+        if count < minimum:
+            needed = ("a ramp needs at least 2 points" if minimum == 2
+                      else "a hold needs at least 1 point")
+            raise WaveformError(
+                f"Segment {index + 1} ({segment.mode}, "
+                f"{segment.duration_s * 1e6:.6g} µs) got {count} of "
+                f"{minimum} required points — {needed}. Increase Points "
+                f"or lengthen that segment.")
+
+        if not segment.is_periodic:
+            continue
+
+        cycles = segment.cycles
+        if count <= 2 * cycles:
+            raise WaveformError(
+                f"Segment {index + 1} ({segment.mode}) has {count} points "
+                f"for {cycles} cycle(s); that fails the Nyquist condition "
+                f"(points > 2 × cycles). Increase Points or reduce Cycles.")
+        per_cycle = count / cycles
+        if per_cycle < MIN_POINTS_PER_CYCLE:
+            raise WaveformError(
+                f"Segment {index + 1} ({segment.mode}) gets {per_cycle:.3g} "
+                f"points per cycle, but at least {MIN_POINTS_PER_CYCLE} are "
+                f"required. Increase Points, reduce Cycles, or lengthen the "
+                f"segment.")
+
+        if segment.mode == "square":
+            block = voltages[boundaries[index]:boundaries[index + 1]]
+            high_count = int(np.sum(block >= float(segment.high_v) - _EPS))
+            low_count = int(block.size - high_count)
+            if high_count < 1 or low_count < 1:
+                raise WaveformError(
+                    f"Segment {index + 1} (square) does not sample both "
+                    f"levels: {high_count} high, {low_count} low. Increase "
+                    f"Points, reduce Cycles, or adjust Duty.")
 
 
 def build(recipe: Recipe) -> BuiltWaveform:
@@ -352,6 +594,9 @@ def build(recipe: Recipe) -> BuiltWaveform:
     voltages = np.empty(n, dtype=float)
     segment_points: list[int] = []
     segment_actual: list[float] = []
+    segment_freq: list[float | None] = []
+    segment_per_cycle: list[float | None] = []
+    segment_high: list[float | None] = []
     dt = recipe.dt_s
 
     for position, segment in enumerate(recipe.segments):
@@ -360,24 +605,43 @@ def build(recipe: Recipe) -> BuiltWaveform:
         segment_points.append(count)
         segment_actual.append(count * dt)
         if segment.mode == "hold":
-            voltages[start:stop] = segment.start_v
-        else:
+            voltages[start:stop] = float(segment.start_v)
+            segment_freq.append(None)
+            segment_per_cycle.append(None)
+            segment_high.append(None)
+        elif segment.mode == "ramp":
             j = np.arange(count, dtype=float)
-            span = segment.end_v - segment.start_v
-            # 半开区间：j 取 0..m-1，终点电压落在下一段的边界时间上，
-            # 不额外插入一个终点样本
-            voltages[start:stop] = segment.start_v + span * j / count
+            span = float(segment.end_v) - float(segment.start_v)
+            voltages[start:stop] = float(segment.start_v) + span * j / count
+            segment_freq.append(None)
+            segment_per_cycle.append(None)
+            segment_high.append(None)
+        else:
+            block = _periodic_voltages(segment, count)
+            voltages[start:stop] = block
+            actual_duration = count * dt
+            segment_freq.append(segment.cycles / actual_duration)
+            segment_per_cycle.append(count / segment.cycles)
+            if segment.mode == "square":
+                high_count = int(np.sum(
+                    block >= float(segment.high_v) - _EPS))
+                segment_high.append(high_count / count)
+            else:
+                segment_high.append(None)
 
     if not np.all(np.isfinite(voltages)):
         raise WaveformError("The generated waveform contains non-finite values.")
 
+    _check_sampling(recipe, boundaries, voltages)
+
     segment_jumps: list[tuple[int, float, float]] = []
     for position in range(len(recipe.segments) - 1):
-        before = recipe.segments[position].end_v
-        after = recipe.segments[position + 1].start_v
+        before = recipe.segments[position].end_voltage()
+        after = recipe.segments[position + 1].start_voltage()
         if abs(before - after) > _EPS:
             segment_jumps.append((position, before, after))
-    wrap_jump = recipe.segments[0].start_v - recipe.segments[-1].end_v
+    wrap_jump = (recipe.segments[0].start_voltage()
+                 - recipe.segments[-1].end_voltage())
 
     dac = _voltages_to_dac(voltages, recipe.vmin_v, recipe.vmax_v,
                            recipe.offset_v)
@@ -385,17 +649,15 @@ def build(recipe: Recipe) -> BuiltWaveform:
         recipe=recipe, voltages=voltages, segment_points=segment_points,
         segment_actual_s=segment_actual, boundaries=boundaries, dac=dac,
         wrap_jump_v=wrap_jump, segment_jumps=segment_jumps,
+        segment_frequency_hz=segment_freq,
+        segment_points_per_cycle=segment_per_cycle,
+        segment_high_fraction=segment_high,
     )
 
 
 def _voltages_to_dac(voltages: np.ndarray, vmin: float, vmax: float,
                      offset: float) -> list[int]:
-    """按定义范围把电压映射到 DAC 码。
-
-    **不按数组峰值归一化**：``s`` 只除 ``Vpp/2``，所以用户填的绝对电压
-    就是上传后重建出来的电压。允许浮点舍入量级的越界，真越界就报错，
-    不静默截断。
-    """
+    """按定义范围把电压映射到 DAC 码（不按数组峰值归一化）。"""
     vpp = vmax - vmin
     if vpp <= 0:
         raise WaveformError("Vpp must be positive to map voltages to DAC codes.")

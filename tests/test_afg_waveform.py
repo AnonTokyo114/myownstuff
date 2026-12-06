@@ -300,8 +300,11 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(WaveformError) as ctx:
             build(recipe)
         message = str(ctx.exception)
-        self.assertIn("Points", message)
-        self.assertIn("segment", message.lower())
+        # 点数不足可能先撞上边界无法严格递增，也可能撞上逐段最小点数；
+        # 两种都要告诉用户怎么改
+        self.assertTrue(
+            "Points" in message or "points" in message.lower(),
+            f"提示里应该说明点数问题：{message}")
 
 
 class TimeUnitTests(unittest.TestCase):
@@ -361,10 +364,10 @@ class JsonTests(unittest.TestCase):
 
     def test_rejects_missing_fields(self):
         data = default_recipe().to_dict()
-        del data["segments"][1]["start_v"]
+        del data["segments"][1]["level_v"]
         with self.assertRaises(WaveformError) as ctx:
             Recipe.from_dict(data)
-        self.assertIn("start_v", str(ctx.exception))
+        self.assertIn("level_v", str(ctx.exception))
 
     def test_rejects_nan_in_json(self):
         data = default_recipe().to_dict()
