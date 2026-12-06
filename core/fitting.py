@@ -166,6 +166,56 @@ def _format(value: float) -> str:
     return f"{value:.6g}"
 
 
+def _readable(value: float) -> bool:
+    """展开后的系数是否还适合用 6 位有效数字显示。"""
+    return value == 0.0 or abs(value) < 1e6
+
+
+def _centred_definition(x_offset: float, x_half: float) -> str:
+    """说明 u 是怎么来的，附在方程后面。
+
+    只写 ``(x − x0)`` 不够：x0 是 1.7e9 时，把 u 直接当成 (x−x0) 会让
+    常数项仍然是 1e18 量级，6 位有效数字照样丢掉真实信息。所以连
+    缩放一起写明，u 始终落在 [-1, 1] 附近。
+    """
+    sign = "−" if x_offset >= 0 else "+"
+    offset = _format_offset(abs(x_offset))
+    if abs(x_half - 1.0) < 1e-12:
+        return f"u = x {sign} {offset}"
+    return f"u = (x {sign} {offset}) / {_format_offset(x_half)}"
+
+
+def _linear_equation(slope: float, intercept: float,
+                     scaled: tuple[float, float],
+                     x_offset: float, x_half: float) -> str:
+    """线性方程。
+
+    展开式 ``y = a·x + b`` 在 x≈1.7e9 时 ``b`` 会是 -3.4e9 这种量级，
+    6 位有效数字把真实信息全抹掉（照着算首点会得到 0 而不是 1）。
+    系数大到不可读时改用归一化形式，并把 u 的定义写清楚。
+    """
+    if _readable(slope) and _readable(intercept):
+        return ("y = " + _term(slope, "x", first=True) + " "
+                + _term(intercept, "", first=False))
+    a_s, b_s = scaled
+    return (f"y = {_format(a_s)}·u {'+' if b_s >= 0 else '−'} "
+            f"{_format(abs(b_s))}    ({_centred_definition(x_offset, x_half)})")
+
+
+def _quadratic_equation(a: float, b: float, c: float,
+                        scaled: tuple[float, float, float],
+                        x_offset: float, x_half: float) -> str:
+    """二次方程。规则同线性：展开系数不可读时用归一化形式。"""
+    if _readable(a) and _readable(b) and _readable(c):
+        return ("y = " + _term(a, "x²", first=True) + " "
+                + _term(b, "x", first=False) + " "
+                + _term(c, "", first=False))
+    sa, sb, sc = scaled
+    return (f"y = {_format(sa)}·u² {'+' if sb >= 0 else '−'} "
+            f"{_format(abs(sb))}·u {'+' if sc >= 0 else '−'} "
+            f"{_format(abs(sc))}    ({_centred_definition(x_offset, x_half)})")
+
+
 def _format_offset(value: float) -> str:
     """参考原点要足够精确。
 
@@ -215,8 +265,9 @@ def fit(x, y, kind: str) -> FitResult:
         result = FitResult(
             kind=kind, coefficients=(slope, intercept),
             r_squared=None,
-            equation="y = " + _term(slope, "x", first=True)
-            + " " + _term(intercept, "", first=False),
+            equation=_linear_equation(
+                slope, intercept,
+                (float(slope_s), float(intercept_s)), offset, half),
             points=int(xs.size),
             x_offset=offset, x_half=half,
             scaled_coefficients=(float(slope_s), float(intercept_s)),
@@ -253,9 +304,8 @@ def fit(x, y, kind: str) -> FitResult:
         result = FitResult(
             kind=kind, coefficients=(a, b, c),
             r_squared=None,
-            equation=("y = " + _term(a, "x²", first=True) + " "
-                      + _term(b, "x", first=False) + " "
-                      + _term(c, "", first=False)),
+            equation=_quadratic_equation(
+                a, b, c, (sa, sb, sc), offset, half),
             points=int(xs.size),
             x_offset=offset, x_half=half,
             scaled_coefficients=(sa, sb, sc),

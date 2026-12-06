@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -398,3 +399,84 @@ class OffsetPrecisionTests(unittest.TestCase):
         result = fit(x, y, "exponential")
         self.assertIn("(x − 2)", result.equation,
                       f"原点应显示为 2：{result.equation}")
+
+
+class EquationReproducibilityTests(unittest.TestCase):
+    """图注上的公式必须能复现曲线 —— 导出给别人看的时候尤其重要。"""
+
+    @staticmethod
+    def _evaluate(equation: str, x: float) -> float:
+        """按方程文本求值（支持展开式与归一化式）。"""
+        text = equation.strip()
+
+        # 归一化形式：y = 4·u + 5    (u = (x − 1700000002) / 2)
+        if '    (u = ' in text:
+            body, _, definition = text.partition('    (u = ')
+            definition = definition.rstrip(')')
+            if ' / ' in definition:
+                base, _, half_text = definition.rpartition(' / ')
+                half = float(half_text)
+            else:
+                base, half = definition, 1.0
+            # 方程写的是 (x − A)，所以 u = (x - A)/h，offset = +A。
+            # 之前把符号用反了：− 给出 -A，于是 u 差了 2A。
+            sign = 1.0 if '−' in base else -1.0
+            offset = float(base.rstrip('])').split()[-1]) * sign
+            u = (x - offset) / half
+            expression = body[4:]
+            expression = expression.replace('u²', '({0})**2'.format(u))
+            expression = expression.replace('u', '({0})'.format(u))
+            expression = (expression.replace('−', '-')
+                          .replace('·', '*').replace('²', '**2'))
+            return float(eval(expression, {'__builtins__': {}},
+                              {'exp': math.exp}))
+
+        # 展开形式：y = a·x² − b·x + c
+        body = text[4:].replace('−', '-').replace('·', '*')
+        body = body.replace('²', '**2')
+        return float(eval(body, {'__builtins__': {}},
+                          {'x': x, 'exp': math.exp}))
+
+    def _assert_reproduces(self, result, x_values):
+        for value in x_values:
+            expected = float(result.predict(value))
+            actual = self._evaluate(result.equation, value)
+            self.assertAlmostEqual(
+                actual, expected, places=4,
+                msg=('x={0}: equation gives {1}, curve gives {2}'
+                     + chr(10) + '{3}').format(
+                         value, actual, expected, result.equation))
+
+    def test_large_offset_linear_equation_reproduces(self):
+        x = 1700000000.0 + np.arange(5.0)
+        y = np.array([1.0, 3.0, 5.0, 7.0, 9.0])
+        result = fit(x, y, 'linear')
+        self.assertAlmostEqual(result.r_squared, 1.0, places=6)
+        self.assertIn('1700000002', result.equation,
+                      'origin was rounded: {0}'.format(result.equation))
+        self._assert_reproduces(result, x)
+
+    def test_large_offset_quadratic_equation_reproduces(self):
+        x = 1700000000.0 + np.arange(5.0)
+        y = np.array([0.0, 1.0, 4.0, 9.0, 16.0])
+        result = fit(x, y, 'quadratic')
+        self.assertAlmostEqual(result.r_squared, 1.0, places=6)
+        self.assertIn('1700000002', result.equation)
+        self._assert_reproduces(result, x)
+
+    def test_ordinary_magnitudes_keep_the_expanded_form(self):
+        x = np.linspace(0.0, 10.0, 20)
+        linear = fit(x, 2.0 * x + 1.0, 'linear')
+        self.assertEqual(linear.equation, 'y = 2·x + 1')
+        quad = fit(x, 0.8 * x ** 2 - 2.5 * x + 5.0, 'quadratic')
+        self.assertNotIn('u', quad.equation,
+                         'ordinary magnitudes must not fall back to the '
+                         'normalised form')
+        self._assert_reproduces(quad, x[:5])
+
+    def test_exponential_equation_reproduces_at_large_offset(self):
+        x = 1700000000.0 + np.arange(5.0)
+        y = np.exp(-(x - 1700000002.0))
+        result = fit(x, y, 'exponential')
+        self.assertIn('1700000002', result.equation)
+        self._assert_reproduces(result, x)
