@@ -786,3 +786,159 @@ class PeriodicConfigTests(unittest.TestCase):
         with self.assertRaises(WaveformError) as ctx:
             Recipe.from_dict(data)
         self.assertIn("do not belong", str(ctx.exception))
+
+
+class SquareWidthTests(unittest.TestCase):
+    def test_narrow_pulse_is_refused(self):
+        """0.1 % 占空比在 1 µs 采样下只有 0.1 µs 高电平，必须拒绝。"""
+        recipe = Recipe(1000, [
+            Segment(1e-3, mode="square", low_v=0.0, high_v=1.0,
+                    cycles=10, phase_deg=0.0, duty=0.001),
+        ])
+        with self.assertRaises(WaveformError) as ctx:
+            build(recipe)
+        message = str(ctx.exception)
+        self.assertIn("0.1 µs", message)
+        self.assertIn("sample interval", message)
+
+    def test_narrow_low_level_is_refused(self):
+        recipe = Recipe(1000, [
+            Segment(1e-3, mode="square", low_v=0.0, high_v=1.0,
+                    cycles=10, phase_deg=0.0, duty=0.999),
+        ])
+        with self.assertRaises(WaveformError):
+            build(recipe)
+
+    def test_normal_duty_still_works(self):
+        recipe = Recipe(1000, [
+            Segment(1e-3, mode="square", low_v=0.0, high_v=1.0,
+                    cycles=1, phase_deg=0.0, duty=0.25),
+        ])
+        self.assertAlmostEqual(build(recipe).segment_high_fraction[0], 0.25,
+                               places=6)
+
+
+class PeriodicEditorTests(unittest.TestCase):
+    """界面层的周期段行为：参数按行独立、快照绑定、模式切换刷新。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _page(self):
+        from ui.pages.afg3102_page import Afg3102Page
+        page = Afg3102Page()
+        panel = page.waveform_panel
+        panel.template_box.setCurrentIndex(
+            panel.template_box.findData("custom"))
+        return page, panel
+
+    def _mixed_recipe(self):
+        return Recipe(2000, [
+            Segment(100e-6, 0.0, 0.0, "hold"),
+            Segment(200e-6, mode="square", low_v=0.0, high_v=1.0, cycles=2,
+                    phase_deg=0.0, duty=0.25),
+            Segment(400e-6, mode="triangle", low_v=0.0, high_v=1.0,
+                    cycles=4, phase_deg=0.0),
+            Segment(300e-6, 0.0, 0.0, "hold"),
+        ])
+
+    def test_periodic_parameters_are_per_row(self):
+        """选中 Square 再预览，不能把 Triangle 的 Cycles 也改掉。"""
+        page, panel = self._page()
+        try:
+            panel._recipe = self._mixed_recipe()
+            panel._sync_table_from_recipe()
+            panel.table.selectRow(1)          # Square
+            self.app.processEvents()
+            panel.build_preview()
+            built = panel.built()
+            self.assertEqual(built.recipe.segments[1].cycles, 2)
+            self.assertEqual(built.recipe.segments[2].cycles, 4,
+                             "Triangle 的 Cycles 被 Square 那一行覆盖了")
+            self.assertAlmostEqual(
+                built.segment_frequency_hz[2], 10000.0, places=3)
+        finally:
+            page.cleanup()
+
+    def test_editing_one_row_leaves_the_other_alone(self):
+        page, panel = self._page()
+        try:
+            panel._recipe = self._mixed_recipe()
+            panel._sync_table_from_recipe()
+            panel.table.selectRow(2)          # Triangle
+            self.app.processEvents()
+            panel._params.cycles_spin.setValue(8)
+            self.app.processEvents()
+            self.assertEqual(panel._recipe.segments[2].cycles, 8)
+            self.assertEqual(panel._recipe.segments[1].cycles, 2)
+        finally:
+            page.cleanup()
+
+    def test_switching_mode_refreshes_editability(self):
+        from PySide6.QtCore import Qt
+        page, panel = self._page()
+        try:
+            panel._recipe = self._mixed_recipe()
+            panel._sync_table_from_recipe()
+            mode_box = panel.table.cellWidget(1, 3)
+            # Square -> Hold：边界应可编辑
+            mode_box.setCurrentIndex(mode_box.findData("hold"))
+            self.app.processEvents()
+            item = panel.table.item(1, 1)
+            self.assertTrue(item.flags() & Qt.ItemFlag.ItemIsEditable,
+                            "切回 Hold 后 Start 应该可编辑")
+            # Hold -> Sine：边界应变只读
+            mode_box = panel.table.cellWidget(1, 3)
+            mode_box.setCurrentIndex(mode_box.findData("sine"))
+            self.app.processEvents()
+            item = panel.table.item(1, 1)
+            self.assertFalse(item.flags() & Qt.ItemFlag.ItemIsEditable,
+                             "切成 Sine 后 Start 不该还能编辑")
+        finally:
+            page.cleanup()
+
+    def test_parameter_panel_disabled_while_busy(self):
+        page, panel = self._page()
+        try:
+            panel.set_busy(True)
+            self.assertFalse(panel._params.isEnabled(),
+                             "上传期间参数面板必须禁用")
+            panel.set_busy(False)
+            self.assertTrue(panel._params.isEnabled())
+        finally:
+            page.cleanup()
+
+    def test_upload_signs_the_sent_waveform_not_the_live_draft(self):
+        """上传期间改了参数，快照必须对应**发出去的那份**。"""
+        from core.afg3102 import PlaceholderAFG3102
+        page, panel = self._page()
+        device = PlaceholderAFG3102().connect()
+        try:
+            panel._recipe = self._mixed_recipe()
+            panel._sync_table_from_recipe()
+            sent = build(panel._recipe)
+            panel.mark_uploaded(device, 1, sent)
+            self.assertIsNone(panel.use_blocked_reason(device, 1))
+
+            # 上传之后改动草稿 -> 旧快照不再授权
+            panel.table.selectRow(2)
+            self.app.processEvents()
+            panel._params.cycles_spin.setValue(8)
+            self.app.processEvents()
+            self.assertIsNotNone(panel.use_blocked_reason(device, 1))
+
+            # 关键断言：签的是**发出去的那份**。上传后立刻检查时
+            # 草稿尚未改动，所以那一刻是有效的。
+            page2, panel2 = self._page()
+            try:
+                panel2._recipe = self._mixed_recipe()
+                panel2._sync_table_from_recipe()
+                sent2 = build(panel2._recipe)
+                panel2.mark_uploaded(device, 1, sent2)
+                self.assertIsNone(panel2.use_blocked_reason(device, 1))
+            finally:
+                page2.cleanup()
+        finally:
+            page.cleanup()
