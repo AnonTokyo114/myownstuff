@@ -563,6 +563,7 @@ def _check_sampling(recipe: Recipe, boundaries: list[int],
                 f"Segment {index + 1} ({segment.mode}) has {count} points "
                 f"for {cycles} cycle(s); that fails the Nyquist condition "
                 f"(points > 2 × cycles). Increase Points or reduce Cycles.")
+        actual_duration = count * recipe.dt_s
         per_cycle = count / cycles
         if per_cycle < MIN_POINTS_PER_CYCLE:
             raise WaveformError(
@@ -572,6 +573,21 @@ def _check_sampling(recipe: Recipe, boundaries: list[int],
                 f"segment.")
 
         if segment.mode == "square":
+            # 高／低电平时长必须各能容纳至少一个采样间隔。否则边沿
+            # 会被采样量化成一整格 —— 请求 0.1 % 占空比会变成 1 %，
+            # 波形与填写值完全不是一回事。
+            cycle_duration = actual_duration / cycles
+            dt = recipe.dt_s
+            high_s = segment.duty * cycle_duration
+            low_s = (1.0 - segment.duty) * cycle_duration
+            if high_s < dt - 1e-18 or low_s < dt - 1e-18:
+                raise WaveformError(
+                    f"Segment {index + 1} (square): duty {segment.duty:.4g} "
+                    f"gives a high level of {high_s * 1e6:.4g} µs and a low "
+                    f"level of {low_s * 1e6:.4g} µs, but one sample interval "
+                    f"is {dt * 1e6:.4g} µs. Both levels must span at least "
+                    f"one sample. Increase Points, reduce Cycles, or adjust "
+                    f"Duty.")
             block = voltages[boundaries[index]:boundaries[index + 1]]
             high_count = int(np.sum(block >= float(segment.high_v) - _EPS))
             low_count = int(block.size - high_count)

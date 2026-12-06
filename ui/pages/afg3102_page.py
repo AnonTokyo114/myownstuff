@@ -581,6 +581,21 @@ class _WaveformPanel(QFrame):
         item = QTableWidgetItem(text)
         self.table.setItem(row, column, item)
 
+    def _sync_boundary_cells(self, row: int) -> None:
+        """更新某一行的只读 Start/End 边界值（不重建整张表）。"""
+        segment = self._recipe.segments[row]
+        if not segment.is_periodic:
+            return
+        self.table.blockSignals(True)
+        try:
+            for column, value in ((1, segment.start_voltage()),
+                                  (2, segment.end_voltage())):
+                item = self.table.item(row, column)
+                if item is not None:
+                    item.setText(f"{value:.10g}")
+        finally:
+            self.table.blockSignals(False)
+
     def _put_ro(self, row: int, column: int, text: str) -> None:
         item = QTableWidgetItem(text)
         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -608,12 +623,26 @@ class _WaveformPanel(QFrame):
         self._params.show_segment(segment)
 
     def _on_params_changed(self) -> None:
-        """参数面板改动 —— 与表格编辑同等对待，草稿失效。"""
+        """参数面板改动 —— 写回**当前这一行**，然后标记草稿已修改。"""
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        if len(rows) != 1 or rows[0] >= len(self._recipe.segments):
+            return
+        row = rows[0]
+        segment = self._recipe.segments[row]
+        if not segment.is_periodic:
+            return
+        params = self._params.values()
         try:
-            self._recipe = self.recipe_from_table()
-            self._sync_table_from_recipe()
+            self._recipe.segments[row] = Segment(
+                duration_s=segment.duration_s, mode=segment.mode,
+                low_v=params["low_v"], high_v=params["high_v"],
+                cycles=params["cycles"], phase_deg=params["phase_deg"],
+                duty=params["duty"] if segment.mode == "square" else 0.5,
+            )
         except WaveformError as exc:
             self.status.setText(f"Draft error: {exc}")
+            return
+        self._sync_boundary_cells(row)
         self._mark_dirty()
 
     def _on_table_edited(self, *_args) -> None:
@@ -622,7 +651,38 @@ class _WaveformPanel(QFrame):
             self._recipe = self.recipe_from_table()
         except WaveformError as exc:
             self.status.setText(f"Draft error: {exc}")
+            return
+        self._refresh_row_properties()
         self._mark_dirty()
+
+    def _refresh_row_properties(self) -> None:
+        """按每行的 mode 刷新 Start/End 的可编辑性和边界显示。
+
+        切换 Mode 之后如果不同步，会出现"切成 Sine 了但边界还能编辑"
+        或"切回 Ramp 了却还是只读"。
+        """
+        self.table.blockSignals(True)
+        try:
+            for row, segment in enumerate(self._recipe.segments):
+                for column in (1, 2):
+                    item = self.table.item(row, column)
+                    if item is None:
+                        continue
+                    editable = not segment.is_periodic
+                    flags = item.flags()
+                    if editable:
+                        item.setFlags(flags | Qt.ItemFlag.ItemIsEditable)
+                    else:
+                        item.setFlags(flags & ~Qt.ItemFlag.ItemIsEditable)
+                if segment.is_periodic:
+                    for column, value in ((1, segment.start_voltage()),
+                                          (2, segment.end_voltage())):
+                        item = self.table.item(row, column)
+                        if item is not None:
+                            item.setText(f"{value:.10g}")
+        finally:
+            self.table.blockSignals(False)
+        self._on_selection_changed()
 
     def _sync_hold_end(self) -> None:
         """Hold 段的 End 始终等于 Start。
@@ -700,14 +760,27 @@ class _WaveformPanel(QFrame):
                     f"numbers.") from exc
             mode = self._mode_at(row)
             if mode in PERIODIC_MODES:
-                # 周期段只从参数面板取值：表格里的 Start/End 是只读边界
-                params = self._params.values()
+                # **每段参数独立**：从 _recipe 里这一行取值，而不是从
+                # 共享的参数面板读 —— 否则选中哪一行，其他周期段都会
+                # 被改成那一行的 Cycles/Phase。
+                existing = (self._recipe.segments[row]
+                            if row < len(self._recipe.segments) else None)
+                if (existing is not None and existing.is_periodic
+                        and existing.mode == mode):
+                    low = float(existing.low_v)
+                    high = float(existing.high_v)
+                    cycles = int(existing.cycles)
+                    phase = float(existing.phase_deg)
+                    duty = float(existing.duty)
+                else:
+                    # 刚切到周期模式：用该模式的默认值
+                    low, high, cycles, duty = 0.0, 1.0, 1, 0.5
+                    phase = DEFAULT_PHASE[mode]
                 segments.append(Segment(
                     duration_s=duration * scale, mode=mode,
-                    low_v=params["low_v"], high_v=params["high_v"],
-                    cycles=params["cycles"],
-                    phase_deg=params["phase_deg"],
-                    duty=params["duty"] if mode == "square" else 0.5,
+                    low_v=low, high_v=high, cycles=cycles,
+                    phase_deg=phase,
+                    duty=duty if mode == "square" else 0.5,
                 ))
             else:
                 segments.append(Segment(
@@ -946,10 +1019,15 @@ class _WaveformPanel(QFrame):
                 ))
         return tuple(parts)
 
-    def mark_uploaded(self, device, slot: int) -> None:
-        """上传成功后调用：记下"这份草稿已经进了这个槽"。"""
-        self._uploaded = (id(device), int(slot),
-                          self._signature(self._recipe))
+    def mark_uploaded(self, device, slot: int, built=None) -> None:
+        """上传成功后调用：记下**实际发送的那份快照**。
+
+        ``built`` 是上传时构建的波形。如果上传期间用户改了参数，用当前
+        ``_recipe`` 签名会把新草稿错误地标成"已上传"；只有记下真正发出去
+        的那一份才安全。
+        """
+        recipe = built.recipe if built is not None else self._recipe
+        self._uploaded = (id(device), int(slot), self._signature(recipe))
         self._draft_dirty = False
         self.status.setText(f"Uploaded to USER{slot}. Output is unchanged — "
                             f"use «Use on CH» then Output ON when ready.")
@@ -1074,7 +1152,8 @@ class _WaveformPanel(QFrame):
         # Cancel 在忙的时候也要能点：它至少能作废回调、让界面恢复可用。
         self.cancel_btn.setEnabled(True)
         for widget in (self.template_box, self.points_spin, self.slot_box,
-                       self.channel_box, self.unit_box, self.table):
+                       self.channel_box, self.unit_box, self.table,
+                       self._params):
             widget.setEnabled(not busy)
 
 
@@ -1475,8 +1554,9 @@ class Afg3102Page(QWidget):
             if session != self._session:
                 self._finish_operation()
                 return
-            # **只有这里**记录"这份草稿已进这个槽" —— 预览不算
-            panel.mark_uploaded(device, slot)
+            # **只有这里**记录"这份草稿已进这个槽" —— 预览不算；
+            # 传的是**实际发送的 built**，不是可能已被编辑的 _recipe
+            panel.mark_uploaded(device, slot, built)
             self._log(f"Uploaded {wave.points} calibrated points to "
                       f"USER{slot}")
             self._finish_operation()
