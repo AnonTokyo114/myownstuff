@@ -371,6 +371,9 @@ class _WaveformPanel(QFrame):
         #: 已验证的上传快照：(设备 id, 槽, 草稿签名)。
         #: **只有上传成功才写它** —— Build preview 不写。
         self._uploaded = None
+        #: 最近一次校验失败的说明。非 None 时草稿处于**非法状态**，
+        #: 任何构建/上传/应用都会被拒绝，直到输入改正确。
+        self._draft_error = None
         self._build()
         self.progress.connect(self.status.setText)
         self._load_default_segments()
@@ -555,15 +558,15 @@ class _WaveformPanel(QFrame):
         try:
             self.table.setRowCount(len(self._recipe.segments))
             for row, segment in enumerate(self._recipe.segments):
-                self._put(row, 0, f"{segment.duration_s / scale:.10g}")
+                self._put(row, 0, self._SHOW.format(segment.duration_s / scale))
                 if segment.is_periodic:
                     # 周期段的 Start/End 是**只读边界值**：起点是 t=0⁺，
                     # 终点是结束前的左极限。不能把它们当成 Low/High。
-                    self._put_ro(row, 1, f"{segment.start_voltage():.10g}")
-                    self._put_ro(row, 2, f"{segment.end_voltage():.10g}")
+                    self._put_ro(row, 1, self._SHOW.format(segment.start_voltage()))
+                    self._put_ro(row, 2, self._SHOW.format(segment.end_voltage()))
                 else:
-                    self._put(row, 1, f"{segment.start_v:.10g}")
-                    self._put(row, 2, f"{segment.end_v:.10g}")
+                    self._put(row, 1, self._SHOW.format(segment.start_v))
+                    self._put(row, 2, self._SHOW.format(segment.end_v))
                 mode = QComboBox()
                 for label, key in (("Hold", "hold"),
                                    ("Linear ramp", "ramp"),
@@ -592,7 +595,7 @@ class _WaveformPanel(QFrame):
                                   (2, segment.end_voltage())):
                 item = self.table.item(row, column)
                 if item is not None:
-                    item.setText(f"{value:.10g}")
+                    item.setText(self._SHOW.format(value))
         finally:
             self.table.blockSignals(False)
 
@@ -640,11 +643,13 @@ class _WaveformPanel(QFrame):
                 duty=params["duty"] if segment.mode == "square" else 0.5,
             )
         except WaveformError as exc:
-            # 非法参数**不能**退回旧值继续用：先让草稿和旧上传失效，
-            # 再把原因显示出来。
+            # **保持非法状态**：不仅失效旧上传，还要让后续 Preview /
+            # Upload / Use 全部拒绝，直到参数改对。
+            self._draft_error = str(exc)
             self._mark_dirty()
             self.status.setText(f"Draft error: {exc}")
             return
+        self._draft_error = None
         self._sync_boundary_cells(row)
         self._mark_dirty()
 
@@ -653,10 +658,12 @@ class _WaveformPanel(QFrame):
         try:
             self._recipe = self.recipe_from_table()
         except WaveformError as exc:
-            # 时长/电平填了非数字之类：先失效，再报告
+            # 时长/电平填了非数字之类：失效并保持非法状态
+            self._draft_error = str(exc)
             self._mark_dirty()
             self.status.setText(f"Draft error: {exc}")
             return
+        self._draft_error = None
         self._refresh_row_properties()
         self._mark_dirty()
 
@@ -684,7 +691,7 @@ class _WaveformPanel(QFrame):
                                           (2, segment.end_voltage())):
                         item = self.table.item(row, column)
                         if item is not None:
-                            item.setText(f"{value:.10g}")
+                            item.setText(self._SHOW.format(value))
         finally:
             self.table.blockSignals(False)
         self._on_selection_changed()
@@ -751,7 +758,14 @@ class _WaveformPanel(QFrame):
         self.segment_summary.setText("—")
 
     def recipe_from_table(self) -> "Recipe":
-        """从表格读出一份 recipe。任何一项不合法都抛 WaveformError。"""
+        """从表格读出一份 recipe。任何一项不合法都抛 WaveformError。
+
+        先检查"上次编辑是否非法"：只把 _recipe 保留成上一份合法值会让
+        Preview/Upload 继续用旧参数，等于静默回退。
+        """
+        if self._draft_error is not None:
+            raise WaveformError(
+                f"The draft has an uncorrected error: {self._draft_error}")
         scale = self.unit_scale()
         segments = []
         for row in range(self.table.rowCount()):
@@ -806,9 +820,11 @@ class _WaveformPanel(QFrame):
         if recipe is None:
             return
         last = recipe.segments[-1]
+        # 周期段的 end_v 是 None —— 要取它的**边界电压**（结束前左极限）
+        level = last.end_voltage() if last.is_periodic else float(last.end_v)
         recipe.segments.append(Segment(
-            duration_s=last.duration_s, start_v=last.end_v,
-            end_v=last.end_v, mode="hold"))
+            duration_s=last.duration_s, start_v=level,
+            end_v=level, mode="hold"))
         self._recipe = recipe
         self._sync_table_from_recipe()
         self._mark_dirty()
@@ -1004,6 +1020,9 @@ class _WaveformPanel(QFrame):
     #: 电压同理。**必须量化**：文件里的 0.0001 s 经 µs 换算再读回会
     #: 变成 9.999999999999999e-5，精确比较会把同一份波形判成"已修改"。
     _SIG_DIGITS = 12
+    #: 表格里数值的显示格式。15 位有效数字能完整往返 100000.00001 µs
+    #: 这种值；用 .10g 会把它显示成 100000，重载后误判草稿已修改。
+    _SHOW = "{:.15g}"
 
     @classmethod
     def _q(cls, value) -> float:
