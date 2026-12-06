@@ -259,6 +259,9 @@ class _WaveformPanel(QFrame):
         self._built = None
         #: 草稿是否已修改 —— 修改后旧上传不能冒充当前内容
         self._draft_dirty = True
+        #: 已验证的上传快照：(设备 id, 槽, 草稿签名)。
+        #: **只有上传成功才写它** —— Build preview 不写。
+        self._uploaded = None
         self._build()
         self.progress.connect(self.status.setText)
         self._load_default_segments()
@@ -464,11 +467,32 @@ class _WaveformPanel(QFrame):
         self._mark_dirty()
 
     def _on_table_edited(self, *_args) -> None:
+        self._sync_hold_end()
         try:
             self._recipe = self.recipe_from_table()
         except WaveformError as exc:
             self.status.setText(f"Draft error: {exc}")
         self._mark_dirty()
+
+    def _sync_hold_end(self) -> None:
+        """Hold 段的 End 始终等于 Start。
+
+        不这样做的话，把 Start 从 1 改成 2、End 还是 1，普通的电平编辑
+        就会变成非法的 Hold。
+        """
+        self.table.blockSignals(True)
+        try:
+            for row in range(self.table.rowCount()):
+                if self._mode_at(row) != "hold":
+                    continue
+                start = self.table.item(row, 1)
+                end = self.table.item(row, 2)
+                if start is None or end is None:
+                    continue
+                if end.text() != start.text():
+                    end.setText(start.text())
+        finally:
+            self.table.blockSignals(False)
 
     def _on_points_changed(self, value: int) -> None:
         self._recipe.points = int(value)
@@ -506,6 +530,7 @@ class _WaveformPanel(QFrame):
         """任何影响物理波形的修改都要让旧上传失效。"""
         self._draft_dirty = True
         self._built = None
+        self._uploaded = None
         self.status.setText("Draft changed — upload again before using on a "
                             "channel.")
         self.segment_summary.setText("—")
@@ -556,8 +581,12 @@ class _WaveformPanel(QFrame):
         recipe = self._safe_recipe()
         if recipe is None:
             return
-        if len(recipe.segments) <= 1:
-            self.status.setText("A waveform needs at least one segment.")
+        # 一次删完会留下空表，而 Recipe 不接受空表 —— 编辑器就再也
+        # 加不回第一段了。这里直接拒绝"删空"。
+        if len(recipe.segments) - len(rows) < 1:
+            self.status.setText(
+                "A waveform needs at least one segment; deselect at least "
+                "one row before removing.")
             return
         for row in reversed(rows):
             del recipe.segments[row]
@@ -638,7 +667,8 @@ class _WaveformPanel(QFrame):
         self._recipe = recipe
         self._built = built
         self._samples = None
-        self._draft_dirty = False
+        # Build preview **不**改变上传状态：预览只是本地计算，
+        # 槽里可能还是上一份数据。
         self.segment_summary.setText("\n".join(built.summary_lines()))
         self.status.setText(
             f"Preview built: {built.points} points. Upload to write it into "
@@ -730,6 +760,39 @@ class _WaveformPanel(QFrame):
         self._describe()
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _signature(recipe) -> tuple:
+        """草稿的物理内容指纹（与显示单位无关）。"""
+        return (recipe.points, tuple(
+            (segment.duration_s, segment.start_v, segment.end_v, segment.mode)
+            for segment in recipe.segments))
+
+    def mark_uploaded(self, device, slot: int) -> None:
+        """上传成功后调用：记下"这份草稿已经进了这个槽"。"""
+        self._uploaded = (id(device), int(slot),
+                          self._signature(self._recipe))
+        self._draft_dirty = False
+        self.status.setText(f"Uploaded to USER{slot}. Output is unchanged — "
+                            f"use «Use on CH» then Output ON when ready.")
+
+    def use_blocked_reason(self, device, slot: int) -> str | None:
+        """检查是否可以把槽里的数据应用到通道；None 表示可以。"""
+        if self._uploaded is None:
+            return ("Upload this waveform first. A preview is not an "
+                    "upload — the slot may still hold older data.")
+        device_id, uploaded_slot, signature = self._uploaded
+        if device_id != id(device):
+            return ("The uploaded waveform went to a different device. "
+                    "Upload again on this one.")
+        if uploaded_slot != int(slot):
+            return (f"The uploaded waveform is in USER{uploaded_slot}, "
+                    f"not USER{slot}. Upload to the selected slot first.")
+        if signature != self._signature(self._recipe):
+            return ("The draft changed since the last upload. Upload again "
+                    "before applying it.")
+        return None
+
+    # ------------------------------------------------------------------
     def mark_draft_dirty(self) -> None:
         """外部（重连、换设备）触发的失效。"""
         self._mark_dirty()
@@ -757,12 +820,13 @@ class _WaveformPanel(QFrame):
         slot = int(self.slot_box.currentData())
         channel = int(self.channel_box.currentData())
         if self.is_custom():
-            built = self._built
-            if built is None or self._draft_dirty:
-                self.status.setText(
-                    "Upload this draft first — the channel is only changed "
-                    "to a waveform that is already in the slot.")
+            reason = self.use_blocked_reason(self._owner.device, slot)
+            if reason is not None:
+                self.status.setText(reason)
                 return
+            built = self._built
+            if built is None:
+                built = build(self.recipe_from_table())
             self._owner.apply_built(channel, slot, built, self)
             return
         if self._samples is None:
@@ -1232,9 +1296,8 @@ class Afg3102Page(QWidget):
             if session != self._session:
                 self._finish_operation()
                 return
-            panel.status.setText(
-                f"USER{slot} ready: {wave.points} points, "
-                f"Vpp {built.vpp_v:g} V, Offset {built.offset_v:g} V.")
+            # **只有这里**记录"这份草稿已进这个槽" —— 预览不算
+            panel.mark_uploaded(device, slot)
             self._log(f"Uploaded {wave.points} calibrated points to "
                       f"USER{slot}")
             self._finish_operation()

@@ -412,3 +412,139 @@ class SummaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UploadConfirmationTests(unittest.TestCase):
+    """上传前必须确认占用该槽的通道真的关了。"""
+
+    def _device_with_slot_in_use(self):
+        from core.afg3102 import PlaceholderAFG3102
+        device = PlaceholderAFG3102().connect()
+        device.upload_waveform(np.array([0.0, 1.0, 0.0, 1.0]), slot=1)
+        device.select_user_waveform(1, 1)
+        device._states[1].output_on = True
+        return device
+
+    def test_upload_refuses_when_the_output_will_not_turn_off(self):
+        from core.afg3102 import AfgError
+
+        class Stubborn(type(self._device_with_slot_in_use())):
+            def set_output(self, channel, enabled):
+                pass          # 命令"成功"，状态不变
+
+        device = Stubborn().connect()
+        device.upload_waveform(np.array([0.0, 1.0, 0.0, 1.0]), slot=1)
+        device.select_user_waveform(1, 1)
+        device._states[1].output_on = True
+
+        built = build(Recipe(10, [_ramp_us(5, 0.0, 1.0),
+                                  _ramp_us(5, 1.0, 0.0)]))
+        with self.assertRaises(AfgError) as ctx:
+            device.upload_calibrated(built, slot=1)
+        self.assertIn("did not turn off", str(ctx.exception))
+
+    def test_upload_proceeds_when_the_output_does_turn_off(self):
+        device = self._device_with_slot_in_use()
+        built = build(Recipe(10, [_ramp_us(5, 0.0, 1.0),
+                                  _ramp_us(5, 1.0, 0.0)]))
+        device.upload_calibrated(built, slot=1)
+        self.assertFalse(device.read_output(1),
+                         "上传应该把占用该槽的通道关掉")
+        self.assertEqual(len(device.user_slot_contents(1)), 10)
+
+
+class EditorDraftTests(unittest.TestCase):
+    """预览不是上传；Hold 的 End 跟随 Start；不能删空。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _panel(self):
+        from ui.pages.afg3102_page import Afg3102Page
+        page = Afg3102Page()
+        panel = page.waveform_panel
+        panel.template_box.setCurrentIndex(
+            panel.template_box.findData("custom"))
+        return page, panel
+
+    def test_preview_alone_does_not_authorise_use_on_channel(self):
+        from core.afg3102 import PlaceholderAFG3102
+        page, panel = self._panel()
+        device = PlaceholderAFG3102().connect()
+        try:
+            panel.build_preview()
+            self.assertIsNotNone(panel.built(), "预览应该构建成功")
+            reason = panel.use_blocked_reason(device, 1)
+            self.assertIsNotNone(reason, "只预览过就允许应用到通道")
+            self.assertIn("preview", reason.lower())
+        finally:
+            page.cleanup()
+
+    def test_upload_authorises_and_editing_revokes(self):
+        from core.afg3102 import PlaceholderAFG3102
+        page, panel = self._panel()
+        device = PlaceholderAFG3102().connect()
+        try:
+            panel.build_preview()
+            panel.mark_uploaded(device, 1)
+            self.assertIsNone(panel.use_blocked_reason(device, 1))
+            # 改点数 -> 草稿变化 -> 旧上传失效
+            panel.points_spin.setValue(2000)
+            reason = panel.use_blocked_reason(device, 1)
+            self.assertIsNotNone(reason)
+        finally:
+            page.cleanup()
+
+    def test_other_slot_is_not_authorised(self):
+        from core.afg3102 import PlaceholderAFG3102
+        page, panel = self._panel()
+        device = PlaceholderAFG3102().connect()
+        try:
+            panel.build_preview()
+            panel.mark_uploaded(device, 1)
+            self.assertIsNone(panel.use_blocked_reason(device, 1))
+            reason = panel.use_blocked_reason(device, 2)
+            self.assertIsNotNone(reason)
+            self.assertIn("USER1", reason)
+        finally:
+            page.cleanup()
+
+    def test_hold_end_follows_start(self):
+        page, panel = self._panel()
+        try:
+            panel.table.item(0, 1).setText("2")
+            self.app.processEvents()
+            self.assertEqual(panel.table.item(0, 2).text(), "2",
+                             "Hold 的 End 应该跟随 Start")
+            recipe = panel.recipe_from_table()
+            self.assertEqual(recipe.segments[0].start_v,
+                             recipe.segments[0].end_v)
+        finally:
+            page.cleanup()
+
+    def test_ramp_end_stays_independent(self):
+        page, panel = self._panel()
+        try:
+            index = panel.table.cellWidget(1, 3)
+            index.setCurrentIndex(index.findData("ramp"))
+            self.app.processEvents()
+            panel.table.item(1, 1).setText("0.5")
+            self.app.processEvents()
+            self.assertEqual(panel.table.item(1, 2).text(), "1",
+                             "Ramp 的 End 不该被 Start 覆盖")
+        finally:
+            page.cleanup()
+
+    def test_remove_cannot_empty_the_table(self):
+        page, panel = self._panel()
+        try:
+            before = panel.table.rowCount()
+            panel.table.selectAll()
+            panel.remove_segment()
+            self.app.processEvents()
+            self.assertEqual(panel.table.rowCount(), before,
+                             "删空后编辑器无法再加回第一段")
+        finally:
+            page.cleanup()

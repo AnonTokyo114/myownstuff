@@ -753,8 +753,14 @@ class AFG3102:
                 progress(f"USER{slot} is in use by CH"
                          f"{', CH'.join(str(c) for c in holders)}; "
                          f"switching those outputs off first")
+                # **逐个确认真的关了**：只发 OFF 命令不够 —— 回读仍为 ON
+                # 时覆盖这个槽就等于在不知道实际输出的情况下改动它。
                 for channel in holders:
                     self.set_output(channel, False)
+                    if self.read_output(channel):
+                        raise AfgError(
+                            f"CH{channel} is using USER{slot} and did not "
+                            f"turn off; refusing to overwrite that slot.")
 
             progress(f"Uploading {wave.points} points to EMEM…")
             self._upload_binary(wave.dac)
@@ -1021,6 +1027,11 @@ class PlaceholderAFG3102:
             for channel in holders:
                 progress(f"USER{slot} in use by CH{channel}; output off")
                 self.set_output(channel, False)
+                # 与真实驱动一致：必须确认真的关了才覆盖这个槽
+                if self.read_output(channel):
+                    raise AfgError(
+                        f"CH{channel} is using USER{slot} and did not turn "
+                        f"off; refusing to overwrite that slot.")
             progress(f"Simulating upload of {wave.points} points to EMEM")
             # 让测试能注入传输失败
             self.fail_next = getattr(self, "fail_next", 0)
