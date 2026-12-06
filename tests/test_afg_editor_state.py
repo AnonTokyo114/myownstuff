@@ -448,6 +448,32 @@ class PanelSyncOnLoadTests(_EditorCase):
         self.assertAlmostEqual(built.recipe.segments[1].phase_deg, 0.0)
         self.assertAlmostEqual(built.recipe.segments[1].duty, 0.25)
 
+    def test_multiple_selected_rows_survive_a_unit_switch(self):
+        """切换显示单位不能丢掉多行选中。"""
+        from PySide6.QtCore import QItemSelectionModel
+        page, panel = self.make()
+        panel._recipe = self._sine()
+        panel._sync_table_from_recipe()
+
+        model = panel.table.selectionModel()
+        flags = (QItemSelectionModel.SelectionFlag.Select
+                 | QItemSelectionModel.SelectionFlag.Rows)
+        for row in (0, 1):
+            model.select(panel.table.model().index(row, 0), flags)
+        self.app.processEvents()
+        self.assertEqual(
+            sorted({i.row() for i in panel.table.selectedIndexes()}), [0, 1])
+
+        panel.unit_box.setCurrentIndex(panel.unit_box.findData("ms"))
+        self.app.processEvents()
+        self.assertEqual(
+            sorted({i.row() for i in panel.table.selectedIndexes()}), [0, 1],
+            "切到 ms 后多行选中被缩减了")
+        # 数值只是换单位显示
+        self.assertAlmostEqual(float(panel.table.item(1, 0).text()), 0.2,
+                               places=12)
+
+
 
 if __name__ == "__main__":
     unittest.main()

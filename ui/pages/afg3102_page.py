@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QItemSelectionModel, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -587,12 +587,19 @@ class _WaveformPanel(QFrame):
         finally:
             self.table.blockSignals(False)
 
-        # 恢复之前的选中，然后无条件刷新一次参数面板
+        # 恢复之前的选中，然后无条件刷新一次参数面板。
+        # 用 selection model 的 Select|Rows **累加**：selectRow() 每次
+        # 都会替换掉之前的选择，多行选中切个时间单位就只剩最后一行了。
         self.table.blockSignals(True)
         try:
-            for row in selected:
-                if row < self.table.rowCount():
-                    self.table.selectRow(row)
+            model = self.table.selectionModel()
+            if model is not None and selected:
+                model.clearSelection()
+                flags = (QItemSelectionModel.SelectionFlag.Select
+                         | QItemSelectionModel.SelectionFlag.Rows)
+                for row in selected:
+                    if row < self.table.rowCount():
+                        model.select(self.table.model().index(row, 0), flags)
         finally:
             self.table.blockSignals(False)
         self._on_selection_changed()
