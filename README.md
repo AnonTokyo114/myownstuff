@@ -305,7 +305,8 @@ research-gui/
 | Device Interface | 分组节点，显示概览 |
 | └ Stage Controller | **已完成**（ASI LX-4000） |
 | └ Data Acquisition | **已完成**（NI PCI-6229 / BNC-2120） |
-| └ Other instruments | **已完成**（收纳类入口，当前含滤光片轮）|
+| └ Other instruments | **已完成**（收纳类入口：滤光片轮、PM100D 功率计、AFG3102 函数发生器）|
+| └ └ AFG3102 | [分段波形编辑器](docs/AFG3102_WAVEFORM_EDITOR.md)：Hold / Ramp、绝对电压标定、USER 槽共享 |
 | └ Camera / Laser / Oscilloscope / Others | **占位**，等确定仪器型号与命令集 |
 
 ## 已完成的功能页

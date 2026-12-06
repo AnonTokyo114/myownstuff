@@ -23,11 +23,14 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QGridLayout,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -44,6 +47,17 @@ from core.afg3102 import (
     define_sine_noise,
     define_step,
     normalise_waveform,
+)
+from core.afg_waveform import (
+    DEFAULT_TIME_UNIT,
+    MAX_POINTS,
+    MIN_POINTS,
+    TIME_UNITS,
+    Recipe,
+    Segment,
+    WaveformError,
+    build,
+    default_recipe,
 )
 from ui.theme import apply_theme
 from ui.widgets import DeviceSelector, LogPane
@@ -230,7 +244,7 @@ class _ChannelPanel(QFrame):
 
 
 class _WaveformPanel(QFrame):
-    """任意波形的模板、预览与上传。只发信号，不做 I/O。"""
+    """任意波形：模板、分段编辑、预览与上传。只发信号，不做 I/O。"""
 
     #: 上传进度。后台线程只能 emit，不能直接改控件。
     progress = Signal(str)
@@ -239,10 +253,17 @@ class _WaveformPanel(QFrame):
         super().__init__()
         self.setObjectName("formBox")
         self._owner = owner
+        #: 模板 / CSV / NPY 路径的样本（只表达形状）
         self._samples = None
+        #: Custom 路径构建好的波形（带绝对电压标定）
+        self._built = None
+        #: 草稿是否已修改 —— 修改后旧上传不能冒充当前内容
+        self._draft_dirty = True
         self._build()
         self.progress.connect(self.status.setText)
+        self._load_default_segments()
 
+    # ------------------------------------------------------------------
     def _build(self) -> None:
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 10, 12, 10)
@@ -264,16 +285,30 @@ class _WaveformPanel(QFrame):
             ("Sine + noise", "sine_noise"),
             ("Repeat ramp", "step"),
             ("Rectangular pulse", "rect_pulse"),
+            ("Custom / Piecewise", "custom"),
         ):
             self.template_box.addItem(label, key)
-        grid.addWidget(self.template_box, row, 1)
+        grid.addWidget(self.template_box, row, 1, 1, 3)
         row += 1
 
         grid.addWidget(QLabel("Points"), row, 0)
         self.points_spin = QSpinBox()
-        self.points_spin.setRange(2, 131072)
+        self.points_spin.setRange(MIN_POINTS, MAX_POINTS)
         self.points_spin.setValue(1000)
         grid.addWidget(self.points_spin, row, 1)
+        grid.addWidget(QLabel("per period"), row, 2, 1, 2)
+        row += 1
+
+        grid.addWidget(QLabel("Time unit"), row, 0)
+        self.unit_box = QComboBox()
+        for label, key in (("ns", "ns"), ("µs", "us"),
+                           ("ms", "ms"), ("s", "s")):
+            self.unit_box.addItem(label, key)
+        self.unit_box.setCurrentIndex(self.unit_box.findData("us"))
+        grid.addWidget(self.unit_box, row, 1)
+        self.unit_hint = QLabel("display only; stored in seconds")
+        self.unit_hint.setObjectName("pageSubtitle")
+        grid.addWidget(self.unit_hint, row, 2, 1, 2)
         row += 1
 
         grid.addWidget(QLabel("Target USER slot"), row, 0)
@@ -283,24 +318,53 @@ class _WaveformPanel(QFrame):
         grid.addWidget(self.slot_box, row, 1)
         row += 1
 
-        grid.addWidget(QLabel("Preview"), row, 0)
-        self.preview_label = QLabel("—")
-        self.preview_label.setWordWrap(True)
-        self.preview_label.setObjectName("pageSubtitle")
-        grid.addWidget(self.preview_label, row, 1, 1, 3)
-        row += 1
-
         outer.addLayout(grid)
+
+        # ---- 分段表格（仅 Custom）----
+        self.segment_box = QWidget()
+        segment_layout = QVBoxLayout(self.segment_box)
+        segment_layout.setContentsMargins(0, 0, 0, 0)
+        segment_layout.setSpacing(4)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(
+            ["Duration", "Start (V)", "End (V)", "Mode"])
+        self.table.verticalHeader().setVisible(True)
+        self.table.setMinimumHeight(150)
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch)
+        segment_layout.addWidget(self.table)
+
+        segment_buttons = QHBoxLayout()
+        self.add_seg_btn = QPushButton("Add segment")
+        self.remove_seg_btn = QPushButton("Remove selected")
+        self.up_seg_btn = QPushButton("Move up")
+        self.down_seg_btn = QPushButton("Move down")
+        for button in (self.add_seg_btn, self.remove_seg_btn,
+                       self.up_seg_btn, self.down_seg_btn):
+            segment_buttons.addWidget(button)
+        segment_buttons.addStretch(1)
+        segment_layout.addLayout(segment_buttons)
+
+        self.segment_summary = QLabel("—")
+        self.segment_summary.setWordWrap(True)
+        self.segment_summary.setObjectName("pageSubtitle")
+        segment_layout.addWidget(self.segment_summary)
+
+        outer.addWidget(self.segment_box)
 
         buttons = QHBoxLayout()
         self.build_btn = QPushButton("Build preview")
         self.import_btn = QPushButton("Import CSV/NPY…")
+        self.save_btn = QPushButton("Save waveform…")
+        self.load_btn = QPushButton("Load waveform…")
         self.upload_btn = QPushButton("Upload")
         self.upload_btn.setObjectName("primary")
         self.select_btn = QPushButton("Use on CH")
         self.cancel_btn = QPushButton("Cancel")
-        for button in (self.build_btn, self.import_btn, self.upload_btn,
-                       self.select_btn, self.cancel_btn):
+        for button in (self.build_btn, self.import_btn, self.save_btn,
+                       self.load_btn, self.upload_btn, self.select_btn,
+                       self.cancel_btn):
             buttons.addWidget(button)
         outer.addLayout(buttons)
 
@@ -314,25 +378,232 @@ class _WaveformPanel(QFrame):
         self.status.setObjectName("pageSubtitle")
         outer.addWidget(self.status)
 
-        # ---- 预览图 ----
+        preview_grid = QGridLayout()
+        preview_grid.setHorizontalSpacing(8)
+        preview_grid.addWidget(QLabel("Preview"), 0, 0)
+        self.preview_label = QLabel("—")
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setObjectName("pageSubtitle")
+        preview_grid.addWidget(self.preview_label, 0, 1, 1, 3)
+        outer.addLayout(preview_grid)
+
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
         from matplotlib.figure import Figure
-        self.figure = Figure(figsize=(5.2, 1.6), layout="constrained")
+        self.figure = Figure(figsize=(5.2, 1.8), layout="constrained")
         self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setMinimumHeight(150)
+        self.canvas.setMinimumHeight(160)
         outer.addWidget(self.canvas)
 
+        # ---- 接线 ----
+        self.template_box.currentIndexChanged.connect(self._on_template_changed)
+        self.points_spin.valueChanged.connect(self._on_points_changed)
+        self.unit_box.currentIndexChanged.connect(self._refresh_table_units)
+        self.table.itemChanged.connect(self._on_table_edited)
+        self.add_seg_btn.clicked.connect(self.add_segment)
+        self.remove_seg_btn.clicked.connect(self.remove_segment)
+        self.up_seg_btn.clicked.connect(lambda: self.move_segment(-1))
+        self.down_seg_btn.clicked.connect(lambda: self.move_segment(+1))
         self.build_btn.clicked.connect(self.build_preview)
         self.import_btn.clicked.connect(self.import_file)
+        self.save_btn.clicked.connect(self.save_waveform)
+        self.load_btn.clicked.connect(self.load_waveform)
         self.upload_btn.clicked.connect(self.upload)
         self.select_btn.clicked.connect(self.use_on_channel)
         self.cancel_btn.clicked.connect(self.cancel)
+        self.slot_box.currentIndexChanged.connect(self._on_slot_changed)
 
+        self._apply_mode_visibility()
+
+    # ------------------------------------------------------------------
+    # 时间单位
+    # ------------------------------------------------------------------
+    def time_unit(self) -> str:
+        return self.unit_box.currentData() or DEFAULT_TIME_UNIT
+
+    def unit_scale(self) -> float:
+        return TIME_UNITS[self.time_unit()]
+
+    # ------------------------------------------------------------------
+    # 分段表格
+    # ------------------------------------------------------------------
+    def _load_default_segments(self) -> None:
+        self._recipe = default_recipe()
+        self._sync_table_from_recipe()
+
+    def _sync_table_from_recipe(self) -> None:
+        """把 recipe 填进表格（会切到 CurrentUnit 显示）。"""
+        scale = self.unit_scale()
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(len(self._recipe.segments))
+            for row, segment in enumerate(self._recipe.segments):
+                self._put(row, 0, f"{segment.duration_s / scale:.10g}")
+                self._put(row, 1, f"{segment.start_v:.10g}")
+                self._put(row, 2, f"{segment.end_v:.10g}")
+                mode = QComboBox()
+                mode.addItem("Hold", "hold")
+                mode.addItem("Linear ramp", "ramp")
+                mode.setCurrentIndex(mode.findData(segment.mode))
+                mode.currentIndexChanged.connect(self._on_table_edited)
+                self.table.setCellWidget(row, 3, mode)
+        finally:
+            self.table.blockSignals(False)
+
+    def _put(self, row: int, column: int, text: str) -> None:
+        item = QTableWidgetItem(text)
+        self.table.setItem(row, column, item)
+
+    def _mode_at(self, row: int) -> str:
+        widget = self.table.cellWidget(row, 3)
+        return widget.currentData() if isinstance(widget, QComboBox) else "hold"
+
+    def _refresh_table_units(self) -> None:
+        """只改显示：从 recipe 重新格式化，物理值不变。"""
+        self._recipe.display_time_unit = self.time_unit()
+        self._sync_table_from_recipe()
+        self._mark_dirty()
+
+    def _on_table_edited(self, *_args) -> None:
+        try:
+            self._recipe = self.recipe_from_table()
+        except WaveformError as exc:
+            self.status.setText(f"Draft error: {exc}")
+        self._mark_dirty()
+
+    def _on_points_changed(self, value: int) -> None:
+        self._recipe.points = int(value)
+        self._mark_dirty()
+
+    def _on_template_changed(self, _index: int) -> None:
+        self._apply_mode_visibility()
+        self._mark_dirty()
+
+    def _on_slot_changed(self, _index: int) -> None:
+        # 换槽等于换目标：旧上传不能算数
+        self._mark_dirty()
+
+    def _apply_mode_visibility(self) -> None:
+        custom = self.is_custom()
+        self.segment_box.setVisible(custom)
+        self.unit_box.setVisible(custom)
+        self.unit_hint.setVisible(custom)
+        self.save_btn.setVisible(custom)
+        self.load_btn.setVisible(custom)
+        self.import_btn.setVisible(not custom)
+        if custom:
+            self.select_btn.setToolTip(
+                "Select USER and apply waveform settings")
+        else:
+            self.select_btn.setToolTip("")
+
+    def is_custom(self) -> bool:
+        return self.template_box.currentData() == "custom"
+
+    # ------------------------------------------------------------------
+    # 草稿
+    # ------------------------------------------------------------------
+    def _mark_dirty(self) -> None:
+        """任何影响物理波形的修改都要让旧上传失效。"""
+        self._draft_dirty = True
+        self._built = None
+        self.status.setText("Draft changed — upload again before using on a "
+                            "channel.")
+        self.segment_summary.setText("—")
+
+    def recipe_from_table(self) -> "Recipe":
+        """从表格读出一份 recipe。任何一项不合法都抛 WaveformError。"""
+        scale = self.unit_scale()
+        segments = []
+        for row in range(self.table.rowCount()):
+            try:
+                duration = float(self.table.item(row, 0).text())
+                start = float(self.table.item(row, 1).text())
+                end = float(self.table.item(row, 2).text())
+            except (AttributeError, ValueError) as exc:
+                raise WaveformError(
+                    f"Segment {row + 1}: duration and voltages must be "
+                    f"numbers.") from exc
+            segments.append(Segment(
+                duration_s=duration * scale,
+                start_v=start,
+                end_v=end,
+                mode=self._mode_at(row),
+            ))
+        return Recipe(points=int(self.points_spin.value()),
+                      segments=segments,
+                      display_time_unit=self.time_unit())
+
+    # ------------------------------------------------------------------
+    # 段编辑
+    # ------------------------------------------------------------------
+    def add_segment(self) -> None:
+        recipe = self._safe_recipe()
+        if recipe is None:
+            return
+        last = recipe.segments[-1]
+        recipe.segments.append(Segment(
+            duration_s=last.duration_s, start_v=last.end_v,
+            end_v=last.end_v, mode="hold"))
+        self._recipe = recipe
+        self._sync_table_from_recipe()
+        self._mark_dirty()
+
+    def remove_segment(self) -> None:
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        if not rows:
+            self.status.setText("Select a row to remove.")
+            return
+        recipe = self._safe_recipe()
+        if recipe is None:
+            return
+        if len(recipe.segments) <= 1:
+            self.status.setText("A waveform needs at least one segment.")
+            return
+        for row in reversed(rows):
+            del recipe.segments[row]
+        self._recipe = recipe
+        self._sync_table_from_recipe()
+        self._mark_dirty()
+
+    def move_segment(self, delta: int) -> None:
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        if len(rows) != 1:
+            self.status.setText("Select exactly one row to move.")
+            return
+        row = rows[0]
+        target = row + delta
+        recipe = self._safe_recipe()
+        if recipe is None:
+            return
+        if not (0 <= target < len(recipe.segments)):
+            return
+        recipe.segments[row], recipe.segments[target] = (
+            recipe.segments[target], recipe.segments[row])
+        self._recipe = recipe
+        self._sync_table_from_recipe()
+        self.table.selectRow(target)
+        self._mark_dirty()
+
+    def _safe_recipe(self) -> "Recipe | None":
+        try:
+            return self.recipe_from_table()
+        except WaveformError as exc:
+            self.status.setText(f"Draft error: {exc}")
+            return None
+
+    # ------------------------------------------------------------------
+    # 构建与预览
     # ------------------------------------------------------------------
     def samples(self):
         return self._samples
 
+    def built(self):
+        return self._built
+
     def build_preview(self) -> None:
+        if self.is_custom():
+            self._build_custom()
+            return
         key = self.template_box.currentData()
         points = int(self.points_spin.value())
         try:
@@ -346,12 +617,88 @@ class _WaveformPanel(QFrame):
                 self._samples = define_rect_pulse(points)
             else:
                 raise ValueError(f"Unknown template {key!r}")
+            self._built = None
             self._describe()
         except ValueError as exc:
             self.status.setText(str(exc))
             self._samples = None
+            self._built = None
+
+    def _build_custom(self) -> None:
+        try:
+            recipe = self.recipe_from_table()
+            built = build(recipe)
+        except WaveformError as exc:
+            self.status.setText(str(exc))
+            self._built = None
+            self.segment_summary.setText("—")
+            self.figure.clear()
+            self.canvas.draw_idle()
+            return
+        self._recipe = recipe
+        self._built = built
+        self._samples = None
+        self._draft_dirty = False
+        self.segment_summary.setText("\n".join(built.summary_lines()))
+        self.status.setText(
+            f"Preview built: {built.points} points. Upload to write it into "
+            f"USER{self.slot_box.currentData()}.")
+        self.preview_label.setText(self._custom_preview_text(built))
+        self._draw_custom(built)
+
+    def _custom_preview_text(self, built) -> str:
+        text = (f"{built.points} pts · T={built.period_s * 1e6:.6g} µs · "
+                f"f={built.frequency_hz:.6g} Hz · "
+                f"Vpp={built.vpp_v:g} V · Offset={built.offset_v:g} V")
+        if abs(built.wrap_jump_v) > 1e-9:
+            text += f" · period boundary jumps {built.wrap_jump_v:+g} V"
+        return text
+
+    def _draw_custom(self, built) -> None:
+        import numpy as np
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        t = np.arange(built.points) * built.dt_s * 1e6
+        ax.plot(t, built.voltages, linewidth=1.0, color="#2f6fb0")
+        # 段边界用竖线标出
+        for boundary in built.boundaries[1:-1]:
+            ax.axvline(boundary * built.dt_s * 1e6, color="#9bb7d4",
+                       linestyle=":", linewidth=0.8)
+        ax.set_xlabel("Time (µs)")
+        ax.set_ylabel("V")
+        ax.set_title("One period (absolute volts)", fontsize=9)
+        ax.tick_params(labelsize=7)
+        ax.grid(True, alpha=0.25)
+        self.canvas.draw_idle()
+
+    def _describe(self) -> None:
+        wave = normalise_waveform(self._samples)
+        key = self.template_box.currentData()
+        text = (f"{wave.points} points, peak {wave.peak:.4g}, "
+                f"DAC {min(wave.dac)}..{max(wave.dac)}")
+        if key == "step":
+            text += (" · one period; the ramp restarts every period, "
+                     "this is not a single step")
+        self.status.setText(text)
+        self.preview_label.setText(text)
+        self._redraw()
+
+    def _redraw(self) -> None:
+        self.figure.clear()
+        if self._samples is None:
+            self.canvas.draw_idle()
+            return
+        import numpy as np
+        ax = self.figure.add_subplot(111)
+        ax.plot(np.asarray(self._samples, dtype=float), linewidth=1.0,
+                color="#2f6fb0")
+        ax.set_title("One period (normalised to peak)", fontsize=9)
+        ax.tick_params(labelsize=7)
+        ax.grid(True, alpha=0.25)
+        self.canvas.draw_idle()
 
     def import_file(self) -> None:
+        """导入一维 CSV / NPY。两列「时间、电压」会被拒绝而不是打平。"""
         path, _f = QFileDialog.getOpenFileName(
             self, "Import waveform", "",
             "Waveform data (*.csv *.npy);;All files (*)")
@@ -364,51 +711,42 @@ class _WaveformPanel(QFrame):
             else:
                 data = np.loadtxt(path, delimiter=",")
             array = np.asarray(data, dtype=float)
-            # **不 reshape**：两列 "time,voltage" 的 CSV 打平之后会
-            # 变成一条时间与电压交错的假波形。多维输入直接拒绝。
             if array.ndim != 1:
                 raise ValueError(
-                    f"{array.shape} is not a single-column waveform. "
-                    f"Export just the voltage column (or a .npy of shape "
-                    f"(N,)) and import that.")
-            wave = normalise_waveform(array)
+                    f"{array.shape} is not a single-column waveform. Export "
+                    f"just the voltage column (or a .npy of shape (N,)) and "
+                    f"import that.")
+            normalise_waveform(array)
         except Exception as exc:                     # noqa: BLE001
             self.status.setText(f"Import failed: {exc}")
             self._samples = None
+            self._built = None
             return
         self._samples = array
+        self._built = None
+        self._draft_dirty = False
         self.status.setText(
-            f"Imported {wave.points} points from {path.split('/')[-1]} "
-            f"(peak {wave.peak:.4g})")
-        self._redraw()
+            f"Imported {array.size} points from {Path(path).name}")
+        self._describe()
 
-    def _describe(self) -> None:
-        wave = normalise_waveform(self._samples)
-        key = self.template_box.currentData()
-        text = (f"{wave.points} points, peak {wave.peak:.4g}, "
-                f"DAC {min(wave.dac)}..{max(wave.dac)}")
-        if key == "step":
-            text += (" · one period; the ramp restarts every period, "
-                     "this is not a single step")
-        self.status.setText(text)
-        self._redraw()
-
-    def _redraw(self) -> None:
-        self.figure.clear()
-        if self._samples is None:
-            self.canvas.draw_idle()
-            return
-        import numpy as np
-        ax = self.figure.add_subplot(111)
-        ax.plot(np.asarray(self._samples, dtype=float), linewidth=1.0,
-                color="#2f6fb0")
-        ax.set_title("One period (normalised to peak)", fontsize=8)
-        ax.tick_params(labelsize=7)
-        ax.grid(True, alpha=0.25)
-        self.canvas.draw_idle()
+    # ------------------------------------------------------------------
+    def mark_draft_dirty(self) -> None:
+        """外部（重连、换设备）触发的失效。"""
+        self._mark_dirty()
 
     # ------------------------------------------------------------------
     def upload(self) -> None:
+        if self.is_custom():
+            # Upload 内部重新构建当前草稿，不要求先点 Build preview
+            try:
+                recipe = self.recipe_from_table()
+                built = build(recipe)
+            except WaveformError as exc:
+                self.status.setText(str(exc))
+                return
+            slot = int(self.slot_box.currentData())
+            self._owner.upload_built(built, slot, self)
+            return
         if self._samples is None:
             self.status.setText("Build or import a waveform first")
             return
@@ -416,24 +754,84 @@ class _WaveformPanel(QFrame):
         self._owner.upload_waveform(self._samples, slot, self)
 
     def use_on_channel(self) -> None:
+        slot = int(self.slot_box.currentData())
+        channel = int(self.channel_box.currentData())
+        if self.is_custom():
+            built = self._built
+            if built is None or self._draft_dirty:
+                self.status.setText(
+                    "Upload this draft first — the channel is only changed "
+                    "to a waveform that is already in the slot.")
+                return
+            self._owner.apply_built(channel, slot, built, self)
+            return
         if self._samples is None:
             self.status.setText("Build or import a waveform first")
             return
-        slot = int(self.slot_box.currentData())
-        channel = int(self.channel_box.currentData())
         self._owner.select_user_waveform(channel, slot, self)
 
     def cancel(self) -> None:
         self._owner.cancel_operations()
 
+    # ------------------------------------------------------------------
+    # 保存 / 加载
+    # ------------------------------------------------------------------
+    def save_waveform(self) -> None:
+        try:
+            recipe = self.recipe_from_table()
+        except WaveformError as exc:
+            self.status.setText(f"Nothing to save: {exc}")
+            return
+        path, _f = QFileDialog.getSaveFileName(
+            self, "Save waveform", "waveform.afg3102.json",
+            "AFG3102 waveform (*.json)")
+        if not path:
+            return
+        try:
+            recipe.save(path)
+        except Exception as exc:                     # noqa: BLE001
+            self.status.setText(f"Could not save: {exc}")
+            return
+        self.status.setText(f"Saved {len(recipe.segments)} segments to "
+                            f"{path}")
+
+    def load_waveform(self) -> None:
+        path, _f = QFileDialog.getOpenFileName(
+            self, "Load waveform", "", "AFG3102 waveform (*.json);;All files (*)")
+        if not path:
+            return
+        try:
+            recipe = Recipe.load(path)
+            build(recipe)          # 先完整校验，失败不替换草稿
+        except WaveformError as exc:
+            self.status.setText(f"Could not load: {exc}")
+            return
+        self._recipe = recipe
+        self.points_spin.blockSignals(True)
+        self.points_spin.setValue(recipe.points)
+        self.points_spin.blockSignals(False)
+        index = self.unit_box.findData(recipe.display_time_unit)
+        if index >= 0:
+            self.unit_box.blockSignals(True)
+            self.unit_box.setCurrentIndex(index)
+            self.unit_box.blockSignals(False)
+        self._sync_table_from_recipe()
+        self._draft_dirty = True
+        self._built = None
+        self.status.setText(f"Loaded {len(recipe.segments)} segments; "
+                            f"upload before using it on a channel.")
+
+    # ------------------------------------------------------------------
     def set_busy(self, busy: bool) -> None:
-        for button in (self.build_btn, self.import_btn, self.upload_btn,
-                       self.select_btn):
+        for button in (self.build_btn, self.import_btn, self.save_btn,
+                       self.load_btn, self.upload_btn, self.select_btn,
+                       self.add_seg_btn, self.remove_seg_btn,
+                       self.up_seg_btn, self.down_seg_btn):
             button.setEnabled(not busy)
         # Cancel 在忙的时候也要能点：它至少能作废回调、让界面恢复可用。
         self.cancel_btn.setEnabled(True)
         for widget in (self.template_box, self.points_spin, self.slot_box,
-                       self.channel_box):
+                       self.channel_box, self.unit_box, self.table):
             widget.setEnabled(not busy)
 
 
@@ -535,6 +933,9 @@ class Afg3102Page(QWidget):
 
     def _on_connected(self, device) -> None:
         self._session += 1
+        # 换设备 / 重连：本地上传有效性作废
+        if hasattr(self, "waveform_panel"):
+            self.waveform_panel.mark_draft_dirty()
         self._busy = False
         self.identify_label.setText(device.describe())
         self._log(f"Connected: {device.describe()}")
@@ -796,6 +1197,126 @@ class Afg3102Page(QWidget):
             self._finish_operation()
 
         self.waveform_panel.set_busy(True)
+        self._tasks.submit(work, on_done=done, on_failed=failed,
+                           still_valid=lambda: True)
+
+    def upload_built(self, built, slot: int, panel) -> None:
+        """上传**电压标定**好的分段波形。
+
+        与模板路径共用同一条事务（关占用通道 → 上传 → 回读 → 复制），
+        区别只在于不按峰值归一化 —— 所以用户填的绝对电压会被保留。
+        """
+        device = self.device
+        if device is None:
+            panel.status.setText("Connect to the AFG first")
+            return
+        if self._busy:
+            panel.status.setText("Busy, try again in a moment")
+            return
+        self._session += 1
+        session = self._session
+        self._busy = True
+        self._update_controls()
+        panel.set_busy(True)
+        panel.status.setText(f"Uploading to USER{slot}…")
+
+        def progress(message: str) -> None:
+            panel.progress.emit(message)
+
+        def work():
+            return device.upload_calibrated(built, slot=slot,
+                                           on_progress=progress)
+
+        def done(wave) -> None:
+            panel.set_busy(False)
+            if session != self._session:
+                self._finish_operation()
+                return
+            panel.status.setText(
+                f"USER{slot} ready: {wave.points} points, "
+                f"Vpp {built.vpp_v:g} V, Offset {built.offset_v:g} V.")
+            self._log(f"Uploaded {wave.points} calibrated points to "
+                      f"USER{slot}")
+            self._finish_operation()
+
+        def failed(message: str) -> None:
+            panel.set_busy(False)
+            if session != self._session:
+                self._log(f"Upload failed (superseded): {message}")
+                self._finish_operation()
+                return
+            panel.status.setText(f"Upload failed: {message}")
+            self._log(f"Upload failed: {message}")
+            self._finish_operation()
+
+        self._tasks.submit(work, on_done=done, on_failed=failed,
+                           still_valid=lambda: True)
+
+    def apply_built(self, channel: int, slot: int, built, panel) -> None:
+        """把已上传的分段波形应用到通道，并回读核对。
+
+        顺序：关输出并确认 → 选 USER → 写频率/幅度/偏置/负载 → 查错 →
+        回读。**不打开输出** —— 由用户单独点 Output ON。
+        """
+        device = self.device
+        if device is None:
+            panel.status.setText("Connect to the AFG first")
+            return
+        if self._busy:
+            panel.status.setText("Busy, try again in a moment")
+            return
+        channel_panel = self.panels[channel]
+        load_ohm = channel_panel.load_value()
+        frequency = built.frequency_hz
+        amplitude = built.vpp_v
+        offset = built.offset_v
+
+        def work():
+            device.set_output(channel, False)
+            if device.read_output(channel):
+                raise AfgError(f"CH{channel} did not turn off; refusing to "
+                               f"change its waveform.")
+            device.select_user_waveform(channel, slot)
+            state = device.read_channel_state(channel)
+            state.frequency_hz = frequency
+            state.amplitude_vpp = amplitude
+            state.offset_v = offset
+            state.load_ohm = load_ohm
+            device.apply_channel(channel, state)
+            errors = device.check_error()
+            if errors:
+                raise AfgError("; ".join(errors))
+            return device.read_channel_state(channel)
+
+        def done(actual) -> None:
+            panel.set_busy(False)
+            self.panels[channel].show_state(actual)
+            mismatches = _diff_state(
+                ChannelState(channel=channel, waveform=f"USER{slot}",
+                             frequency_hz=frequency,
+                             amplitude_vpp=amplitude, offset_v=offset,
+                             load_ohm=load_ohm), actual)
+            if mismatches:
+                panel.status.setText(
+                    "Applied, but the instrument reports different values: "
+                    + "; ".join(mismatches))
+            else:
+                panel.status.setText(
+                    f"CH{channel} applied USER{slot} · "
+                    f"f={actual.frequency_hz:g} Hz · "
+                    f"Vpp={actual.amplitude_vpp:g} V · "
+                    f"Offset={actual.offset_v:g} V · Output OFF")
+            self._finish_operation()
+
+        def failed(message: str) -> None:
+            panel.set_busy(False)
+            panel.status.setText(f"Apply failed: {message}")
+            self._log(f"Apply USER{slot} to CH{channel} failed: {message}")
+            self._finish_operation()
+
+        self._busy = True
+        self._update_controls()
+        panel.set_busy(True)
         self._tasks.submit(work, on_done=done, on_failed=failed,
                            still_valid=lambda: True)
 

@@ -111,7 +111,8 @@ class WaveformData:
 
     dac: list[int]
     points: int
-    peak: float
+    #: 归一化前的峰值；电压标定路径没有这个概念，为 None
+    peak: float | None
     scale: float
     warnings: list[str] = field(default_factory=list)
 
@@ -702,23 +703,48 @@ class AFG3102:
     def upload_waveform(self, samples, *, slot: int = 1,
                         verify: bool = True,
                         on_progress=None) -> WaveformData:
-        """把一维数组处理成 DAC 数据、上传、验证，并复制到 USER 槽。
+        """把一维数组**按峰值归一化**后上传。
 
-        事务顺序（手册 + 实测惯例）::
-
-            校验数据与目标槽
-            → 关掉正在使用目标槽的通道输出
-            → 上传 EMEM
-            → *OPC? 等完成 + 查错
-            → 二进制回读**逐点**核对
-            → 复制到 USER<slot>
-            → *OPC? 等完成 + 查错
+        这是模板 / CSV / NPY 的路径：数组只表达形状，幅度由仪器的 Vpp
+        设置决定。
 
         **不打开输出** —— 选择波形、应用参数之后由调用方显式开启。
         """
+        wave = normalise_waveform(samples)
+        return self._upload_transaction(
+            wave, slot=slot, verify=verify, on_progress=on_progress)
+
+    def upload_calibrated(self, built, *, slot: int = 1,
+                          verify: bool = True,
+                          on_progress=None) -> WaveformData:
+        """上传**已按电压标定**的数据，**不再按峰值归一化**。
+
+        ``built`` 是 ``core.afg_waveform.BuiltWaveform``：它的 DAC 码来自
+        "按定义电压范围映射"，所以上传后重建出来的电压就是用户填的值。
+
+        Ramp 的终点可能落在采样数组之外、段间也可能有跳变，因此数组
+        未必达到 ±1。再除以峰值会把用户的电平改掉 —— 这条路径不做。
+
+        事务与 ``upload_waveform`` 完全一样（关输出 → 上传 → 回读 →
+        复制 → 查错），只是不经过归一化。
+        """
+        dac = [int(value) for value in built.dac]
+        if not dac:
+            raise ValueError("The waveform has no points to upload.")
+        wave = WaveformData(dac=dac, points=len(dac), peak=None,
+                            scale=DAC_MAX / 2.0)
+        return self._upload_transaction(
+            wave, slot=slot, verify=verify, on_progress=on_progress)
+
+    def _upload_transaction(self, wave: WaveformData, *, slot: int,
+                            verify: bool,
+                            on_progress=None) -> WaveformData:
+        """真正的事务：校验槽、关占用通道、上传、回读、复制。
+
+        两条上传路径共用它，所以验证逻辑不会分叉。
+        """
         if slot not in USER_SLOTS:
             raise ValueError(f"USER slot must be one of {USER_SLOTS}")
-        wave = normalise_waveform(samples)
         progress = on_progress or (lambda _m: None)
 
         with self._lock:
@@ -968,9 +994,27 @@ class PlaceholderAFG3102:
     def upload_waveform(self, samples, *, slot: int = 1,
                         verify: bool = True,
                         on_progress=None) -> WaveformData:
+        """归一化路径：数组只表达形状，幅度由 Vpp 设置决定。"""
+        wave = normalise_waveform(samples)
+        return self._store(wave, slot=slot, verify=verify,
+                           on_progress=on_progress)
+
+    def upload_calibrated(self, built, *, slot: int = 1,
+                          verify: bool = True,
+                          on_progress=None) -> WaveformData:
+        """电压标定路径：DAC 码已经按定义范围算好，不再归一化。"""
+        dac = [int(value) for value in built.dac]
+        if not dac:
+            raise ValueError("The waveform has no points to upload.")
+        wave = WaveformData(dac=dac, points=len(dac), peak=None,
+                            scale=DAC_MAX / 2.0)
+        return self._store(wave, slot=slot, verify=verify,
+                           on_progress=on_progress)
+
+    def _store(self, wave: WaveformData, *, slot: int, verify: bool,
+               on_progress=None) -> WaveformData:
         if slot not in USER_SLOTS:
             raise ValueError(f"USER slot must be one of {USER_SLOTS}")
-        wave = normalise_waveform(samples)
         progress = on_progress or (lambda _m: None)
         with self._lock:
             holders = self.user_slot_holders(slot)

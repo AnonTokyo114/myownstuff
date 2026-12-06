@@ -1,0 +1,414 @@
+"""分段波形编辑器的数学与契约测试。
+
+覆盖需求第 10 节「数学与数据」的每一条，重点是三处最容易错的边界：
+累计舍入、Ramp 的半开区间、以及**不按峰值二次归一化**。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+
+from core.afg_waveform import (  # noqa: E402
+    DAC_MAX,
+    KIND,
+    MAX_POINTS,
+    MIN_POINTS,
+    SCHEMA_VERSION,
+    Recipe,
+    Segment,
+    WaveformError,
+    build,
+    default_recipe,
+    quantise_boundaries,
+    voltages_from_dac,
+)
+
+from core.afg3102 import PlaceholderAFG3102  # noqa: E402
+
+
+def _hold_us(microseconds: float, volts: float) -> Segment:
+    return Segment(microseconds * 1e-6, volts, volts, "hold")
+
+
+def _ramp_us(microseconds: float, start: float, end: float) -> Segment:
+    return Segment(microseconds * 1e-6, start, end, "ramp")
+
+
+# ----------------------------------------------------------------------
+class DefaultExampleTests(unittest.TestCase):
+    def test_default_pulse(self):
+        built = build(default_recipe())
+        self.assertEqual(built.points, 1000)
+        self.assertEqual(built.segment_points, [100, 200, 700])
+        self.assertAlmostEqual(built.period_s, 1e-3, places=15)
+        self.assertAlmostEqual(built.frequency_hz, 1000.0, places=9)
+        self.assertAlmostEqual(built.vpp_v, 1.0, places=12)
+        self.assertAlmostEqual(built.offset_v, 0.5, places=12)
+        self.assertAlmostEqual(built.dt_s, 1e-6, places=15)
+
+    def test_sample_levels(self):
+        built = build(default_recipe())
+        self.assertTrue(np.all(built.voltages[:100] == 0.0))
+        self.assertTrue(np.all(built.voltages[100:300] == 1.0))
+        self.assertTrue(np.all(built.voltages[300:] == 0.0))
+
+    def test_2000_points_keeps_period(self):
+        recipe = Recipe(2000, [
+            _hold_us(100, 0.0), _hold_us(200, 1.0), _hold_us(700, 0.0),
+        ])
+        built = build(recipe)
+        self.assertAlmostEqual(built.period_s, 1e-3, places=15)
+        self.assertAlmostEqual(built.frequency_hz, 1000.0, places=9)
+        self.assertAlmostEqual(built.dt_s, 0.5e-6, places=15)
+        self.assertEqual(built.segment_points, [200, 400, 1400])
+
+
+class QuantisationTests(unittest.TestCase):
+    def test_cumulative_rounding_totals_exactly_n(self):
+        """独立 round 会得到 9 点；累计量化必须得到 10 点。"""
+        recipe = Recipe(10, [
+            _hold_us(1.4, 0.0), _hold_us(1.4, 1.0),
+            _hold_us(1.4, 0.0), _hold_us(5.8, 0.0),
+        ])
+        built = build(recipe)
+        self.assertEqual(built.segment_points, [1, 2, 1, 6])
+        self.assertEqual(sum(built.segment_points), 10)
+        self.assertEqual(built.boundaries, [0, 1, 3, 4, 10])
+
+    def test_boundaries_cover_every_index_once(self):
+        recipe = Recipe(37, [_hold_us(1, 0.0), _ramp_us(2, 0.0, 1.0),
+                             _hold_us(3, 1.0)])
+        boundaries = quantise_boundaries(recipe)
+        self.assertEqual(boundaries[0], 0)
+        self.assertEqual(boundaries[-1], 37)
+        for before, after in zip(boundaries, boundaries[1:]):
+            self.assertLess(before, after, "边界必须严格递增")
+
+    def test_short_hold_is_rejected_not_hidden(self):
+        """N=2、三段等长：中间会有一段落空，必须报错而不是偷偷合并。"""
+        recipe = Recipe(2, [_hold_us(1, 0.0), _hold_us(1, 1.0),
+                            _hold_us(1, 0.0)])
+        with self.assertRaises(WaveformError) as ctx:
+            build(recipe)
+        self.assertIn("points", str(ctx.exception).lower())
+
+    def test_ramp_needs_two_points(self):
+        recipe = Recipe(3, [_hold_us(1, 0.0), _ramp_us(1, 0.0, 1.0),
+                            _hold_us(1, 1.0)])
+        with self.assertRaises(WaveformError) as ctx:
+            build(recipe)
+        self.assertIn("2", str(ctx.exception))
+
+    def test_actual_duration_is_reported(self):
+        """量化后的时长可能不等于请求时长 —— 摘要要如实显示。"""
+        recipe = Recipe(10, [_hold_us(1.4, 0.0), _hold_us(1.4, 1.0),
+                             _hold_us(1.4, 0.0), _hold_us(5.8, 0.0)])
+        built = build(recipe)
+        for count, actual in zip(built.segment_points,
+                                 built.segment_actual_s):
+            self.assertAlmostEqual(actual, count * built.dt_s, places=18)
+        # 第一段请求 1.4 µs，只分到 1 点 -> 1.0 µs
+        self.assertAlmostEqual(built.segment_actual_s[0], 1.0e-6, places=18)
+        self.assertNotAlmostEqual(built.segment_actual_s[0],
+                                  recipe.segments[0].duration_s, places=9)
+        # 总时长始终等于各段实际时长之和
+        self.assertAlmostEqual(sum(built.segment_actual_s), recipe.period_s,
+                               places=18)
+
+
+class RampTests(unittest.TestCase):
+    def test_single_ramp_is_half_open(self):
+        """0→1 V 的 Ramp 用 m 点时应是 0, 0.1, …, 0.9，不加终点样本。"""
+        recipe = Recipe(10, [_ramp_us(10, 0.0, 1.0)])
+        built = build(recipe)
+        expected = [index / 10.0 for index in range(10)]
+        np.testing.assert_allclose(built.voltages, expected, atol=1e-15)
+        self.assertAlmostEqual(float(built.voltages[-1]), 0.9, places=15)
+
+    def test_ramp_does_not_extend_the_period(self):
+        recipe = Recipe(10, [_ramp_us(10, 0.0, 1.0)])
+        built = build(recipe)
+        self.assertEqual(len(built.voltages), 10)
+        self.assertAlmostEqual(sum(built.segment_actual_s), recipe.period_s,
+                               places=15)
+
+    def test_ramp_end_voltage_lives_on_the_next_boundary(self):
+        """Ramp 的 end_v 是时间意义上的边界，不是数组里的样本。"""
+        recipe = Recipe(4, [_ramp_us(5, 0.0, 1.0), _hold_us(5, 1.0)])
+        built = build(recipe)
+        self.assertEqual(built.segment_points, [2, 2])
+        # 第一段 0, 0.5；终点 1.0 落在下一段开始的时间上
+        self.assertAlmostEqual(float(built.voltages[0]), 0.0)
+        self.assertAlmostEqual(float(built.voltages[1]), 0.5)
+        self.assertAlmostEqual(float(built.voltages[2]), 1.0)
+
+
+class NoSecondNormalisationTests(unittest.TestCase):
+    """需求第 4 节的反例：绝对电压不能被数组峰值缩放。"""
+
+    def setUp(self):
+        self.recipe = Recipe(10, [
+            _ramp_us(5, 0.2, 1.0),
+            _ramp_us(5, 0.8, 0.0),
+        ])
+        self.built = build(self.recipe)
+
+    def test_expected_voltages(self):
+        expected = [0.20, 0.36, 0.52, 0.68, 0.84,
+                    0.80, 0.64, 0.48, 0.32, 0.16]
+        np.testing.assert_allclose(self.built.voltages, expected, atol=1e-12)
+
+    def test_defined_range_not_sample_range(self):
+        self.assertAlmostEqual(self.built.vpp_v, 1.0, places=12)
+        self.assertAlmostEqual(self.built.offset_v, 0.5, places=12)
+        # 采样没有达到定义端点，这是合法的
+        self.assertAlmostEqual(self.built.sample_max_v, 0.84, places=12)
+        self.assertAlmostEqual(self.built.sample_min_v, 0.16, places=12)
+
+    def test_dac_codes_do_not_reach_full_scale(self):
+        """如果按 0.68 再归一化，最大码会是 16382。"""
+        self.assertLess(max(self.built.dac), DAC_MAX)
+        self.assertGreater(max(self.built.dac), 13000)
+
+    def test_roundtrip_through_dac_preserves_volts(self):
+        restored = voltages_from_dac(self.built.dac, self.built.vmin_v,
+                                     self.built.vmax_v)
+        tolerance = self.built.vpp_v / DAC_MAX
+        np.testing.assert_allclose(restored, self.built.voltages,
+                                   atol=tolerance)
+
+    def test_upload_keeps_the_calibration(self):
+        device = PlaceholderAFG3102().connect()
+        wave = device.upload_calibrated(self.built, slot=1)
+        self.assertIsNone(wave.peak, "标定路径不该有归一化峰值")
+        stored = device.user_slot_contents(1)
+        self.assertEqual(len(stored), self.built.points)
+        restored = voltages_from_dac(stored, self.built.vmin_v,
+                                     self.built.vmax_v)
+        tolerance = self.built.vpp_v / DAC_MAX
+        np.testing.assert_allclose(restored, self.built.voltages,
+                                   atol=tolerance)
+        self.assertAlmostEqual(float(restored.max()), 0.84, places=3)
+
+
+class VoltageRangeTests(unittest.TestCase):
+    def test_negative_range(self):
+        recipe = Recipe(4, [_hold_us(1, -2.0), _hold_us(1, -0.5),
+                            _hold_us(1, -2.0), _hold_us(1, -2.0)])
+        built = build(recipe)
+        self.assertAlmostEqual(built.vmin_v, -2.0)
+        self.assertAlmostEqual(built.vmax_v, -0.5)
+        self.assertAlmostEqual(built.vpp_v, 1.5)
+        self.assertAlmostEqual(built.offset_v, -1.25)
+
+    def test_crossing_zero(self):
+        recipe = Recipe(4, [_ramp_us(2, -1.0, 1.0), _ramp_us(2, 1.0, -1.0)])
+        built = build(recipe)
+        self.assertAlmostEqual(built.offset_v, 0.0)
+        self.assertLess(float(built.voltages.min()), 0.0)
+        self.assertGreater(float(built.voltages.max()), 0.0)
+
+    def test_asymmetric_range(self):
+        recipe = Recipe(4, [_hold_us(1, 0.0), _hold_us(1, 3.0),
+                            _hold_us(1, 3.0), _hold_us(1, 0.0)])
+        built = build(recipe)
+        self.assertAlmostEqual(built.offset_v, 1.5)
+        self.assertAlmostEqual(built.vpp_v, 3.0)
+
+    def test_constant_voltage_is_refused(self):
+        recipe = Recipe(10, [_hold_us(5, 1.0), _hold_us(5, 1.0)])
+        with self.assertRaises(WaveformError) as ctx:
+            build(recipe)
+        self.assertIn("Vpp is 0", str(ctx.exception))
+
+    def test_wrap_jump_is_reported(self):
+        recipe = Recipe(4, [_hold_us(1, 1.0), _hold_us(1, 2.0),
+                            _hold_us(1, 2.0), _hold_us(1, 1.0)])
+        built = build(recipe)
+        self.assertAlmostEqual(built.wrap_jump_v, 0.0, places=12)
+        recipe2 = Recipe(4, [_hold_us(1, 0.0), _hold_us(1, 1.0),
+                             _hold_us(1, 1.0), _hold_us(1, 1.0)])
+        built2 = build(recipe2)
+        self.assertAlmostEqual(built2.wrap_jump_v, -1.0, places=12)
+
+    def test_segment_jump_is_reported(self):
+        recipe = Recipe(4, [_hold_us(1, 0.0), _hold_us(1, 1.0),
+                            _hold_us(1, 1.0), _hold_us(1, 0.0)])
+        built = build(recipe)
+        # 0->1 和 1->0 各一次；中间 1->1 不算跳变
+        self.assertEqual(len(built.segment_jumps), 2)
+        first, second = built.segment_jumps
+        self.assertEqual(first[0], 0)
+        self.assertAlmostEqual(first[1], 0.0)
+        self.assertAlmostEqual(first[2], 1.0)
+        self.assertEqual(second[0], 2)
+        self.assertAlmostEqual(second[1], 1.0)
+        self.assertAlmostEqual(second[2], 0.0)
+
+    def test_narrow_pulse_survives(self):
+        """窄脉冲不能被量化吃掉。"""
+        recipe = Recipe(1000, [_hold_us(997, 0.0), _hold_us(1, 1.0),
+                               _hold_us(2, 0.0)])
+        built = build(recipe)
+        self.assertEqual(built.segment_points, [997, 1, 2])
+        self.assertEqual(int(np.sum(built.voltages == 1.0)), 1)
+
+
+class ValidationTests(unittest.TestCase):
+    def test_non_finite_rejected(self):
+        for bad in (math.nan, math.inf, -math.inf):
+            with self.assertRaises(WaveformError):
+                Segment(1e-6, bad, bad, "hold")
+
+    def test_zero_or_negative_duration_rejected(self):
+        for bad in (0.0, -1e-6):
+            with self.assertRaises(WaveformError):
+                Segment(bad, 0.0, 0.0, "hold")
+
+    def test_hold_must_have_equal_ends(self):
+        with self.assertRaises(WaveformError) as ctx:
+            Segment(1e-6, 0.0, 1.0, "hold")
+        self.assertIn("hold", str(ctx.exception).lower())
+
+    def test_unknown_mode_rejected(self):
+        with self.assertRaises(WaveformError):
+            Segment(1e-6, 0.0, 0.0, "sine")
+
+    def test_empty_segments_rejected(self):
+        with self.assertRaises(WaveformError):
+            Recipe(100, [])
+
+    def test_point_bounds(self):
+        with self.assertRaises(WaveformError):
+            Recipe(MIN_POINTS - 1, [Segment(1e-6, 0.0, 0.0)])
+        with self.assertRaises(WaveformError):
+            Recipe(MAX_POINTS + 1, [Segment(1e-6, 0.0, 0.0)])
+
+    def test_unresolvable_segment_reports_how_to_fix(self):
+        recipe = Recipe(2, [_hold_us(1, 0.0), _ramp_us(1, 0.0, 1.0),
+                            _hold_us(1, 1.0)])
+        with self.assertRaises(WaveformError) as ctx:
+            build(recipe)
+        message = str(ctx.exception)
+        self.assertIn("Points", message)
+        self.assertIn("segment", message.lower())
+
+
+class TimeUnitTests(unittest.TestCase):
+    def test_roundtrip_does_not_change_the_waveform(self):
+        recipe = default_recipe()
+        baseline = build(recipe)
+        for unit in ("ns", "us", "ms", "s"):
+            recipe.display_time_unit = unit
+            again = build(recipe)
+            np.testing.assert_allclose(again.voltages, baseline.voltages)
+            self.assertEqual(again.segment_points, baseline.segment_points)
+
+    def test_unknown_unit_rejected(self):
+        recipe = default_recipe()
+        recipe.display_time_unit = "minute"
+        with self.assertRaises(WaveformError):
+            Recipe(points=recipe.points, segments=recipe.segments,
+                   display_time_unit="minute")
+
+
+class JsonTests(unittest.TestCase):
+    def test_save_and_load_roundtrip(self):
+        recipe = default_recipe()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "wave.json"
+            recipe.save(path)
+            loaded = Recipe.load(path)
+        self.assertEqual(loaded.points, recipe.points)
+        self.assertEqual(len(loaded.segments), len(recipe.segments))
+        for before, after in zip(recipe.segments, loaded.segments):
+            self.assertEqual(before.mode, after.mode)
+            self.assertAlmostEqual(before.duration_s, after.duration_s,
+                                   places=18)
+            self.assertAlmostEqual(before.start_v, after.start_v, places=12)
+            self.assertAlmostEqual(before.end_v, after.end_v, places=12)
+
+    def test_file_units_are_seconds_and_volts(self):
+        recipe = default_recipe()
+        data = recipe.to_dict()
+        self.assertEqual(data["schema_version"], SCHEMA_VERSION)
+        self.assertEqual(data["kind"], KIND)
+        self.assertAlmostEqual(data["segments"][0]["duration_s"], 1e-4,
+                               places=18)
+
+    def test_rejects_unknown_version(self):
+        data = default_recipe().to_dict()
+        data["schema_version"] = 99
+        with self.assertRaises(WaveformError) as ctx:
+            Recipe.from_dict(data)
+        self.assertIn("schema_version", str(ctx.exception))
+
+    def test_rejects_unknown_kind(self):
+        data = default_recipe().to_dict()
+        data["kind"] = "something_else"
+        with self.assertRaises(WaveformError):
+            Recipe.from_dict(data)
+
+    def test_rejects_missing_fields(self):
+        data = default_recipe().to_dict()
+        del data["segments"][1]["start_v"]
+        with self.assertRaises(WaveformError) as ctx:
+            Recipe.from_dict(data)
+        self.assertIn("start_v", str(ctx.exception))
+
+    def test_rejects_nan_in_json(self):
+        data = default_recipe().to_dict()
+        data["segments"][0]["duration_s"] = float("nan")
+        with self.assertRaises(WaveformError):
+            Recipe.from_dict(data)
+
+    def test_rejects_boolean_as_number(self):
+        data = default_recipe().to_dict()
+        data["segments"][0]["start_v"] = True
+        with self.assertRaises(WaveformError):
+            Recipe.from_dict(data)
+
+    def test_provided_examples_parse(self):
+        """交接包里的两份示例必须能读。"""
+        folder = Path(r"C:\Users\Deliv\Downloads\AFG3102_Waveform_Editor_Fat_Fish")
+        for name, points, counts in (
+            ("example_pulse.json", 1000, [100, 200, 700]),
+            ("example_ramps.json", 1000, [100, 200, 200, 200, 300]),
+        ):
+            path = folder / name
+            if not path.exists():
+                continue          # 仓库里没有这份示例时跳过
+            recipe = Recipe.load(path)
+            self.assertEqual(recipe.points, points)
+            built = build(recipe)
+            self.assertEqual(built.segment_points, counts)
+            self.assertAlmostEqual(built.period_s, 1e-3, places=15)
+
+
+class SummaryTests(unittest.TestCase):
+    def test_summary_mentions_the_key_numbers(self):
+        built = build(default_recipe())
+        text = "\n".join(built.summary_lines())
+        self.assertIn("1000", text)
+        self.assertIn("Vpp", text)
+        self.assertIn("Offset", text)
+
+    def test_summary_distinguishes_defined_and_sampled_range(self):
+        recipe = Recipe(10, [_ramp_us(5, 0.2, 1.0), _ramp_us(5, 0.8, 0.0)])
+        text = "\n".join(build(recipe).summary_lines())
+        self.assertIn("Defined range", text)
+        self.assertIn("Sampled range", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
