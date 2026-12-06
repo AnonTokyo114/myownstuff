@@ -381,5 +381,73 @@ class UploadSafetyTests(_EditorCase):
         self.assertEqual(device.user_slot_contents(1), before)
 
 
+class PanelSyncOnLoadTests(_EditorCase):
+    """连续加载两份配置后，参数面板必须跟着换。"""
+
+    def _sine(self):
+        return Recipe(1000, [
+            Segment(100e-6, 0.0, 0.0, "hold"),
+            Segment(200e-6, mode="sine", low_v=0.0, high_v=1.0, cycles=2,
+                    phase_deg=-90.0),
+            Segment(700e-6, 0.0, 0.0, "hold"),
+        ])
+
+    def _square(self):
+        return Recipe(1000, [
+            Segment(100e-6, 0.0, 0.0, "hold"),
+            Segment(200e-6, mode="square", low_v=0.0, high_v=1.0, cycles=2,
+                    phase_deg=0.0, duty=0.25),
+            Segment(700e-6, 0.0, 0.0, "hold"),
+        ])
+
+    def test_loading_another_config_refreshes_the_panel(self):
+        page, panel = self.make()
+        panel._recipe = self._sine()
+        panel._sync_table_from_recipe()
+        panel.table.selectRow(1)
+        self.app.processEvents()
+        self.assertAlmostEqual(panel._params.phase_spin.value(), -90.0)
+        self.assertAlmostEqual(panel._params.duty_spin.value(), 50.0)
+
+        panel._recipe = self._square()
+        panel._sync_table_from_recipe()
+        self.app.processEvents()
+        self.assertAlmostEqual(
+            panel._params.phase_spin.value(), 0.0,
+            msg="加载 Square 后面板仍显示上一份配置的 Phase")
+        self.assertAlmostEqual(panel._params.duty_spin.value(), 25.0)
+        self.assertEqual(sorted({i.row() for i in
+                                 panel.table.selectedIndexes()}), [1],
+                         "重建后应该恢复原来的选中行")
+
+    def test_editing_cycles_after_reload_does_not_inject_stale_values(self):
+        """只改 Cycles，不能把上一份配置的 Phase/Duty 带进新波形。"""
+        page, panel = self.make()
+        panel._recipe = self._sine()
+        panel._sync_table_from_recipe()
+        panel.table.selectRow(1)
+        self.app.processEvents()
+
+        panel._recipe = self._square()
+        panel._sync_table_from_recipe()
+        self.app.processEvents()
+
+        panel._params.cycles_spin.setValue(3)
+        self.app.processEvents()
+        segment = panel._recipe.segments[1]
+        self.assertEqual(segment.mode, "square")
+        self.assertEqual(segment.cycles, 3)
+        self.assertAlmostEqual(segment.phase_deg, 0.0,
+                               msg="旧配置的 -90° 被写进了新波形")
+        self.assertAlmostEqual(segment.duty, 0.25,
+                               msg="旧配置的 50 % 占空比被写进了新波形")
+
+        # 上传内容也要一致
+        panel.build_preview()
+        built = panel.built()
+        self.assertAlmostEqual(built.recipe.segments[1].phase_deg, 0.0)
+        self.assertAlmostEqual(built.recipe.segments[1].duty, 0.25)
+
+
 if __name__ == "__main__":
     unittest.main()

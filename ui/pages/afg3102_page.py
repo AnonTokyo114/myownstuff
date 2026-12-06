@@ -552,8 +552,15 @@ class _WaveformPanel(QFrame):
         self._sync_table_from_recipe()
 
     def _sync_table_from_recipe(self) -> None:
-        """把 recipe 填进表格（会切到 CurrentUnit 显示）。"""
+        """把 recipe 填进表格（会切到 CurrentUnit 显示）。
+
+        重建之后必须刷新参数面板：重建时信号被屏蔽，选中行的
+        ``itemSelectionChanged`` 不会触发，面板会继续显示上一份配置
+        的 Phase/Duty，随后一次 Cycles 编辑就会把旧值写进新波形。
+        """
         scale = self.unit_scale()
+        selected = sorted({index.row()
+                           for index in self.table.selectedIndexes()})
         self.table.blockSignals(True)
         try:
             self.table.setRowCount(len(self._recipe.segments))
@@ -579,6 +586,16 @@ class _WaveformPanel(QFrame):
                 self.table.setCellWidget(row, 3, mode)
         finally:
             self.table.blockSignals(False)
+
+        # 恢复之前的选中，然后无条件刷新一次参数面板
+        self.table.blockSignals(True)
+        try:
+            for row in selected:
+                if row < self.table.rowCount():
+                    self.table.selectRow(row)
+        finally:
+            self.table.blockSignals(False)
+        self._on_selection_changed()
 
     def _put(self, row: int, column: int, text: str) -> None:
         item = QTableWidgetItem(text)
