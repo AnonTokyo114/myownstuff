@@ -551,3 +551,238 @@ class EditorDraftTests(unittest.TestCase):
                              "删空后编辑器无法再加回第一段")
         finally:
             page.cleanup()
+
+
+# ----------------------------------------------------------------------
+# 周期模式：Square / Triangle / Sine
+# ----------------------------------------------------------------------
+class SineSegmentTests(unittest.TestCase):
+    def _recipe(self, phase_deg=-90.0, cycles=2, points=1000):
+        return Recipe(points, [
+            Segment(100e-6, 0.0, 0.0, "hold"),
+            Segment(200e-6, mode="sine", low_v=0.0, high_v=1.0,
+                    cycles=cycles, phase_deg=phase_deg),
+            Segment(700e-6, 0.0, 0.0, "hold"),
+        ])
+
+    def test_standard_example(self):
+        built = build(self._recipe())
+        self.assertEqual(built.segment_points, [100, 200, 700])
+        self.assertAlmostEqual(built.frequency_hz, 1000.0, places=9)
+        self.assertAlmostEqual(built.segment_frequency_hz[1], 10000.0,
+                               places=6)
+        self.assertAlmostEqual(built.segment_points_per_cycle[1], 100.0,
+                               places=9)
+        self.assertAlmostEqual(built.vpp_v, 1.0, places=12)
+        self.assertAlmostEqual(built.offset_v, 0.5, places=12)
+
+    def test_quarter_points(self):
+        """j=0/50/100/150 应为 0/1/0/1，不复制周期终点。"""
+        built = build(self._recipe())
+        segment = built.voltages[100:300]
+        values = [round(float(segment[i]), 6) for i in (0, 50, 100, 150)]
+        self.assertEqual(values, [0.0, 1.0, 0.0, 1.0])
+
+    def test_phase_zero_starts_at_mid(self):
+        built = build(self._recipe(phase_deg=0.0))
+        self.assertAlmostEqual(float(built.voltages[100]), 0.5, places=6)
+
+    def test_phase_minus_90_starts_at_low(self):
+        built = build(self._recipe(phase_deg=-90.0))
+        self.assertAlmostEqual(float(built.voltages[100]), 0.0, places=6)
+
+    def test_phase_plus_90_starts_at_high(self):
+        built = build(self._recipe(phase_deg=90.0))
+        self.assertAlmostEqual(float(built.voltages[100]), 1.0, places=6)
+
+
+class TriangleSegmentTests(unittest.TestCase):
+    def _built(self, phase_deg):
+        recipe = Recipe(1000, [
+            Segment(1e-3, mode="triangle", low_v=0.0, high_v=1.0,
+                    cycles=1, phase_deg=phase_deg),
+        ])
+        return build(recipe)
+
+    def test_starts_at_low(self):
+        built = self._built(0.0)
+        self.assertAlmostEqual(float(built.voltages[0]), 0.0, places=6)
+        self.assertAlmostEqual(float(built.voltages[500]), 1.0, places=4)
+
+    def test_180_starts_at_high(self):
+        built = self._built(180.0)
+        self.assertAlmostEqual(float(built.voltages[0]), 1.0, places=6)
+
+    def test_is_symmetric(self):
+        built = self._built(0.0)
+        self.assertAlmostEqual(float(built.voltages[250]), 0.5, places=3)
+        self.assertAlmostEqual(float(built.voltages[750]), 0.5, places=3)
+
+
+class SquareSegmentTests(unittest.TestCase):
+    def test_duty_and_phase(self):
+        recipe = Recipe(1000, [
+            Segment(1e-3, mode="square", low_v=0.0, high_v=1.0,
+                    cycles=1, phase_deg=0.0, duty=0.25),
+        ])
+        built = build(recipe)
+        # 0..25% 高，之后低
+        self.assertAlmostEqual(float(built.voltages[0]), 1.0)
+        self.assertAlmostEqual(float(built.voltages[249]), 1.0)
+        self.assertAlmostEqual(float(built.voltages[250]), 0.0)
+        self.assertAlmostEqual(built.segment_high_fraction[0], 0.25,
+                               places=6)
+
+    def test_quantised_duty_example(self):
+        """m=101、Cycles=3、Duty=25%、Phase=0 -> 26 个高电平点。"""
+        recipe = Recipe(101, [
+            Segment(101e-6, mode="square", low_v=0.0, high_v=1.0,
+                    cycles=3, phase_deg=0.0, duty=0.25),
+        ])
+        built = build(recipe)
+        self.assertAlmostEqual(built.segment_high_fraction[0],
+                               26 / 101, places=12)
+        self.assertAlmostEqual(built.frequency_hz, 9900.990099,
+                               places=5)
+        self.assertAlmostEqual(built.segment_frequency_hz[0],
+                               3 / 101e-6, places=3)
+
+    def test_boundary_values_use_the_left_limit(self):
+        """Phase=0 时 Start=High、End=Low；不能拿 u=1 的值当 End。"""
+        segment = Segment(1e-3, mode="square", low_v=0.0, high_v=1.0,
+                          cycles=1, phase_deg=0.0, duty=0.5)
+        self.assertAlmostEqual(segment.start_voltage(), 1.0)
+        self.assertAlmostEqual(segment.end_voltage(), 0.0)
+
+    def test_phase_90_on_a_duty_edge(self):
+        """Duty=25%、Phase=90° 正好在下降沿：Start=Low、End=High。"""
+        segment = Segment(1e-3, mode="square", low_v=0.0, high_v=1.0,
+                          cycles=1, phase_deg=90.0, duty=0.25)
+        self.assertAlmostEqual(segment.start_voltage(), 0.0)
+        self.assertAlmostEqual(segment.end_voltage(), 1.0)
+
+
+class SamplingValidationTests(unittest.TestCase):
+    def test_nyquist_violation(self):
+        recipe = Recipe(10, [
+            Segment(1e-3, mode="sine", low_v=0.0, high_v=1.0,
+                    cycles=5, phase_deg=0.0),
+        ])
+        with self.assertRaises(WaveformError) as ctx:
+            build(recipe)
+        self.assertIn("Nyquist", str(ctx.exception))
+
+    def test_points_per_cycle_floor(self):
+        """m/cycles < 8 时拒绝 —— 8 点是产品门槛，不是仪器能力。"""
+        recipe = Recipe(20, [
+            Segment(1e-3, mode="sine", low_v=0.0, high_v=1.0,
+                    cycles=3, phase_deg=0.0),
+        ])
+        with self.assertRaises(WaveformError) as ctx:
+            build(recipe)
+        self.assertIn("points per cycle", str(ctx.exception))
+
+    def test_invalid_parameters(self):
+        with self.assertRaises(WaveformError):
+            Segment(1e-3, mode="sine", low_v=1.0, high_v=1.0)
+        with self.assertRaises(WaveformError):
+            Segment(1e-3, mode="square", low_v=0.0, high_v=1.0, duty=0.0)
+        with self.assertRaises(WaveformError):
+            Segment(1e-3, mode="square", low_v=0.0, high_v=1.0, duty=1.0)
+        with self.assertRaises(WaveformError):
+            Segment(1e-3, mode="sine", low_v=0.0, high_v=1.0, cycles=0)
+        with self.assertRaises(WaveformError):
+            Segment(1e-3, mode="sine", low_v=0.0, high_v=1.0, cycles=True)
+
+
+class PeriodicCalibrationTests(unittest.TestCase):
+    def test_sparse_sine_is_not_renormalised(self):
+        """N=33、Cycles=2、Phase=17° 采样可能不达极值，不能二次缩放。"""
+        recipe = Recipe(33, [
+            Segment(1e-3, mode="sine", low_v=0.0, high_v=1.0,
+                    cycles=2, phase_deg=17.0),
+        ])
+        built = build(recipe)
+        self.assertAlmostEqual(built.vpp_v, 1.0, places=12)
+        self.assertAlmostEqual(built.offset_v, 0.5, places=12)
+        self.assertLess(built.sample_max_v, 1.0,
+                        "采样没有达到 High 是正常的")
+        self.assertLess(max(built.dac), DAC_MAX)
+
+    def test_defined_range_uses_low_high_not_samples(self):
+        recipe = Recipe(100, [
+            Segment(1e-3, mode="sine", low_v=-2.0, high_v=3.0,
+                    cycles=1, phase_deg=90.0),
+        ])
+        built = build(recipe)
+        self.assertAlmostEqual(built.vmin_v, -2.0)
+        self.assertAlmostEqual(built.vmax_v, 3.0)
+        self.assertAlmostEqual(built.vpp_v, 5.0)
+        self.assertAlmostEqual(built.offset_v, 0.5)
+
+
+class PeriodicConfigTests(unittest.TestCase):
+    def test_v2_roundtrip(self):
+        recipe = Recipe(1000, [
+            Segment(100e-6, 0.0, 0.0, "hold"),
+            Segment(200e-6, mode="sine", low_v=0.0, high_v=1.0,
+                    cycles=2, phase_deg=-90.0),
+            Segment(300e-6, mode="square", low_v=0.0, high_v=1.0,
+                    cycles=1, phase_deg=0.0, duty=0.25),
+            Segment(400e-6, mode="triangle", low_v=0.0, high_v=1.0,
+                    cycles=2, phase_deg=0.0),
+        ])
+        data = recipe.to_dict()
+        self.assertEqual(data["schema_version"], 2)
+        again = Recipe.from_dict(data)
+        self.assertEqual(again.to_dict(), data)
+
+    def test_v1_still_loads(self):
+        data = {
+            "schema_version": 1,
+            "kind": "afg3102_piecewise",
+            "points": 1000,
+            "segments": [
+                {"duration_s": 1e-4, "start_v": 0.0, "end_v": 0.0,
+                 "mode": "hold"},
+                {"duration_s": 2e-4, "start_v": 0.0, "end_v": 1.0,
+                 "mode": "ramp"},
+            ],
+        }
+        recipe = Recipe.from_dict(data)
+        self.assertEqual(len(recipe.segments), 2)
+        self.assertEqual(recipe.segments[1].mode, "ramp")
+
+    def test_v1_rejects_periodic_modes(self):
+        data = {
+            "schema_version": 1,
+            "kind": "afg3102_piecewise",
+            "points": 100,
+            "segments": [
+                {"duration_s": 1e-4, "start_v": 0.0, "end_v": 0.0,
+                 "mode": "sine"},
+            ],
+        }
+        with self.assertRaises(WaveformError) as ctx:
+            Recipe.from_dict(data)
+        self.assertIn("schema_version 2", str(ctx.exception))
+
+    def test_unknown_version_rejected(self):
+        data = {"schema_version": 3, "kind": "afg3102_piecewise",
+                "points": 100, "segments": []}
+        with self.assertRaises(WaveformError):
+            Recipe.from_dict(data)
+
+    def test_field_from_another_mode_rejected(self):
+        data = {
+            "schema_version": 2,
+            "kind": "afg3102_piecewise",
+            "points": 1000,
+            "segments": [
+                {"mode": "hold", "duration_s": 1e-3, "level_v": 0.0,
+                 "duty": 0.5},
+            ],
+        }
+        with self.assertRaises(WaveformError) as ctx:
+            Recipe.from_dict(data)
+        self.assertIn("do not belong", str(ctx.exception))
