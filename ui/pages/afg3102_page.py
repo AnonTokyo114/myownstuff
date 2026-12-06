@@ -49,9 +49,11 @@ from core.afg3102 import (
     normalise_waveform,
 )
 from core.afg_waveform import (
+    DEFAULT_PHASE,
     DEFAULT_TIME_UNIT,
     MAX_POINTS,
     MIN_POINTS,
+    PERIODIC_MODES,
     TIME_UNITS,
     Recipe,
     Segment,
@@ -243,6 +245,113 @@ class _ChannelPanel(QFrame):
         self.status.setText("Could not read this channel")
 
 
+class _PeriodicParams(QFrame):
+    """选中周期段时展开的参数面板（Low/High/Cycles/Phase，Square 加 Duty）。"""
+
+    changed = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("formBox")
+        grid = QGridLayout(self)
+        grid.setContentsMargins(10, 8, 10, 8)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(4)
+
+        grid.addWidget(QLabel("Low (V)"), 0, 0)
+        self.low_spin = QDoubleSpinBox()
+        self.low_spin.setRange(-100.0, 100.0)
+        self.low_spin.setDecimals(6)
+        grid.addWidget(self.low_spin, 0, 1)
+
+        grid.addWidget(QLabel("High (V)"), 0, 2)
+        self.high_spin = QDoubleSpinBox()
+        self.high_spin.setRange(-100.0, 100.0)
+        self.high_spin.setDecimals(6)
+        self.high_spin.setValue(1.0)
+        grid.addWidget(self.high_spin, 0, 3)
+
+        grid.addWidget(QLabel("Cycles"), 1, 0)
+        self.cycles_spin = QSpinBox()
+        self.cycles_spin.setRange(1, 10000)
+        self.cycles_spin.setValue(1)
+        grid.addWidget(self.cycles_spin, 1, 1)
+
+        grid.addWidget(QLabel("Phase (deg)"), 1, 2)
+        self.phase_spin = QDoubleSpinBox()
+        self.phase_spin.setRange(-3600.0, 3600.0)
+        self.phase_spin.setDecimals(2)
+        grid.addWidget(self.phase_spin, 1, 3)
+
+        self.duty_label = QLabel("Duty (%)")
+        grid.addWidget(self.duty_label, 2, 0)
+        self.duty_spin = QDoubleSpinBox()
+        self.duty_spin.setRange(0.1, 99.9)
+        self.duty_spin.setDecimals(2)
+        self.duty_spin.setValue(50.0)
+        grid.addWidget(self.duty_spin, 2, 1)
+
+        self.hint = QLabel("")
+        self.hint.setObjectName("pageSubtitle")
+        self.hint.setWordWrap(True)
+        grid.addWidget(self.hint, 3, 0, 1, 4)
+
+        for widget in (self.low_spin, self.high_spin, self.cycles_spin,
+                       self.phase_spin, self.duty_spin):
+            widget.valueChanged.connect(lambda *_a: self.changed.emit())
+
+    # ------------------------------------------------------------------
+    def show_segment(self, segment: Segment | None) -> None:
+        if segment is None or not segment.is_periodic:
+            self.setVisible(False)
+            return
+        self.setVisible(True)
+        for widget in (self.low_spin, self.high_spin, self.cycles_spin,
+                       self.phase_spin):
+            widget.blockSignals(True)
+        self.duty_spin.blockSignals(True)
+        try:
+            self.low_spin.setValue(float(segment.low_v))
+            self.high_spin.setValue(float(segment.high_v))
+            self.cycles_spin.setValue(int(segment.cycles))
+            self.phase_spin.setValue(float(segment.phase_deg))
+            self.duty_spin.setValue(float(segment.duty) * 100.0)
+        finally:
+            for widget in (self.low_spin, self.high_spin, self.cycles_spin,
+                           self.phase_spin):
+                widget.blockSignals(False)
+            self.duty_spin.blockSignals(False)
+        is_square = segment.mode == "square"
+        self.duty_label.setVisible(is_square)
+        self.duty_spin.setVisible(is_square)
+        self._update_hint(segment.mode)
+
+    def _update_hint(self, mode: str) -> None:
+        if mode == "sine":
+            self.hint.setText(
+                "Sine starts at the mid level for 0°, at Low for −90° and at "
+                "High for +90°. Phase is inside the segment, not on the "
+                "channel.")
+        elif mode == "square":
+            self.hint.setText(
+                "Square starts High at 0°; the High interval is [0, duty) of "
+                "each cycle. Duty between 0 % and 100 % — use Hold for a "
+                "constant level.")
+        else:
+            self.hint.setText(
+                "Triangle is symmetric: 0° starts at Low, 180° at High.")
+
+    # ------------------------------------------------------------------
+    def values(self) -> dict:
+        return {
+            "low_v": float(self.low_spin.value()),
+            "high_v": float(self.high_spin.value()),
+            "cycles": int(self.cycles_spin.value()),
+            "phase_deg": float(self.phase_spin.value()),
+            "duty": float(self.duty_spin.value()) / 100.0,
+        }
+
+
 class _WaveformPanel(QFrame):
     """任意波形：模板、分段编辑、预览与上传。只发信号，不做 I/O。"""
 
@@ -349,6 +458,11 @@ class _WaveformPanel(QFrame):
         segment_buttons.addStretch(1)
         segment_layout.addLayout(segment_buttons)
 
+        self._params = _PeriodicParams()
+        self._params.setVisible(False)
+        self._params.changed.connect(self._on_params_changed)
+        segment_layout.addWidget(self._params)
+
         self.segment_summary = QLabel("—")
         self.segment_summary.setWordWrap(True)
         self.segment_summary.setObjectName("pageSubtitle")
@@ -402,6 +516,7 @@ class _WaveformPanel(QFrame):
         self.points_spin.valueChanged.connect(self._on_points_changed)
         self.unit_box.currentIndexChanged.connect(self._refresh_table_units)
         self.table.itemChanged.connect(self._on_table_edited)
+        self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.add_seg_btn.clicked.connect(self.add_segment)
         self.remove_seg_btn.clicked.connect(self.remove_segment)
         self.up_seg_btn.clicked.connect(lambda: self.move_segment(-1))
@@ -441,11 +556,21 @@ class _WaveformPanel(QFrame):
             self.table.setRowCount(len(self._recipe.segments))
             for row, segment in enumerate(self._recipe.segments):
                 self._put(row, 0, f"{segment.duration_s / scale:.10g}")
-                self._put(row, 1, f"{segment.start_v:.10g}")
-                self._put(row, 2, f"{segment.end_v:.10g}")
+                if segment.is_periodic:
+                    # 周期段的 Start/End 是**只读边界值**：起点是 t=0⁺，
+                    # 终点是结束前的左极限。不能把它们当成 Low/High。
+                    self._put_ro(row, 1, f"{segment.start_voltage():.10g}")
+                    self._put_ro(row, 2, f"{segment.end_voltage():.10g}")
+                else:
+                    self._put(row, 1, f"{segment.start_v:.10g}")
+                    self._put(row, 2, f"{segment.end_v:.10g}")
                 mode = QComboBox()
-                mode.addItem("Hold", "hold")
-                mode.addItem("Linear ramp", "ramp")
+                for label, key in (("Hold", "hold"),
+                                   ("Linear ramp", "ramp"),
+                                   ("Square", "square"),
+                                   ("Triangle", "triangle"),
+                                   ("Sine", "sine")):
+                    mode.addItem(label, key)
                 mode.setCurrentIndex(mode.findData(segment.mode))
                 mode.currentIndexChanged.connect(self._on_table_edited)
                 self.table.setCellWidget(row, 3, mode)
@@ -454,6 +579,11 @@ class _WaveformPanel(QFrame):
 
     def _put(self, row: int, column: int, text: str) -> None:
         item = QTableWidgetItem(text)
+        self.table.setItem(row, column, item)
+
+    def _put_ro(self, row: int, column: int, text: str) -> None:
+        item = QTableWidgetItem(text)
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         self.table.setItem(row, column, item)
 
     def _mode_at(self, row: int) -> str:
@@ -468,6 +598,23 @@ class _WaveformPanel(QFrame):
         """
         self._recipe.display_time_unit = self.time_unit()
         self._sync_table_from_recipe()
+
+    def _on_selection_changed(self) -> None:
+        """选中行变化时，把该周期段的参数展开到面板。"""
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        segment = None
+        if len(rows) == 1 and 0 <= rows[0] < len(self._recipe.segments):
+            segment = self._recipe.segments[rows[0]]
+        self._params.show_segment(segment)
+
+    def _on_params_changed(self) -> None:
+        """参数面板改动 —— 与表格编辑同等对待，草稿失效。"""
+        try:
+            self._recipe = self.recipe_from_table()
+            self._sync_table_from_recipe()
+        except WaveformError as exc:
+            self.status.setText(f"Draft error: {exc}")
+        self._mark_dirty()
 
     def _on_table_edited(self, *_args) -> None:
         self._sync_hold_end()
@@ -551,12 +698,24 @@ class _WaveformPanel(QFrame):
                 raise WaveformError(
                     f"Segment {row + 1}: duration and voltages must be "
                     f"numbers.") from exc
-            segments.append(Segment(
-                duration_s=duration * scale,
-                start_v=start,
-                end_v=end,
-                mode=self._mode_at(row),
-            ))
+            mode = self._mode_at(row)
+            if mode in PERIODIC_MODES:
+                # 周期段只从参数面板取值：表格里的 Start/End 是只读边界
+                params = self._params.values()
+                segments.append(Segment(
+                    duration_s=duration * scale, mode=mode,
+                    low_v=params["low_v"], high_v=params["high_v"],
+                    cycles=params["cycles"],
+                    phase_deg=params["phase_deg"],
+                    duty=params["duty"] if mode == "square" else 0.5,
+                ))
+            else:
+                segments.append(Segment(
+                    duration_s=duration * scale,
+                    start_v=start,
+                    end_v=end,
+                    mode=mode,
+                ))
         return Recipe(points=int(self.points_spin.value()),
                       segments=segments,
                       display_time_unit=self.time_unit())
