@@ -640,6 +640,9 @@ class _WaveformPanel(QFrame):
                 duty=params["duty"] if segment.mode == "square" else 0.5,
             )
         except WaveformError as exc:
+            # 非法参数**不能**退回旧值继续用：先让草稿和旧上传失效，
+            # 再把原因显示出来。
+            self._mark_dirty()
             self.status.setText(f"Draft error: {exc}")
             return
         self._sync_boundary_cells(row)
@@ -650,6 +653,8 @@ class _WaveformPanel(QFrame):
         try:
             self._recipe = self.recipe_from_table()
         except WaveformError as exc:
+            # 时长/电平填了非数字之类：先失效，再报告
+            self._mark_dirty()
             self.status.setText(f"Draft error: {exc}")
             return
         self._refresh_row_properties()
@@ -995,8 +1000,17 @@ class _WaveformPanel(QFrame):
         self._describe()
 
     # ------------------------------------------------------------------
-    @staticmethod
-    def _signature(recipe) -> tuple:
+    #: 签名的量化位数。时间用秒，12 位小数足够分辨到 1 ps；
+    #: 电压同理。**必须量化**：文件里的 0.0001 s 经 µs 换算再读回会
+    #: 变成 9.999999999999999e-5，精确比较会把同一份波形判成"已修改"。
+    _SIG_DIGITS = 12
+
+    @classmethod
+    def _q(cls, value) -> float:
+        return round(float(value), cls._SIG_DIGITS)
+
+    @classmethod
+    def _signature(cls, recipe) -> tuple:
         """草稿的物理内容指纹（与显示单位无关）。
 
         周期段必须把 Low/High/Cycles/Phase/Duty 都算进去 —— 只签
@@ -1007,15 +1021,15 @@ class _WaveformPanel(QFrame):
         for segment in recipe.segments:
             if segment.is_periodic:
                 parts.append((
-                    segment.duration_s, segment.mode,
-                    float(segment.low_v), float(segment.high_v),
-                    int(segment.cycles), float(segment.phase_deg),
-                    float(segment.duty),
+                    cls._q(segment.duration_s), segment.mode,
+                    cls._q(segment.low_v), cls._q(segment.high_v),
+                    int(segment.cycles), cls._q(segment.phase_deg),
+                    cls._q(segment.duty),
                 ))
             else:
                 parts.append((
-                    segment.duration_s, segment.mode,
-                    float(segment.start_v), float(segment.end_v),
+                    cls._q(segment.duration_s), segment.mode,
+                    cls._q(segment.start_v), cls._q(segment.end_v),
                 ))
         return tuple(parts)
 
@@ -1062,7 +1076,8 @@ class _WaveformPanel(QFrame):
                 recipe = self.recipe_from_table()
                 built = build(recipe)
             except WaveformError as exc:
-                self.status.setText(str(exc))
+                self._mark_dirty()
+                self.status.setText(f"Cannot upload this draft: {exc}")
                 return
             slot = int(self.slot_box.currentData())
             self._owner.upload_built(built, slot, self)
@@ -1081,9 +1096,15 @@ class _WaveformPanel(QFrame):
             if reason is not None:
                 self.status.setText(reason)
                 return
-            built = self._built
-            if built is None:
-                built = build(self.recipe_from_table())
+            try:
+                built = self._built
+                if built is None:
+                    built = build(self.recipe_from_table())
+            except WaveformError as exc:
+                # 草稿里有非法值时，Use 必须报错而不是抛出去
+                self._mark_dirty()
+                self.status.setText(f"Cannot use this draft: {exc}")
+                return
             self._owner.apply_built(channel, slot, built, self)
             return
         if self._samples is None:
