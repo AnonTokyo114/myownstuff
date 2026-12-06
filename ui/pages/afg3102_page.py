@@ -924,10 +924,27 @@ class _WaveformPanel(QFrame):
     # ------------------------------------------------------------------
     @staticmethod
     def _signature(recipe) -> tuple:
-        """草稿的物理内容指纹（与显示单位无关）。"""
-        return (recipe.points, tuple(
-            (segment.duration_s, segment.start_v, segment.end_v, segment.mode)
-            for segment in recipe.segments))
+        """草稿的物理内容指纹（与显示单位无关）。
+
+        周期段必须把 Low/High/Cycles/Phase/Duty 都算进去 —— 只签
+        duration/start/end/mode 会让"改了 Cycles 但没改时长"的草稿
+        看起来像同一份波形。
+        """
+        parts = [recipe.points]
+        for segment in recipe.segments:
+            if segment.is_periodic:
+                parts.append((
+                    segment.duration_s, segment.mode,
+                    float(segment.low_v), float(segment.high_v),
+                    int(segment.cycles), float(segment.phase_deg),
+                    float(segment.duty),
+                ))
+            else:
+                parts.append((
+                    segment.duration_s, segment.mode,
+                    float(segment.start_v), float(segment.end_v),
+                ))
+        return tuple(parts)
 
     def mark_uploaded(self, device, slot: int) -> None:
         """上传成功后调用：记下"这份草稿已经进了这个槽"。"""
@@ -1507,6 +1524,9 @@ class Afg3102Page(QWidget):
             state.amplitude_vpp = amplitude
             state.offset_v = offset
             state.load_ohm = load_ohm
+            # 段内相位已经编码在数组里；通道级相位必须归零，否则上一
+            # 次留下的通道相位会再把整份数组平移一次。
+            state.phase_deg = 0.0
             device.apply_channel(channel, state)
             errors = device.check_error()
             if errors:
