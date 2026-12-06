@@ -166,9 +166,27 @@ def _format(value: float) -> str:
     return f"{value:.6g}"
 
 
-def _readable(value: float) -> bool:
-    """展开后的系数是否还适合用 6 位有效数字显示。"""
-    return value == 0.0 or abs(value) < 1e6
+def _expanded_is_faithful(coefficients: tuple[float, ...],
+                          xs: np.ndarray,
+                          predicted: np.ndarray) -> bool:
+    """用**显示精度**的展开系数重算，看还能不能复现曲线。
+
+    不能只按系数大小判断：``x = 1.7e9``、``y`` 以 µW 计时，斜率是
+    0.0001、截距是 -170000 —— 两个系数都"不大"，可照
+    ``y = 0.0001·x − 170000`` 算出来首点是 0 而不是 100。判据必须是
+    "把要打印的数字代回去，结果还对不对"。
+    """
+    rounded = [float(f"{value:.6g}") for value in coefficients]
+    if len(rounded) == 2:
+        approx = rounded[0] * xs + rounded[1]
+    else:
+        a, b, c = rounded
+        approx = a * xs ** 2 + b * xs + c
+    if not np.all(np.isfinite(approx)):
+        return False
+    scale = max(float(np.max(np.abs(predicted))), 1e-12)
+    # 允许千分之一的相对偏差 —— 比曲线肉眼可辨的差异更严
+    return bool(np.all(np.abs(approx - predicted) <= 1e-3 * scale))
 
 
 def _centred_definition(x_offset: float, x_half: float) -> str:
@@ -187,14 +205,15 @@ def _centred_definition(x_offset: float, x_half: float) -> str:
 
 def _linear_equation(slope: float, intercept: float,
                      scaled: tuple[float, float],
-                     x_offset: float, x_half: float) -> str:
+                     x_offset: float, x_half: float,
+                     xs: np.ndarray, predicted: np.ndarray) -> str:
     """线性方程。
 
-    展开式 ``y = a·x + b`` 在 x≈1.7e9 时 ``b`` 会是 -3.4e9 这种量级，
-    6 位有效数字把真实信息全抹掉（照着算首点会得到 0 而不是 1）。
-    系数大到不可读时改用归一化形式，并把 u 的定义写清楚。
+    展开式 ``y = a·x + b`` 在 x≈1.7e9 时会把有效信息丢在 6 位之外。
+    能不能用展开式，由"把打印出来的数字代回去还准不准"决定，
+    而不是系数大小 —— 后者会随数据单位改变。
     """
-    if _readable(slope) and _readable(intercept):
+    if _expanded_is_faithful((slope, intercept), xs, predicted):
         return ("y = " + _term(slope, "x", first=True) + " "
                 + _term(intercept, "", first=False))
     a_s, b_s = scaled
@@ -204,9 +223,10 @@ def _linear_equation(slope: float, intercept: float,
 
 def _quadratic_equation(a: float, b: float, c: float,
                         scaled: tuple[float, float, float],
-                        x_offset: float, x_half: float) -> str:
-    """二次方程。规则同线性：展开系数不可读时用归一化形式。"""
-    if _readable(a) and _readable(b) and _readable(c):
+                        x_offset: float, x_half: float,
+                        xs: np.ndarray, predicted: np.ndarray) -> str:
+    """二次方程。判据同线性：看展开式代入后还准不准。"""
+    if _expanded_is_faithful((a, b, c), xs, predicted):
         return ("y = " + _term(a, "x²", first=True) + " "
                 + _term(b, "x", first=False) + " "
                 + _term(c, "", first=False))
@@ -262,17 +282,24 @@ def fit(x, y, kind: str) -> FitResult:
         slope = float(slope_s) / half
         intercept = float(intercept_s) - slope * offset
         _finite_result(slope, intercept)
+        probe = FitResult(
+            kind=kind, coefficients=(slope, intercept), r_squared=None,
+            equation="", points=int(xs.size),
+            x_offset=offset, x_half=half,
+            scaled_coefficients=(float(slope_s), float(intercept_s)),
+        )
+        predicted = probe.predict(xs)
         result = FitResult(
             kind=kind, coefficients=(slope, intercept),
             r_squared=None,
             equation=_linear_equation(
                 slope, intercept,
-                (float(slope_s), float(intercept_s)), offset, half),
+                (float(slope_s), float(intercept_s)), offset, half,
+                xs, predicted),
             points=int(xs.size),
             x_offset=offset, x_half=half,
             scaled_coefficients=(float(slope_s), float(intercept_s)),
         )
-        predicted = result.predict(xs)
         return FitResult(
             kind=result.kind, coefficients=result.coefficients,
             r_squared=_r_squared(ys, predicted),
@@ -301,16 +328,22 @@ def fit(x, y, kind: str) -> FitResult:
         b = sb / half - 2.0 * a * offset
         c = sc - sb / half * offset + a * offset ** 2
         _finite_result(a, b, c)
+        probe = FitResult(
+            kind=kind, coefficients=(a, b, c), r_squared=None,
+            equation="", points=int(xs.size),
+            x_offset=offset, x_half=half,
+            scaled_coefficients=(sa, sb, sc),
+        )
+        predicted = probe.predict(xs)
         result = FitResult(
             kind=kind, coefficients=(a, b, c),
             r_squared=None,
             equation=_quadratic_equation(
-                a, b, c, (sa, sb, sc), offset, half),
+                a, b, c, (sa, sb, sc), offset, half, xs, predicted),
             points=int(xs.size),
             x_offset=offset, x_half=half,
             scaled_coefficients=(sa, sb, sc),
         )
-        predicted = result.predict(xs)
         return FitResult(
             kind=result.kind, coefficients=result.coefficients,
             r_squared=_r_squared(ys, predicted),

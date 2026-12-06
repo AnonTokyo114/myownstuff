@@ -441,8 +441,9 @@ class EquationReproducibilityTests(unittest.TestCase):
         for value in x_values:
             expected = float(result.predict(value))
             actual = self._evaluate(result.equation, value)
+            tolerance = max(1e-6, abs(expected) * 1e-4)
             self.assertAlmostEqual(
-                actual, expected, places=4,
+                actual, expected, delta=tolerance,
                 msg=('x={0}: equation gives {1}, curve gives {2}'
                      + chr(10) + '{3}').format(
                          value, actual, expected, result.equation))
@@ -473,6 +474,37 @@ class EquationReproducibilityTests(unittest.TestCase):
                          'ordinary magnitudes must not fall back to the '
                          'normalised form')
         self._assert_reproduces(quad, x[:5])
+
+
+
+    def test_linear_with_small_slope_and_large_offset(self):
+        """斜率 0.0001、截距 -170000：两个系数都"不大"，但展开式失真。"""
+        x = 1700000000.0 + np.arange(5.0)
+        y = np.array([100.0, 200.0, 300.0, 400.0, 500.0])
+        result = fit(x, y, 'linear')
+        self.assertIn('u = ', result.equation,
+                      '展开式在这里算不准，应该用归一化形式：'
+                      + result.equation)
+        self._assert_reproduces(result, x)
+
+    def test_quadratic_at_ten_thousand_offset(self):
+        x = 10000.0 + np.arange(5.0)
+        y = np.array([500.0, 200.0, 100.0, 200.0, 500.0])
+        result = fit(x, y, 'quadratic')
+        self.assertIn('u = ', result.equation,
+                      '展开式在这里算不准：' + result.equation)
+        self._assert_reproduces(result, x)
+
+    def test_scaling_y_does_not_change_the_choice(self):
+        """同一组数据换成不同单位，公式形态应该一致。"""
+        x = 1700000000.0 + np.arange(5.0)
+        base = np.array([100.0, 200.0, 300.0, 400.0, 500.0])
+        forms = set()
+        for scale in (1.0, 1e-3, 1e-6, 1e3):
+            result = fit(x, base * scale, 'linear')
+            forms.add('u = ' in result.equation)
+        self.assertEqual(len(forms), 1,
+                         f'按系数大小判断会让结果随单位变化：{forms}')
 
     def test_exponential_equation_reproduces_at_large_offset(self):
         x = 1700000000.0 + np.arange(5.0)
