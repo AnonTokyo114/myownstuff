@@ -696,8 +696,13 @@ class AFG3102:
                 try:
                     if self.read_waveform(channel) == target:
                         holders.append(channel)
-                except AfgError:
-                    continue
+                except AfgError as exc:
+                    # 占用状态**未知**时不能继续：跳过这一路会让上传
+                    # 覆盖一个可能正在被它使用的槽。
+                    raise AfgError(
+                        f"Could not read CH{channel}'s waveform, so its "
+                        f"use of USER{slot} is unknown; refusing to "
+                        f"overwrite that slot: {exc}") from exc
         return holders
 
     def upload_waveform(self, samples, *, slot: int = 1,
@@ -994,8 +999,19 @@ class PlaceholderAFG3102:
         if slot not in USER_SLOTS:
             raise ValueError(f"USER slot must be one of {USER_SLOTS}")
         target = f"USER{slot}"
-        return [c for c in (1, 2)
-                if self._states[c].waveform == target]
+        holders = []
+        with self._lock:
+            for channel in (1, 2):
+                try:
+                    if self.read_waveform(channel) == target:
+                        holders.append(channel)
+                except AfgError as exc:
+                    # 与真实驱动同一契约：状态未知就中止
+                    raise AfgError(
+                        f"Could not read CH{channel}'s waveform, so its "
+                        f"use of USER{slot} is unknown; refusing to "
+                        f"overwrite that slot: {exc}") from exc
+        return holders
 
     def upload_waveform(self, samples, *, slot: int = 1,
                         verify: bool = True,

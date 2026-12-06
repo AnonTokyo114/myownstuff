@@ -461,10 +461,13 @@ class _WaveformPanel(QFrame):
         return widget.currentData() if isinstance(widget, QComboBox) else "hold"
 
     def _refresh_table_units(self) -> None:
-        """只改显示：从 recipe 重新格式化，物理值不变。"""
+        """只改显示：从 recipe 重新格式化，物理值不变。
+
+        **不能**标记草稿已修改 —— 切 µs→ms 不改变任何电压或时长，
+        已经成功的上传依然对应这份波形。
+        """
         self._recipe.display_time_unit = self.time_unit()
         self._sync_table_from_recipe()
-        self._mark_dirty()
 
     def _on_table_edited(self, *_args) -> None:
         self._sync_hold_end()
