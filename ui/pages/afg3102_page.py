@@ -217,6 +217,16 @@ class _ChannelPanel(QFrame):
             phase_deg=float(self.phase_spin.value()),
         )
 
+    def mark_output_unknown(self) -> None:
+        """输出状态无法确认时用它，**不要**沿用上一次的 ON/OFF。
+
+        失败路径里如果读不到状态却保留旧标签，界面会说 Output OFF 而
+        实际仍在输出。
+        """
+        self.output_label.setText("Output UNKNOWN")
+        self.output_label.setStyleSheet(
+            "color: #b4530a; font-weight: 700;")
+
     def show_state(self, state: ChannelState) -> None:
         """把**回读值**填回控件。"""
         index = self.waveform_box.findData(state.waveform)
@@ -1170,7 +1180,9 @@ class _WaveformPanel(QFrame):
         if self._samples is None:
             self.status.setText("Build or import a waveform first")
             return
-        self._owner.select_user_waveform(channel, slot, self)
+        self._owner.select_user_waveform(
+            channel, slot, self,
+            turn_on=bool(self.auto_output_box.isChecked()))
 
     def cancel(self) -> None:
         self._owner.cancel_operations()
@@ -1742,6 +1754,12 @@ class Afg3102Page(QWidget):
                         f"instrument reported: {'; '.join(errors)}")
                 return device.read_channel_state(channel), True, []
             except Exception as exc:                 # noqa: BLE001
+                if cancelled():
+                    # 会话已经变了：用户可能已经 Cancel 并手动开了输出。
+                    # 此时**不能**回滚 —— 那会把新操作的结果关掉。
+                    raise AfgError(
+                        f"{exc}   (the session was cancelled; this task did "
+                        f"not change the output state)") from exc
                 # 任何失败都尝试关断并**确认**，然后如实报告状态
                 off = _force_off(device, channel)
                 raise AfgError(
@@ -1766,8 +1784,15 @@ class Afg3102Page(QWidget):
 
         def failed(message: str) -> None:
             panel.set_busy(False)
-            # work() 的异常里已经带上**确认过**的输出状态（OFF / UNKNOWN），
-            # 这里不再自己断言 OFF —— 那会把实际仍开着的通道说成关的。
+            # work() 的异常正文里已经带上**确认过**的输出状态；但通道区
+            # 的主指示还是旧值（可能写着 Output OFF，而实际是 ON）。
+            # 这里再回读一次真实状态同步过去。
+            try:
+                self.panels[channel].show_state(
+                    device.read_channel_state(channel))
+            except Exception:                        # noqa: BLE001
+                # 读不到就明确标成未知，不能保留旧显示
+                self.panels[channel].mark_output_unknown()
             panel.status.setText(f"Apply failed: {message}")
             self._log(f"Apply USER{slot} to CH{channel} failed: {message}")
             self._finish_operation()
@@ -1778,7 +1803,13 @@ class Afg3102Page(QWidget):
         self._tasks.submit(work, on_done=done, on_failed=failed,
                            still_valid=lambda: True)
 
-    def select_user_waveform(self, channel: int, slot: int, panel) -> None:
+    def select_user_waveform(self, channel: int, slot: int, panel,
+                             turn_on: bool = False) -> None:
+        """模板 / 导入路径：只切换 USER 槽。
+
+        ``turn_on`` 与分段路径同一套保护 —— 选槽成功并且回读确认之后
+        才开输出；取消过就不再动它。
+        """
         device = self.device
         if device is None:
             panel.status.setText("Connect to the AFG first")
@@ -1786,19 +1817,55 @@ class Afg3102Page(QWidget):
         if self._busy:
             panel.status.setText("Busy, try again in a moment")
             return
+        session = self._session
+
+        def cancelled() -> bool:
+            return self._session != session
 
         def work():
-            device.select_user_waveform(channel, slot)
-            return device.read_channel_state(channel)
+            try:
+                device.select_user_waveform(channel, slot)
+                state = device.read_channel_state(channel)
+                if not turn_on:
+                    return state, False
+                if cancelled():
+                    raise AfgError(
+                        "Cancelled before the output was enabled; it stays "
+                        "OFF.")
+                device.set_output(channel, True)
+                if not device.read_output(channel):
+                    raise AfgError(
+                        f"CH{channel}: the output did not turn on. Turn it "
+                        f"on manually and check the instrument.")
+                errors = device.check_error()
+                if errors:
+                    raise AfgError(
+                        f"CH{channel}: the output turned on, but the "
+                        f"instrument reported: {'; '.join(errors)}")
+                return device.read_channel_state(channel), True
+            except Exception as exc:                 # noqa: BLE001
+                if cancelled():
+                    raise AfgError(
+                        f"{exc}   (the session was cancelled; this task did "
+                        f"not change the output state)") from exc
+                off = _force_off(device, channel)
+                raise AfgError(
+                    f"{exc}   ({_output_text(channel, off)})") from exc
 
-        def done(state) -> None:
+        def done(result) -> None:
+            state, turned_on = result
             self.panels[channel].show_state(state)
             panel.status.setText(
                 f"CH{channel} now outputs USER{slot}. Output is "
-                f"{'ON' if state.output_on else 'OFF'}.")
+                f"{'ON' if turned_on else 'OFF'}.")
             self._finish_operation()
 
         def failed(message: str) -> None:
+            try:
+                self.panels[channel].show_state(
+                    device.read_channel_state(channel))
+            except Exception:                        # noqa: BLE001
+                self.panels[channel].mark_output_unknown()
             panel.status.setText(f"Select USER{slot} failed: {message}")
             self._log(f"Select USER{slot} on CH{channel} failed: {message}")
             self._finish_operation()

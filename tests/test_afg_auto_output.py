@@ -302,3 +302,141 @@ class AutoOutputSafetyTests(unittest.TestCase):
                              "应用参数前必须先把输出关掉")
         finally:
             device.close()
+
+
+class AutoOutputConsistencyTests(unittest.TestCase):
+    """通道区显示、取消后的回滚、模板路径的自动 ON。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _app()
+
+    def make(self, device):
+        from ui.pages.afg3102_page import Afg3102Page
+        page = Afg3102Page()
+        page.selector._device = device
+        panel = page.waveform_panel
+        panel.template_box.setCurrentIndex(
+            panel.template_box.findData("custom"))
+        self.addCleanup(page.cleanup)
+        return page, panel
+
+    def wait(self, predicate, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def _prepared(self, device):
+        page, panel = self.make(device)
+        built = _waveform()
+        device.upload_calibrated(built, slot=1)
+        panel._recipe = built.recipe
+        panel._sync_table_from_recipe()
+        panel.mark_uploaded(device, 1, built)
+        return page, panel, built
+
+    # ------------------------------------------------------------------
+    def test_channel_panel_does_not_keep_showing_off_after_a_failed_rollback(
+            self):
+        """ON 后报错、回滚又失败：通道区必须显示 UNKNOWN，不能是 OFF。"""
+        class StuckOn(PlaceholderAFG3102):
+            def check_error(self):
+                if self.read_output(1):
+                    return ["simulated error after ON"]
+                return []
+
+            def set_output(self, channel, enabled):
+                if not enabled:
+                    return              # OFF 命令被接受但状态不变
+                super().set_output(channel, enabled)
+
+        device = StuckOn().connect()
+        try:
+            page, panel, built = self._prepared(device)
+            page.apply_built(1, 1, built, panel, turn_on=True)
+            self.wait(lambda: not page._busy)
+            self.assertTrue(device.read_output(1), "输出确实还开着")
+            label = page.panels[1].output_label.text()
+            # 回读成功时显示真实的 ON；回读失败才显示 UNKNOWN。
+            # 关键是不能停在旧的 OFF 上。
+            self.assertNotIn("Output OFF", label,
+                             f"通道区仍显示 {label!r}，实际是 ON")
+            self.assertIn("ON", label)
+            self.assertIn("UNKNOWN", panel.status.text())
+        finally:
+            device.close()
+
+    def test_cancelled_task_does_not_roll_back_a_newer_manual_output(self):
+        """Cancel 之后手动开的输出，不能被旧任务的回滚关掉。"""
+        holder = {}
+
+        class FailAfterCancel(PlaceholderAFG3102):
+            def apply_channel(self, channel, state):
+                holder["device"].set_output(channel, True)   # 手动开
+                holder["page"].cancel_operations()
+                raise AfgError("simulated failure after cancel")
+
+        device = FailAfterCancel().connect()
+        try:
+            page, panel, built = self._prepared(device)
+            holder["page"] = page
+            holder["device"] = device
+            page.apply_built(1, 1, built, panel, turn_on=True)
+            self.wait(lambda: not page._busy)
+            self.assertTrue(device.read_output(1),
+                            "旧任务的回滚把用户手动开的输出关掉了")
+        finally:
+            device.close()
+
+    def test_template_path_honours_the_checkbox(self):
+        """模板 / 导入路径也必须遵守同一个勾选项。"""
+        device = PlaceholderAFG3102().connect()
+        try:
+            page, panel = self.make(device)
+            panel.template_box.setCurrentIndex(
+                panel.template_box.findData("sine"))
+            panel.build_preview()
+            panel.upload()
+            self.wait(lambda: not page._busy)
+            panel._draft_dirty = False
+
+            panel.auto_output_box.setChecked(True)
+            panel.use_on_channel()
+            self.wait(lambda: not page._busy)
+            self.assertTrue(device.read_output(1),
+                            "模板路径勾选后应该开输出")
+
+            device.set_output(1, False)
+            panel.auto_output_box.setChecked(False)
+            panel.use_on_channel()
+            self.wait(lambda: not page._busy)
+            self.assertFalse(device.read_output(1),
+                             "模板路径不勾选时不该开输出")
+        finally:
+            device.close()
+
+    def test_template_path_cancel_keeps_the_output_off(self):
+        holder = {}
+
+        class CancelDuringSelect(PlaceholderAFG3102):
+            def select_user_waveform(self, channel, slot):
+                super().select_user_waveform(channel, slot)
+                holder["page"].cancel_operations()
+
+        device = CancelDuringSelect().connect()
+        try:
+            page, panel = self.make(device)
+            panel.template_box.setCurrentIndex(
+                panel.template_box.findData("sine"))
+            panel.build_preview()
+            holder["page"] = page
+            page.select_user_waveform(1, 1, panel, turn_on=True)
+            self.wait(lambda: not page._busy)
+            self.assertFalse(device.read_output(1),
+                             "取消后模板路径也不能开输出")
+        finally:
+            device.close()
