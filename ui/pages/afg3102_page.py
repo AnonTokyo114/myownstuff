@@ -1693,6 +1693,9 @@ class Afg3102Page(QWidget):
         offset = built.offset_v
 
         session = self._session
+        #: 失败时由后台线程填入真实状态，前台 failed() 只负责显示。
+        #: **不能**在 failed() 里做 VISA 查询 —— 那会阻塞主线程。
+        failure = {"state": None}
 
         def cancelled() -> bool:
             """Cancel / All OFF / 新操作都会让 _session 变化。"""
@@ -1757,11 +1760,20 @@ class Afg3102Page(QWidget):
                 if cancelled():
                     # 会话已经变了：用户可能已经 Cancel 并手动开了输出。
                     # 此时**不能**回滚 —— 那会把新操作的结果关掉。
+                    try:
+                        failure["state"] = device.read_channel_state(channel)
+                    except Exception:                # noqa: BLE001
+                        failure["state"] = None
                     raise AfgError(
                         f"{exc}   (the session was cancelled; this task did "
                         f"not change the output state)") from exc
-                # 任何失败都尝试关断并**确认**，然后如实报告状态
+                # 任何失败都尝试关断并**确认**，然后如实报告状态。
+                # 状态回读也在**后台线程**里做完，主线程不再阻塞。
                 off = _force_off(device, channel)
+                try:
+                    failure["state"] = device.read_channel_state(channel)
+                except Exception:                    # noqa: BLE001
+                    failure["state"] = None
                 raise AfgError(
                     f"{exc}   ({_output_text(channel, off)})") from exc
 
@@ -1784,14 +1796,11 @@ class Afg3102Page(QWidget):
 
         def failed(message: str) -> None:
             panel.set_busy(False)
-            # work() 的异常正文里已经带上**确认过**的输出状态；但通道区
-            # 的主指示还是旧值（可能写着 Output OFF，而实际是 ON）。
-            # 这里再回读一次真实状态同步过去。
-            try:
-                self.panels[channel].show_state(
-                    device.read_channel_state(channel))
-            except Exception:                        # noqa: BLE001
-                # 读不到就明确标成未知，不能保留旧显示
+            # 状态是在后台线程读好的，这里只负责显示 —— 主线程不做 VISA
+            state = failure["state"]
+            if state is not None:
+                self.panels[channel].show_state(state)
+            else:
                 self.panels[channel].mark_output_unknown()
             panel.status.setText(f"Apply failed: {message}")
             self._log(f"Apply USER{slot} to CH{channel} failed: {message}")
@@ -1818,6 +1827,8 @@ class Afg3102Page(QWidget):
             panel.status.setText("Busy, try again in a moment")
             return
         session = self._session
+        target = f"USER{slot}"
+        failure = {"state": None}
 
         def cancelled() -> bool:
             return self._session != session
@@ -1826,8 +1837,14 @@ class Afg3102Page(QWidget):
             try:
                 device.select_user_waveform(channel, slot)
                 state = device.read_channel_state(channel)
+                # 选槽是否真的生效，必须回读确认 —— 否则会在仪器仍在
+                # 输出别的波形时去开输出
+                if state.waveform != target:
+                    raise AfgError(
+                        f"CH{channel} reports {state.waveform!r} instead of "
+                        f"{target}; the output was left OFF.")
                 if not turn_on:
-                    return state, False
+                    return state
                 if cancelled():
                     raise AfgError(
                         "Cancelled before the output was enabled; it stays "
@@ -1842,29 +1859,38 @@ class Afg3102Page(QWidget):
                     raise AfgError(
                         f"CH{channel}: the output turned on, but the "
                         f"instrument reported: {'; '.join(errors)}")
-                return device.read_channel_state(channel), True
+                return device.read_channel_state(channel)
             except Exception as exc:                 # noqa: BLE001
                 if cancelled():
+                    try:
+                        failure["state"] = device.read_channel_state(channel)
+                    except Exception:                # noqa: BLE001
+                        failure["state"] = None
                     raise AfgError(
                         f"{exc}   (the session was cancelled; this task did "
                         f"not change the output state)") from exc
                 off = _force_off(device, channel)
+                try:
+                    failure["state"] = device.read_channel_state(channel)
+                except Exception:                    # noqa: BLE001
+                    failure["state"] = None
                 raise AfgError(
                     f"{exc}   ({_output_text(channel, off)})") from exc
 
-        def done(result) -> None:
-            state, turned_on = result
+        def done(state) -> None:
             self.panels[channel].show_state(state)
+            # 用**回读的** output_on，而不是"这次有没有开" —— 之前已经
+            # 开着时，取消勾选再 Use 会错误地显示 OFF。
             panel.status.setText(
-                f"CH{channel} now outputs USER{slot}. Output is "
-                f"{'ON' if turned_on else 'OFF'}.")
+                f"CH{channel} now outputs {state.waveform}. Output is "
+                f"{'ON' if state.output_on else 'OFF'}.")
             self._finish_operation()
 
         def failed(message: str) -> None:
-            try:
-                self.panels[channel].show_state(
-                    device.read_channel_state(channel))
-            except Exception:                        # noqa: BLE001
+            state = failure["state"]
+            if state is not None:
+                self.panels[channel].show_state(state)
+            else:
                 self.panels[channel].mark_output_unknown()
             panel.status.setText(f"Select USER{slot} failed: {message}")
             self._log(f"Select USER{slot} on CH{channel} failed: {message}")

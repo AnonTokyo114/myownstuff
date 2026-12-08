@@ -440,3 +440,103 @@ class AutoOutputConsistencyTests(unittest.TestCase):
                              "取消后模板路径也不能开输出")
         finally:
             device.close()
+
+
+class TemplateAutoOutputTests(unittest.TestCase):
+    """模板路径：选槽确认、回读状态提示、以及回调不在主线程查 VISA。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _app()
+
+    def make(self, device):
+        from ui.pages.afg3102_page import Afg3102Page
+        page = Afg3102Page()
+        page.selector._device = device
+        panel = page.waveform_panel
+        panel.template_box.setCurrentIndex(
+            panel.template_box.findData("sine"))
+        panel.build_preview()
+        self.addCleanup(page.cleanup)
+        return page, panel
+
+    def wait(self, predicate, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def _uploaded(self, device):
+        page, panel = self.make(device)
+        page.waveform_panel.upload()
+        self.wait(lambda: not page._busy)
+        return page, panel
+
+    # ------------------------------------------------------------------
+    def test_slot_selection_mismatch_blocks_enabling(self):
+        """请求 USER1，仪器回读 SIN —— 不能开输出。"""
+        class WrongSlot(PlaceholderAFG3102):
+            def select_user_waveform(self, channel, slot):
+                # 假装命令被接受，但实际仍是 SIN
+                self._states[channel].waveform = "SIN"
+
+        device = WrongSlot().connect()
+        try:
+            page, panel = self._uploaded(device)
+            panel.auto_output_box.setChecked(True)
+            panel.use_on_channel()
+            self.wait(lambda: not page._busy)
+            self.assertFalse(device.read_output(1),
+                             "回读波形不是目标槽时不能开输出")
+            self.assertIn("instead of USER1", panel.status.text())
+        finally:
+            device.close()
+
+    def test_already_on_report_is_based_on_readback_not_on_the_action(self):
+        """已开着时取消勾选再 Use，提示必须说 ON。"""
+        device = PlaceholderAFG3102().connect()
+        try:
+            page, panel = self._uploaded(device)
+            panel.auto_output_box.setChecked(True)
+            panel.use_on_channel()
+            self.wait(lambda: not page._busy)
+            self.assertTrue(device.read_output(1))
+
+            panel.auto_output_box.setChecked(False)
+            panel.use_on_channel()
+            self.wait(lambda: not page._busy)
+            self.assertTrue(device.read_output(1),
+                            "取消勾选不该关掉已经开着的输出")
+            self.assertIn("Output is ON", panel.status.text(),
+                          "提示应该根据回读状态，而不是本次是否开启")
+        finally:
+            device.close()
+
+    def test_failure_callbacks_do_not_query_visa_on_the_main_thread(self):
+        """失败回调里不能有主线程 VISA 调用 —— 会卡住界面。"""
+        import threading
+
+        class Spy(PlaceholderAFG3102):
+            threads: list[str] = []
+
+            def read_channel_state(self, channel):
+                type(self).threads.append(threading.current_thread().name)
+                return super().read_channel_state(channel)
+
+            def apply_channel(self, channel, state):
+                raise AfgError("simulated apply failure")
+
+        device = Spy().connect()
+        try:
+            page, panel = self._uploaded(device)
+            Spy.threads.clear()
+            page.apply_built(1, 1, _waveform(), panel, turn_on=True)
+            self.wait(lambda: not page._busy)
+            self.assertNotIn("MainThread", Spy.threads,
+                             "失败路径在主线程里调了 VISA 查询")
+            self.assertIn("Apply failed", panel.status.text())
+        finally:
+            device.close()
