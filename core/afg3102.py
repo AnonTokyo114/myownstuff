@@ -508,8 +508,16 @@ class AFG3102:
 
     # ---- 回读 --------------------------------------------------------
     def read_waveform(self, channel: int) -> str:
+        """Return a canonical waveform name, including legacy slot-1 replies.
+
+        An AFG3102 in the lab returns ``USER`` for slot 1. The SCPI spelling
+        is ``USER[1]``; keep the rest of the application on ``USER1`` so
+        read-modify-apply and slot-occupancy checks both work. Only this exact
+        alias is normalized: USER2..USER4 and unknown replies stay distinct.
+        """
         channel = _check_channel(channel)
-        return self._query(f"SOUR{channel}:FUNC?").upper()
+        shape = self._query(f"SOUR{channel}:FUNC?").strip().upper()
+        return "USER1" if shape == "USER" else shape
 
     def read_frequency(self, channel: int) -> float:
         channel = _check_channel(channel)
