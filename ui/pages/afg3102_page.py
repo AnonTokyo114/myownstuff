@@ -488,10 +488,20 @@ class _WaveformPanel(QFrame):
             buttons.addWidget(button)
         outer.addLayout(buttons)
 
+        target_row = QHBoxLayout()
         self.channel_box = QComboBox()
         self.channel_box.addItem("CH1", 1)
         self.channel_box.addItem("CH2", 2)
-        outer.addWidget(self.channel_box)
+        target_row.addWidget(self.channel_box)
+        self.auto_output_box = QCheckBox(
+            "Turn output ON after a successful apply")
+        self.auto_output_box.setToolTip(
+            "Only after the waveform, frequency, amplitude, offset and load "
+            "are all applied and read back. A failed apply leaves the "
+            "output off.")
+        target_row.addWidget(self.auto_output_box)
+        target_row.addStretch(1)
+        outer.addLayout(target_row)
 
         self.status = QLabel("No waveform loaded")
         self.status.setWordWrap(True)
@@ -1153,7 +1163,9 @@ class _WaveformPanel(QFrame):
                 self._mark_dirty()
                 self.status.setText(f"Cannot use this draft: {exc}")
                 return
-            self._owner.apply_built(channel, slot, built, self)
+            self._owner.apply_built(
+                channel, slot, built, self,
+                turn_on=bool(self.auto_output_box.isChecked()))
             return
         if self._samples is None:
             self.status.setText("Build or import a waveform first")
@@ -1224,7 +1236,7 @@ class _WaveformPanel(QFrame):
         self.cancel_btn.setEnabled(True)
         for widget in (self.template_box, self.points_spin, self.slot_box,
                        self.channel_box, self.unit_box, self.table,
-                       self._params):
+                       self._params, self.auto_output_box):
             widget.setEnabled(not busy)
 
 
@@ -1645,11 +1657,15 @@ class Afg3102Page(QWidget):
         self._tasks.submit(work, on_done=done, on_failed=failed,
                            still_valid=lambda: True)
 
-    def apply_built(self, channel: int, slot: int, built, panel) -> None:
+    def apply_built(self, channel: int, slot: int, built, panel,
+                    turn_on: bool = False) -> None:
         """把已上传的分段波形应用到通道，并回读核对。
 
         顺序：关输出并确认 → 选 USER → 写频率/幅度/偏置/负载 → 查错 →
-        回读。**不打开输出** —— 由用户单独点 Output ON。
+        回读 →（可选）开输出并确认。
+
+        ``turn_on`` 只在**整套参数都已经应用成功**之后才执行：任何一步
+        失败都会中止，输出保持关闭，并显示具体原因。默认关闭。
         """
         device = self.device
         if device is None:
@@ -1682,9 +1698,25 @@ class Afg3102Page(QWidget):
             errors = device.check_error()
             if errors:
                 raise AfgError("; ".join(errors))
-            return device.read_channel_state(channel)
+            # 到这里：波形、频率、幅度、偏置、负载都已写入并查过错误队列
+            if not turn_on:
+                return device.read_channel_state(channel), False
 
-        def done(actual) -> None:
+            device.set_output(channel, True)
+            if not device.read_output(channel):
+                raise AfgError(
+                    f"CH{channel}: the waveform settings WERE applied, but "
+                    f"the output did not turn on. Turn it on manually and "
+                    f"check the instrument.")
+            errors = device.check_error()
+            if errors:
+                raise AfgError(
+                    f"CH{channel}: the output turned on, but the instrument "
+                    f"reported: {'; '.join(errors)}")
+            return device.read_channel_state(channel), True
+
+        def done(result) -> None:
+            actual, turned_on = result
             panel.set_busy(False)
             self.panels[channel].show_state(actual)
             mismatches = _diff_state(
@@ -1701,12 +1733,14 @@ class Afg3102Page(QWidget):
                     f"CH{channel} applied USER{slot} · "
                     f"f={actual.frequency_hz:g} Hz · "
                     f"Vpp={actual.amplitude_vpp:g} V · "
-                    f"Offset={actual.offset_v:g} V · Output OFF")
+                    f"Offset={actual.offset_v:g} V · "
+                    f"Output {'ON' if turned_on else 'OFF'}")
             self._finish_operation()
 
         def failed(message: str) -> None:
             panel.set_busy(False)
-            panel.status.setText(f"Apply failed: {message}")
+            panel.status.setText(
+                f"Apply failed: {message}   (CH{channel} output is OFF)")
             self._log(f"Apply USER{slot} to CH{channel} failed: {message}")
             self._finish_operation()
 
