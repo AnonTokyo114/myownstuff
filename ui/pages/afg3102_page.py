@@ -1680,50 +1680,77 @@ class Afg3102Page(QWidget):
         amplitude = built.vpp_v
         offset = built.offset_v
 
-        def work():
-            device.set_output(channel, False)
-            if device.read_output(channel):
-                raise AfgError(f"CH{channel} did not turn off; refusing to "
-                               f"change its waveform.")
-            device.select_user_waveform(channel, slot)
-            state = device.read_channel_state(channel)
-            state.frequency_hz = frequency
-            state.amplitude_vpp = amplitude
-            state.offset_v = offset
-            state.load_ohm = load_ohm
-            # 段内相位已经编码在数组里；通道级相位必须归零，否则上一
-            # 次留下的通道相位会再把整份数组平移一次。
-            state.phase_deg = 0.0
-            device.apply_channel(channel, state)
-            errors = device.check_error()
-            if errors:
-                raise AfgError("; ".join(errors))
-            # 到这里：波形、频率、幅度、偏置、负载都已写入并查过错误队列
-            if not turn_on:
-                return device.read_channel_state(channel), False
+        session = self._session
 
-            device.set_output(channel, True)
-            if not device.read_output(channel):
+        def cancelled() -> bool:
+            """Cancel / All OFF / 新操作都会让 _session 变化。"""
+            return self._session != session
+
+        def work():
+            try:
+                device.set_output(channel, False)
+                if device.read_output(channel):
+                    raise AfgError(
+                        f"CH{channel} did not turn off; refusing to change "
+                        f"its waveform.")
+                if cancelled():
+                    raise AfgError("Cancelled before any parameter was "
+                                   "written.")
+                device.select_user_waveform(channel, slot)
+                state = device.read_channel_state(channel)
+                state.frequency_hz = frequency
+                state.amplitude_vpp = amplitude
+                state.offset_v = offset
+                state.load_ohm = load_ohm
+                # 段内相位已经编码在数组里；通道级相位必须归零
+                state.phase_deg = 0.0
+                device.apply_channel(channel, state)
+                errors = device.check_error()
+                if errors:
+                    raise AfgError("; ".join(errors))
+                actual = device.read_channel_state(channel)
+                requested = ChannelState(
+                    channel=channel, waveform=f"USER{slot}",
+                    frequency_hz=frequency, amplitude_vpp=amplitude,
+                    offset_v=offset, load_ohm=load_ohm)
+                mismatches = _diff_state(requested, actual)
+                if not turn_on:
+                    return actual, False, mismatches
+
+                # ---- 只有到这里才考虑开输出 ----
+                if mismatches:
+                    raise AfgError(
+                        f"CH{channel}: the instrument reports different "
+                        f"values ({'; '.join(mismatches)}); the output was "
+                        f"left OFF.")
+                # 取消之后绝不能再打开输出 —— Cancel / All OFF 的意图
+                # 优先于这个后台任务
+                if cancelled():
+                    raise AfgError(
+                        "Cancelled before the output was enabled; it stays "
+                        "OFF.")
+                device.set_output(channel, True)
+                if not device.read_output(channel):
+                    raise AfgError(
+                        f"CH{channel}: the waveform settings WERE applied, "
+                        f"but the output did not turn on. Turn it on "
+                        f"manually and check the instrument.")
+                errors = device.check_error()
+                if errors:
+                    raise AfgError(
+                        f"CH{channel}: the output turned on, but the "
+                        f"instrument reported: {'; '.join(errors)}")
+                return device.read_channel_state(channel), True, []
+            except Exception as exc:                 # noqa: BLE001
+                # 任何失败都尝试关断并**确认**，然后如实报告状态
+                off = _force_off(device, channel)
                 raise AfgError(
-                    f"CH{channel}: the waveform settings WERE applied, but "
-                    f"the output did not turn on. Turn it on manually and "
-                    f"check the instrument.")
-            errors = device.check_error()
-            if errors:
-                raise AfgError(
-                    f"CH{channel}: the output turned on, but the instrument "
-                    f"reported: {'; '.join(errors)}")
-            return device.read_channel_state(channel), True
+                    f"{exc}   ({_output_text(channel, off)})") from exc
 
         def done(result) -> None:
-            actual, turned_on = result
+            actual, turned_on, mismatches = result
             panel.set_busy(False)
             self.panels[channel].show_state(actual)
-            mismatches = _diff_state(
-                ChannelState(channel=channel, waveform=f"USER{slot}",
-                             frequency_hz=frequency,
-                             amplitude_vpp=amplitude, offset_v=offset,
-                             load_ohm=load_ohm), actual)
             if mismatches:
                 panel.status.setText(
                     "Applied, but the instrument reports different values: "
@@ -1739,8 +1766,9 @@ class Afg3102Page(QWidget):
 
         def failed(message: str) -> None:
             panel.set_busy(False)
-            panel.status.setText(
-                f"Apply failed: {message}   (CH{channel} output is OFF)")
+            # work() 的异常里已经带上**确认过**的输出状态（OFF / UNKNOWN），
+            # 这里不再自己断言 OFF —— 那会把实际仍开着的通道说成关的。
+            panel.status.setText(f"Apply failed: {message}")
             self._log(f"Apply USER{slot} to CH{channel} failed: {message}")
             self._finish_operation()
 
@@ -1881,6 +1909,26 @@ class Afg3102Page(QWidget):
 
 
 # ----------------------------------------------------------------------
+def _force_off(device, channel: int) -> bool | None:
+    """尝试关断并回读确认。
+
+    返回 True = 已确认 OFF；False = 仍然 ON；None = 无法确认。
+    """
+    try:
+        device.set_output(channel, False)
+        return not device.read_output(channel)
+    except Exception:                                # noqa: BLE001
+        return None
+
+
+def _output_text(channel: int, off: bool | None) -> str:
+    if off is True:
+        return f"CH{channel} output is OFF"
+    if off is False:
+        return f"CH{channel} output is UNKNOWN (it did not confirm OFF)"
+    return f"CH{channel} output state is UNKNOWN"
+
+
 def _diff_state(requested: ChannelState, actual: ChannelState) -> list[str]:
     """比较请求值和回读值；返回不一致的项（人类可读）。"""
     out: list[str] = []

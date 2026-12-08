@@ -180,5 +180,125 @@ class AutoOutputTests(unittest.TestCase):
             device.close()
 
 
-if __name__ == "__main__":
-    unittest.main()
+class AutoOutputSafetyTests(unittest.TestCase):
+    """三个 P1：取消、回读不一致、失败时的状态报告。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _app()
+
+    def make(self, device):
+        from ui.pages.afg3102_page import Afg3102Page
+        page = Afg3102Page()
+        page.selector._device = device
+        panel = page.waveform_panel
+        panel.template_box.setCurrentIndex(
+            panel.template_box.findData("custom"))
+        self.addCleanup(page.cleanup)
+        return page, panel
+
+    def wait(self, predicate, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def _prepared(self, device):
+        page, panel = self.make(device)
+        built = _waveform()
+        device.upload_calibrated(built, slot=1)
+        panel._recipe = built.recipe
+        panel._sync_table_from_recipe()
+        panel.mark_uploaded(device, 1, built)
+        return page, panel, built
+
+    # ------------------------------------------------------------------
+    def test_cancel_before_enable_keeps_the_output_off(self):
+        """Cancel 的意图优先于后台任务：它不能再打开输出。"""
+        page_ref = {}
+
+        class CancelDuringApply(PlaceholderAFG3102):
+            def apply_channel(self, channel, state):
+                super().apply_channel(channel, state)
+                # 参数写完之后、开输出之前，用户点了 Cancel
+                page_ref["page"].cancel_operations()
+
+        device = CancelDuringApply().connect()
+        try:
+            page, panel, built = self._prepared(device)
+            page_ref["page"] = page
+            page.apply_built(1, 1, built, panel, turn_on=True)
+            self.wait(lambda: not page._busy)
+            self.assertFalse(device.read_output(1),
+                             "Cancel 之后旧任务不能再打开输出")
+            self.assertIn("Cancelled", panel.status.text())
+        finally:
+            device.close()
+
+    def test_readback_mismatch_blocks_enabling(self):
+        """仪器回读与请求不符时不能开输出。"""
+        class Stuck(PlaceholderAFG3102):
+            def read_channel_state(self, channel):
+                state = super().read_channel_state(channel)
+                if state.waveform == "USER1":
+                    # 明确不等于任何请求值（_waveform() 的列表是 1 kHz）
+                    state.frequency_hz = 12345.0
+                return state
+
+        device = Stuck().connect()
+        try:
+            page, panel, built = self._prepared(device)
+            page.apply_built(1, 1, built, panel, turn_on=True)
+            self.wait(lambda: not page._busy)
+            self.assertFalse(device.read_output(1),
+                             "回读不一致时输出必须保持关闭")
+            self.assertIn("different values", panel.status.text())
+            self.assertIn("frequency", panel.status.text())
+            self.assertIn("left OFF", panel.status.text())
+        finally:
+            device.close()
+
+    def test_failure_reports_unknown_when_off_cannot_be_confirmed(self):
+        """关断也确认不了时，不能说成 OFF。"""
+        class StuckOn(PlaceholderAFG3102):
+            fail_apply = True
+            ignore_off = True
+
+            def apply_channel(self, channel, state):
+                if self.fail_apply:
+                    raise AfgError("simulated apply failure")
+                return super().apply_channel(channel, state)
+
+            def set_output(self, channel, enabled):
+                if not enabled and self.ignore_off:
+                    return                    # OFF 命令被接受但状态不变
+                super().set_output(channel, enabled)
+
+        device = StuckOn().connect()
+        try:
+            page, panel, built = self._prepared(device)
+            device._states[1].output_on = True
+            page.apply_built(1, 1, built, panel, turn_on=True)
+            self.wait(lambda: not page._busy)
+            text = panel.status.text()
+            self.assertIn("Apply failed", text)
+            self.assertNotIn("output is OFF", text,
+                             "无法确认关断时不能报告 OFF")
+            self.assertIn("UNKNOWN", text)
+        finally:
+            device.close()
+
+    def test_output_already_on_before_apply_is_turned_off_first(self):
+        device = PlaceholderAFG3102().connect()
+        try:
+            device.set_output(1, True)
+            page, panel, built = self._prepared(device)
+            page.apply_built(1, 1, built, panel, turn_on=False)
+            self.wait(lambda: not page._busy)
+            self.assertFalse(device.read_output(1),
+                             "应用参数前必须先把输出关掉")
+        finally:
+            device.close()
