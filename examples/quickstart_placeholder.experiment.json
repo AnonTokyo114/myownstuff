@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "experiment_type": "wetlab_laser_power_vs_voltage",
+  "title": "Software-only quickstart (Placeholder devices)",
+  "mode": "placeholder",
+  "instruments": {},
+  "parameters": {
+    "sweep": {
+      "start_v": 0.0,
+      "stop_v": 1.0,
+      "step_v": 0.5,
+      "final_voltage_v": 0.0
+    },
+    "settling": {
+      "minimum_wait_s": 0.0,
+      "window_readings": 5,
+      "relative_std_tolerance": 0.5,
+      "absolute_std_tolerance_w": 0.001,
+      "relative_drift_tolerance": 0.5,
+      "absolute_drift_tolerance_w": 0.001,
+      "consecutive_stable_windows": 1,
+      "timeout_s": 30.0
+    },
+    "acquisition": {
+      "valid_readings_per_point": 10,
+      "read_interval_s": 0.1,
+      "monitor_stability_during_acquisition": true
+    }
+  },
+  "results": {
+    "directory": null
+  }
+}

@@ -1,5 +1,7 @@
 # Personal Research GUI and Calculators
 
+[中文](README.md) | [English](README.en.md)
+
 个人科研工具箱。**PySide6** 桌面程序，独立于 `myapp`，两者互不影响。
 
 **界面全英文**；源码注释保留中文（便于维护）。

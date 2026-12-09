@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "kind": "afg3102_piecewise",
+  "points": 1000,
+  "display_time_unit": "us",
+  "segments": [
+    {
+      "mode": "hold",
+      "duration_s": 0.0001,
+      "level_v": 0.0
+    },
+    {
+      "mode": "sine",
+      "duration_s": 0.0002,
+      "low_v": 0.0,
+      "high_v": 1.0,
+      "cycles": 2,
+      "phase_deg": -90.0
+    },
+    {
+      "mode": "hold",
+      "duration_s": 0.0007,
+      "level_v": 0.0
+    }
+  ]
+}
