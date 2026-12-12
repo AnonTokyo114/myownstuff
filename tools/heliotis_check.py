@@ -1,0 +1,396 @@
+"""Heliotis C4 stage-0 environment check.
+
+Run this **on the lab computer, before changing anything**. It records the
+interpreter, the vendor packages, the GenTL producer path, the discovered
+camera identities and, optionally, one minimal acquisition. Nothing is written
+into the repository and nothing is modified.
+
+    python tools/heliotis_check.py
+    python tools/heliotis_check.py --json heliotis-baseline.json
+    python tools/heliotis_check.py --acquire --json heliotis-baseline.json
+    python tools/heliotis_check.py --dump-nodes nodes.txt
+
+Every check is independent: a missing SDK or producer still produces a report
+describing what is present, so this is useful on both the lab machine and a
+development machine.
+
+The reason this exists: the handoff report warns that "Python 3.14 working for
+PM100D does not establish GenICam wheel or vendor producer compatibility". The
+interpreter and the producer are the two things that decide whether the camera
+window can run in-process or has to be a separate process, and that decision is
+expensive to reverse.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import subprocess
+import sys
+import traceback
+from pathlib import Path
+
+#: The environment variable the driver reads its producer path from.
+CTI_ENV_VAR = "DIAPHUS_GENTL64_FILE"
+
+#: Packages worth recording. Missing ones are reported, not fatal.
+PACKAGES = ("harvesters", "genicam", "numpy", "packaging",
+            "pyqtgraph", "tifffile", "PySide6")
+
+#: Vendor identity strings, so a machine with a different CTI is noticed.
+EXPECTED_DEVICE_NAME = "DiaphusTL_DEV_192.168.2.78"
+
+
+def _section(title: str) -> None:
+    print(f"\n=== {title} " + "=" * max(0, 60 - len(title)))
+
+
+def _ok(label: str, value) -> None:
+    print(f"  [ok]   {label}: {value}")
+
+
+def _warn(label: str, value) -> None:
+    print(f"  [warn] {label}: {value}")
+
+
+def _miss(label: str, value) -> None:
+    print(f"  [--]   {label}: {value}")
+
+
+# ----------------------------------------------------------------------
+def python_environment() -> dict:
+    _section("Interpreter")
+    info = {
+        "executable": sys.executable,
+        "version": sys.version.split()[0],
+        "implementation": platform.python_implementation(),
+        "architecture": platform.machine(),
+        "platform": platform.platform(),
+        "bitness": 64 if sys.maxsize > 2**32 else 32,
+        "frozen": bool(getattr(sys, "frozen", False)),
+    }
+    for key, value in info.items():
+        _ok(key, value)
+
+    # A 32-bit interpreter cannot load a 64-bit producer, and vice versa. This
+    # is a common and confusing failure, so state it explicitly.
+    if info["bitness"] != 64:
+        _warn("bitness", "not 64-bit — most vendor producers are 64-bit only")
+    return info
+
+
+def installed_packages() -> dict:
+    _section("Packages")
+    recorded = {}
+    for name in PACKAGES:
+        try:
+            module = __import__(name)
+        except Exception as exc:                     # noqa: BLE001
+            _miss(name, f"{type(exc).__name__}: {exc}")
+            recorded[name] = None
+            continue
+        version = getattr(module, "__version__", None)
+        location = getattr(module, "__file__", None)
+        recorded[name] = {"version": version, "location": location}
+        if name in ("harvesters", "genicam"):
+            _ok(name, version)
+        else:
+            _ok(name, version)
+    if recorded.get("harvesters") is None:
+        _warn("summary", "Harvesters missing — the camera backend cannot "
+                         "connect on this machine")
+    return recorded
+
+
+def pip_freeze() -> list[str]:
+    """The full environment, for diffing between machines."""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "pip", "freeze"],
+            capture_output=True, text=True, timeout=120,
+        )
+    except Exception:                                # noqa: BLE001
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def producer_path() -> dict:
+    _section("GenTL producer")
+    raw = os.environ.get(CTI_ENV_VAR)
+    info = {"variable": CTI_ENV_VAR, "raw": raw, "exists": False,
+            "resolved": None, "size": None, "loadable": None}
+    if not raw:
+        _miss(CTI_ENV_VAR, "not set — the driver raises EnvironmentError")
+        return info
+    _ok(CTI_ENV_VAR, raw)
+    path = Path(raw)
+    if not path.exists():
+        _miss("exists", f"no such file: {raw}")
+        return info
+    info["exists"] = True
+    info["resolved"] = str(path.resolve())
+    info["size"] = path.stat().st_size
+    _ok("resolved", info["resolved"])
+    _ok("size", f"{info['size']:,} bytes")
+
+    # Actually try to load it. On Windows a missing DLL dependency surfaces
+    # here rather than at connect time.
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.WinDLL(str(path))
+            info["loadable"] = True
+            _ok("loadable", "ctypes loaded the producer")
+        except Exception as exc:                     # noqa: BLE001
+            info["loadable"] = False
+            _miss("loadable", f"{type(exc).__name__}: {exc}")
+            _warn("hint", "a missing native dependency or a wrong "
+                          "architecture produces this")
+    else:
+        _ok("loadable", "skipped (not Windows)")
+    return info
+
+
+def discovery(ip_address: str) -> dict:
+    """Open the producer and list devices. Does not create a camera."""
+    _section("Discovery")
+    info = {"available": False, "devices": [], "error": None}
+    try:
+        from harvesters.core import Harvester        # noqa: PLC0415
+    except Exception as exc:                         # noqa: BLE001
+        _miss("harvesters", f"{type(exc).__name__}: {exc}")
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return info
+
+    cti = os.environ.get(CTI_ENV_VAR)
+    if not cti:
+        _miss("producer", f"{CTI_ENV_VAR} is not set")
+        info["error"] = "producer path not set"
+        return info
+
+    harvester = None
+    try:
+        harvester = Harvester()
+        harvester.add_file(cti)
+        harvester.update()
+        info["available"] = True
+    except Exception as exc:                         # noqa: BLE001
+        _miss("update", f"{type(exc).__name__}: {exc}")
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return info
+
+    devices = []
+    for index, entry in enumerate(harvester.device_info_list):
+        identity = getattr(entry, "id_", "")
+        record = {
+            "index": index,
+            "id": identity,
+            "vendor": getattr(entry, "vendor", None),
+            "model": getattr(entry, "model", None),
+            "serial": getattr(entry, "serial_number", None),
+            "version": getattr(entry, "version", None),
+            "tl_type": getattr(entry, "tl_type", None),
+        }
+        devices.append(record)
+        _ok(f"device {index}", identity)
+    if not devices:
+        _warn("devices", "the producer reported none")
+    info["devices"] = devices
+
+    match = [d["index"] for d in devices if ip_address in (d["id"] or "")]
+    if match:
+        _ok("matching", f"device {match[0]} matches {ip_address}")
+    elif devices:
+        _warn("matching", f"no device matches {ip_address}; the driver would "
+                          f"refuse to connect")
+    info["matching_index"] = match[0] if match else None
+    return info
+
+
+def node_dump(ip_address: str, destination: Path) -> dict:
+    """Write the node map to a text file.
+
+    Useful for confirming the firmware exposes the registers the strategies
+    write. Creating a camera is required, so this is opt-in.
+    """
+    _section("Node map")
+    info = {"written": None, "count": 0, "error": None}
+    try:
+        from harvesters.core import Harvester        # noqa: PLC0415
+        harvester = Harvester()
+        harvester.add_file(os.environ[CTI_ENV_VAR])
+        harvester.update()
+        index = 0
+        for candidate, entry in enumerate(harvester.device_info_list):
+            if ip_address in (getattr(entry, "id_", "") or ""):
+                index = candidate
+                break
+        camera = harvester.create(index)
+    except Exception as exc:                         # noqa: BLE001
+        _miss("create", f"{type(exc).__name__}: {exc}")
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return info
+
+    try:
+        node_map = camera.remote_device.node_map
+        names = []
+        for name in dir(node_map):
+            if name.startswith("_"):
+                continue
+            try:
+                value = getattr(node_map, name).value
+            except Exception:                        # noqa: BLE001
+                continue
+            names.append(f"{name} = {value!r}")
+        destination.write_text("\n".join(names) + "\n", encoding="utf-8")
+        info["written"] = str(destination)
+        info["count"] = len(names)
+        _ok("written", f"{len(names)} readable nodes -> {destination}")
+    finally:
+        try:
+            camera.destroy()
+        except Exception:                            # noqa: BLE001
+            pass
+    return info
+
+
+def minimal_acquisition(ip_address: str) -> dict:
+    """One burst through the real backend, to prove the numbers line up."""
+    _section("Minimal acquisition")
+    info = {"ok": False, "error": None, "packet": None}
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    try:
+        from core.heliotis import CameraSession, IntensityConfig
+    except Exception as exc:                         # noqa: BLE001
+        _miss("backend", f"{type(exc).__name__}: {exc}")
+        info["error"] = str(exc)
+        return info
+
+    config = IntensityConfig(ip_address=ip_address)
+    session = CameraSession(connect_retries=1)
+    try:
+        session.connect(config)
+        _ok("connect", session.status()["state"])
+        packet = session.acquire_once()
+        _ok("packet", packet.summary())
+        info["packet"] = {
+            "mode": packet.mode,
+            "shape": list(packet.shape),
+            "burst_id": packet.burst_id,
+            "session_revision": packet.session_revision,
+            "dtype": str(packet.image.dtype),
+            "min": float(packet.image.min()),
+            "max": float(packet.image.max()),
+            "host_time_s": packet.host_time_s,
+            "notes": list(packet.notes),
+        }
+        info["ok"] = True
+
+        nodes = session._camera.remote_device.node_map
+        for name in ("DeviceTemperature", "SensorPixelWidth",
+                     "AcquisitionBurstFrameCount"):
+            try:
+                _ok(name, getattr(nodes, name).value)
+            except Exception:                        # noqa: BLE001
+                _miss(name, "not readable")
+    except Exception as exc:                         # noqa: BLE001
+        _miss("acquisition", f"{type(exc).__name__}: {exc}")
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        traceback.print_exc()
+    finally:
+        try:
+            session.close()
+        except Exception:                            # noqa: BLE001
+            pass
+    return info
+
+
+def warnings_summary(report: dict) -> list[str]:
+    """The things that would stop the camera window from working."""
+    problems = []
+    if report["python"]["bitness"] != 64:
+        problems.append("interpreter is not 64-bit")
+    if report["packages"].get("harvesters") is None:
+        problems.append("harvesters is not installed")
+    if not report["producer"]["exists"]:
+        problems.append(f"{CTI_ENV_VAR} is unset or missing")
+    elif report["producer"].get("loadable") is False:
+        problems.append("the GenTL producer failed to load")
+    discovery_info = report["discovery"]
+    if discovery_info["error"]:
+        problems.append(f"discovery failed: {discovery_info['error']}")
+    elif not discovery_info["devices"]:
+        problems.append("the producer reported no devices")
+    elif discovery_info.get("matching_index") is None:
+        problems.append("no discovered device matches the configured address")
+    if report.get("acquisition") and not report["acquisition"]["ok"]:
+        problems.append("the minimal acquisition failed")
+    return problems
+
+
+# ----------------------------------------------------------------------
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Record the Heliotis C4 working environment.")
+    parser.add_argument("--ip", default=EXPECTED_DEVICE_NAME,
+                        help="camera identity or IP to look for "
+                             f"(default: {EXPECTED_DEVICE_NAME})")
+    parser.add_argument("--json", default=None,
+                        help="write the full report as JSON")
+    parser.add_argument("--dump-nodes", default=None, metavar="FILE",
+                        help="write the camera node map to FILE (opens the "
+                             "camera)")
+    parser.add_argument("--acquire", action="store_true",
+                        help="run one minimal burst through core.heliotis")
+    parser.add_argument("--freeze", action="store_true",
+                        help="include `pip freeze` output (can be long)")
+    args = parser.parse_args(argv)
+
+    print("Heliotis C4 stage-0 check")
+    print("Nothing is modified; run this before changing any package.")
+
+    report = {
+        "generated_at": __import__("datetime").datetime.now().isoformat(
+            timespec="seconds"),
+        "command": " ".join(sys.argv),
+        "python": python_environment(),
+        "packages": installed_packages(),
+        "producer": producer_path(),
+        "discovery": discovery(args.ip),
+    }
+
+    if args.dump_nodes:
+        report["nodes"] = node_dump(args.ip, Path(args.dump_nodes))
+
+    if args.acquire:
+        report["acquisition"] = minimal_acquisition(args.ip)
+
+    if args.freeze:
+        report["pip_freeze"] = pip_freeze()
+
+    problems = warnings_summary(report)
+    _section("Summary")
+    if problems:
+        for problem in problems:
+            print(f"  [{len(problems)}] {problem}")
+        print("\n  The camera window cannot run on this machine until these "
+              "are resolved.")
+    else:
+        print("  No blocking problems found. Record this report and keep it "
+              "with the working configuration.")
+
+    if args.json:
+        Path(args.json).write_text(
+            json.dumps(report, indent=2, default=str) + "\n",
+            encoding="utf-8")
+        print(f"\n  Report written to {args.json}")
+
+    print("\n  Next: keep this report next to the working camera profile, and "
+          "compare it after any upgrade.")
+    return 0 if not problems else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

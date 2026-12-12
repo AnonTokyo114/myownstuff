@@ -96,6 +96,72 @@ tdead2   = 帧时长 − texp1 − texp2 − tdead1
 
 频率 305–135000 Hz，曝光 1–327866 µs（静态），但**动态上限**由频率决定。
 
+## Stage 0：在实验室电脑上跑一次检查
+
+**在改动任何包之前做这一步。** 报告里最贵的一句话是：
+
+> Python 3.14 working for PM100D does not establish GenICam wheel or vendor producer compatibility.
+
+解释器和 producer 这两件事决定相机窗口能不能**在同一个进程里**跑，还是必须拆成独立解释器 + IPC。这个决定做错，返工量很大。
+
+```bat
+python tools\heliotis_check.py
+python tools\heliotis_check.py --json heliotis-baseline.json
+python tools\heliotis_check.py --acquire --json heliotis-baseline.json
+python tools\heliotis_check.py --dump-nodes nodes.txt
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `--json FILE` | 把完整报告写成 JSON，留作基线 |
+| `--acquire` | 通过 `core.heliotis` 采一次 burst（会打开相机） |
+| `--dump-nodes FILE` | 把节点图导出（会打开相机），确认固件有这些寄存器 |
+| `--freeze` | 附上 `pip freeze` 全文，方便机器之间对比 |
+
+**它不改任何东西** —— 不写仓库、不动环境变量、不装包。
+
+### 输出示例（这是一台没有 SDK 的机器）
+
+```
+=== Interpreter =================================================
+  [ok]   version: 3.12.5
+  [ok]   bitness: 64
+=== Packages ====================================================
+  [--]   harvesters: ModuleNotFoundError: No module named 'harvesters'
+  [ok]   numpy: 2.5.4
+=== GenTL producer ==============================================
+  [--]   DIAPHUS_GENTL64_FILE: not set — the driver raises EnvironmentError
+=== Summary =====================================================
+  [3] harvesters is not installed
+  [3] DIAPHUS_GENTL64_FILE is unset or missing
+  [3] discovery failed: ModuleNotFoundError: No module named 'harvesters'
+```
+
+退出码：**0 = 没有阻塞项，1 = 有**。CI 或批处理可以直接用。
+
+### 它替你检查什么
+
+- **解释器位数** —— 32 位解释器装不了 64 位 producer，这个失败信息很难懂，所以脚本直接标出来
+- **`harvesters` / `genicam` 的版本**
+- **`DIAPHUS_GENTL64_FILE`** 是否设置、文件是否存在、**Windows 上能否 `ctypes` 加载**（缺原生 DLL 会在这里暴露，而不是等到 connect）
+- **发现到的每台相机的身份**，以及是否有一台匹配配置的地址
+- `--acquire` 时：一次真实 burst 的形状、dtype、数值范围、温度、`SensorPixelWidth`
+- `--dump-nodes` 时：固件实际暴露了哪些可读节点
+
+### 做完之后
+
+1. 保存 `heliotis-baseline.json`（和一份 `pip freeze`）
+2. 保留旧应用的一套可工作配置和几份原始采集
+3. 再决定：**同一个解释器**，还是**相机独立解释器 + 启动器支持**
+
+如果第 3 步选"独立解释器"，`devicegui/base.py` 的启动器要支持指定可执行文件；现在的 hub 用的是自己的 `sys.executable`。
+
+### 接真机时先验证
+
+- `acquire_once()` 返回的 `image.shape` 与 `(Height, Width)` 一致（现在会检查，不一致就报错）。
+- I/Q 的排列顺序、前导帧处理 —— 这些只有真实 payload 能确认。
+- 连续 10 次 connect/acquire/stop/close，两种模式各一轮。
+
 ## 接下来要做的
 
 | Stage | 内容 | 前置 |
@@ -104,18 +170,6 @@ tdead2   = 帧时长 − texp1 − texp2 − tdead1
 | 2 | Camera 窗口：连接 UI、模拟器、intensity 预览 | Stage 0 的版本信息 |
 | 3 | lock-in：I/Q 包、振幅、burst 保存 | 真实 payload 布局 |
 | 4 | ROI 曲线、参考/LED 控制、offset 校准、导出 | — |
-
-### Stage 0 要先确认的事
-
-- **哪个解释器已经能打开这台相机**。Python 3.14 跑得动 PM100D，不代表 GenICam wheel 和厂商 producer 也兼容。**先别升级**。
-- `DIAPHUS_GENTL64_FILE` 指向的 `.cti` 能加载，且原生依赖齐全。
-- 保留旧应用的一套可工作配置和几份原始采集，用来对比。
-
-### 接真机时先验证
-
-- `acquire_once()` 返回的 `image.shape` 与 `(Height, Width)` 一致（现在会检查，不一致就报错）。
-- I/Q 的排列顺序、前导帧处理 —— 这些只有真实 payload 能确认。
-- 连续 10 次 connect/acquire/stop/close，两种模式各一轮。
 
 ## 明确没做的
 
