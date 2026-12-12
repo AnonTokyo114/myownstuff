@@ -436,7 +436,9 @@ Then implement the real driver's documented handshake, commands, units,
 timeouts and cleanup, with transaction locks where commands/replies must remain
 paired. Test both successful and failed replies, cancellation/reconnection and
 resource release. Use a fake transport before connecting the instrument. The
-longer [device guide](docs/ADDING_A_DEVICE.md) is currently in Chinese.
+longer [device guide](docs/ADDING_A_DEVICE.en.md) walks through the same route
+with the driver, page, entry point, registrations, tests and a checklist. A
+Chinese version is at [docs/ADDING_A_DEVICE.md](docs/ADDING_A_DEVICE.md).
 
 ### Configure an experiment versus implement a new type
 
@@ -463,9 +465,10 @@ For a different sequence or set of instruments, the current extension route is:
 The existing complete implementation spans
 `core/experiments/wetlab_laser.py`, `core/experiments/laser_power_curve.py`,
 `ui/experiments/laser_power_window.py`, and `tests/test_experiments.py`.
-The [experiment guide](experiments/README.md) (Chinese) describes the shared
-configuration and results; its developer appendix omits the current window
-dispatch step, which is included above.
+The [experiment guide](docs/ADDING_AN_EXPERIMENT.md) (English) covers the file
+format, parameter validation, the results layout and how to add a new
+experiment type. [experiments/README.md](experiments/README.md) is the Chinese
+operational guide.
 
 ## Run tests
 

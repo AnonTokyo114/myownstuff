@@ -46,6 +46,8 @@ PAGES = [
     ("matrix", "Matrix Calculator", "▦",
      "ui.pages.matrix_page:MatrixCalculatorPage"),
     ("plotter", "Plotter", "📈", "ui.pages.plotter_page:PlotterPage"),
+    ("calculators", "Other Calculators", "🧮",
+     "ui.pages.calculators_hub_page:CalculatorsHubPage"),
     # 设备不再是内嵌子页：这里只是分类入口，点 Launch 会启动独立的设备 GUI
     ("device", "Device Interface", "⚙",
      "ui.pages.device_hub_page:DeviceHubPage"),
