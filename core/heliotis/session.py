@@ -43,8 +43,14 @@ class SessionState(str, Enum):
     ERROR = "error"
 
 
-def _load_harvester_class():
-    """Import the vendor binding, or explain why it is unavailable."""
+def _default_harvester_factory():
+    """Build a **Harvester instance**, or explain why it is unavailable.
+
+    This returns the instance, not the class. Returning ``Harvester`` itself
+    made ``self._harvester_factory()`` produce the class object, so the next
+    call (``harvester.add_file(cti)``) failed with "missing 1 required
+    positional argument: self" — the vendor path could never connect.
+    """
     try:
         from harvesters.core import Harvester            # noqa: PLC0415
     except ImportError as exc:
@@ -53,7 +59,7 @@ def _load_harvester_class():
             "opened. Install the camera extras from "
             "requirements-heliotis.txt on the camera computer. The rest of "
             "the application works without it.") from exc
-    return Harvester
+    return Harvester()
 
 
 class CameraSession:
@@ -62,7 +68,8 @@ class CameraSession:
     def __init__(self, harvester_factory=None, *, connect_retries: int = 3,
                  retry_delay_s: float = DEFAULT_RETRY_DELAY_S,
                  fetch_timeout_s: float = DEFAULT_FETCH_TIMEOUT_S) -> None:
-        self._harvester_factory = harvester_factory or _load_harvester_class
+        self._harvester_factory = (
+            harvester_factory or _default_harvester_factory)
         self._connect_retries = max(1, int(connect_retries))
         self._retry_delay_s = float(retry_delay_s)
         self._fetch_timeout_s = float(fetch_timeout_s)
@@ -182,18 +189,33 @@ class CameraSession:
         camera = harvester.create(selected)
         self._camera = camera
         self._strategy = IntensityStrategy(camera.remote_device.node_map)
-        self._strategy.initial_setup()
+        # 把配置里的 periods/frames 真正写进去 —— 不传的话会用模块常量
+        self._strategy.initial_setup(config.n_periods, config.n_frames)
         self._strategy.apply_timing(config.ref_frequency_hz,
                                     config.exposure_us)
 
     # ---- configure ---------------------------------------------------
     def configure(self, config: IntensityConfig):
-        """Apply new timing. Allowed while idle."""
+        """Apply new timing. Allowed while idle.
+
+        A failure part-way through the register writes leaves the camera in an
+        unknown state: the frequency may already have changed while the later
+        writes did not. The session therefore goes to ERROR rather than
+        pretending the previous configuration still describes the hardware.
+        """
         self._require((SessionState.IDLE,))
         if self._strategy is None:
             raise CameraStateError("Not connected.")
-        plan = self._strategy.apply_timing(config.ref_frequency_hz,
-                                           config.exposure_us)
+        try:
+            plan = self._strategy.apply_timing(config.ref_frequency_hz,
+                                               config.exposure_us)
+        except Exception as exc:                     # noqa: BLE001
+            self._state = SessionState.ERROR
+            self._last_error = (
+                f"Configuration write failed part-way through: {exc}. The "
+                f"camera may hold a mix of old and new values; reconnect "
+                f"before acquiring.")
+            raise
         self._config = config
         # A configuration change starts a new revision: packets captured with
         # the old one are stale by definition.
@@ -216,8 +238,10 @@ class CameraSession:
         self._state = SessionState.ACQUIRING
         started = time.time()
         try:
-            if not getattr(self._camera, "started", True):
-                self._camera.start()
+            # **不要靠模拟器的 `.started` 属性**：真实 Harvesters 的相机
+            # 没有它，getattr 的默认值 True 会让 start() 永远被跳过，于是
+            # 采集一次都没有真正开始。start() 在 SDK 上是幂等的。
+            self._camera.start()
             burst = self._strategy.acquire_burst(
                 self._camera, self._fetch_timeout_s)
             image = intensity_image(burst)
@@ -264,11 +288,18 @@ class CameraSession:
         keep the device lease until it returns — the report's point is that
         returning early while the worker is still alive is not enough.
         """
-        self.stop()
-        self._cleanup_handles()
-        self._state = SessionState.DISCONNECTED
-        self._config = None
-        self._strategy = None
+        # stop() 可能抛（SDK 的 stop 失败）。无论它是否成功，句柄都必须
+        # 释放 —— 否则 close() 之后还留着一个打开的相机，而状态看起来
+        # 已经断开。
+        try:
+            self.stop()
+        except Exception as exc:                     # noqa: BLE001
+            self._last_error = f"stop() failed during close: {exc}"
+        finally:
+            self._cleanup_handles()
+            self._state = SessionState.DISCONNECTED
+            self._config = None
+            self._strategy = None
 
     def _cleanup_handles(self) -> None:
         camera, self._camera = self._camera, None

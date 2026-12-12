@@ -222,11 +222,20 @@ def node_dump(ip_address: str, destination: Path) -> dict:
         harvester = Harvester()
         harvester.add_file(os.environ[CTI_ENV_VAR])
         harvester.update()
-        index = 0
+        # **不**因为找不到就退回设备 0：那会在用户以为连的是另一台
+        # 相机时打开实际插着的那台。与后端的规则保持一致。
+        index = None
+        identities = []
         for candidate, entry in enumerate(harvester.device_info_list):
-            if ip_address in (getattr(entry, "id_", "") or ""):
+            identity = getattr(entry, "id_", "") or ""
+            identities.append(identity)
+            if ip_address in identity:
                 index = candidate
                 break
+        if index is None:
+            raise RuntimeError(
+                f"No device matching {ip_address}. Discovered: {identities}. "
+                f"Refusing to open device 0 under a different name.")
         camera = harvester.create(index)
     except Exception as exc:                         # noqa: BLE001
         _miss("create", f"{type(exc).__name__}: {exc}")

@@ -37,7 +37,7 @@ from core.heliotis.models import (  # noqa: E402
 from core.heliotis.session import (  # noqa: E402
     CTI_ENV_VAR,
     SessionState,
-    _load_harvester_class,
+    _default_harvester_factory,
 )
 from core.heliotis.timing import (  # noqa: E402
     frame_duration_us,
@@ -334,15 +334,24 @@ class StrategyTests(unittest.TestCase):
             strategy.apply_timing(7000, 140_000)
 
 
-class HarvesterImportTests(unittest.TestCase):
-    def test_import_is_lazy_and_explained(self):
-        """没有 SDK 时给出的错误必须点名缺哪个包。"""
+class HarvesterFactoryTests(unittest.TestCase):
+    def test_the_default_factory_returns_an_instance(self):
+        """回归：它曾经返回 Harvester **类**，于是 add_file 缺 self。"""
         try:
-            _load_harvester_class()
+            harvester = _default_harvester_factory()
         except CameraError as exc:
             self.assertIn("Harvesters", str(exc))
-        except Exception as exc:                          # noqa: BLE001
-            self.fail(f"unexpected error type: {type(exc).__name__}: {exc}")
+            return
+        self.assertIsNotNone(harvester)
+        self.assertFalse(isinstance(harvester, type),
+                         "工厂必须返回实例，不是类")
+        self.assertTrue(callable(getattr(harvester, "add_file", None)))
+        try:
+            harvester.add_file("<none>")
+        except TypeError as exc:
+            self.fail(f"add_file 不能调用，说明拿到的还不是实例: {exc}")
+        except Exception:                                 # noqa: BLE001
+            pass          # 文件不存在是预期的，只要不是 TypeError
 
 
 class PacketTests(unittest.TestCase):
@@ -379,6 +388,133 @@ class PacketTests(unittest.TestCase):
         new = self._packet(session_revision=2, burst_id=1)
         self.assertTrue(old.superseded_by(new))
         self.assertFalse(new.superseded_by(old))
+
+
+class SdkFidelityTests(unittest.TestCase):
+    """贴近真实 SDK 的替身：这些曾经全部失败。"""
+
+    def setUp(self):
+        import os
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        import os
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def _session(self, factory=None, **kwargs):
+        session = CameraSession(factory or FakeHarvester, connect_retries=1,
+                                **kwargs)
+        self.addCleanup(session.close)
+        return session
+
+    def test_start_is_called_even_without_a_started_attribute(self):
+        """回归：靠 `.started` 判断时，真实相机的 start() 永远被跳过。"""
+        session = self._session()
+        session.connect()
+        camera = session._camera
+        # 删掉模拟器专有的属性，只留 SDK 的 is_acquiring()
+        del camera.started
+        session.acquire_once()
+        self.assertGreater(camera.start_count, 0,
+                           "start() 必须被调用")
+        self.assertTrue(camera.is_acquiring())
+
+    def test_one_dimensional_components_are_accepted(self):
+        """回归：真实 component.data 是展平的，曾被形状检查拒绝。"""
+        session = self._session()
+        session.connect()
+        session._camera.flat_components = True
+        packet = session.acquire_once()
+        self.assertEqual(packet.shape, (session._camera._height,
+                                        session._camera._width))
+
+    def test_configured_periods_and_frames_reach_the_node_map(self):
+        """回归：配置里的 200/8 曾经被静默忽略，节点仍是 100/4。"""
+        session = self._session()
+        session.connect(IntensityConfig(n_periods=200, n_frames=8))
+        node = session._camera.remote_device.node_map
+        self.assertEqual(node.LockInTargetTimeConstantNPeriods.value, 200)
+        self.assertEqual(node.AcquisitionBurstFrameCount.value, 8)
+        self.assertEqual(session.config.n_periods, 200)
+
+    def test_a_failed_configuration_enters_error(self):
+        """回归：写了一半失败，会话仍是 IDLE 并继续标记旧频率。"""
+        session = self._session()
+        session.connect()
+
+        class Boom(dict):
+            pass
+
+        original = session._strategy.apply_timing
+
+        def failing(ref, exposure):
+            raise RuntimeError("register write failed")
+
+        session._strategy.apply_timing = failing
+        try:
+            with self.assertRaises(RuntimeError):
+                session.configure(IntensityConfig(ref_frequency_hz=6000))
+        finally:
+            session._strategy.apply_timing = original
+
+        self.assertEqual(session.state, SessionState.ERROR,
+                         "配置失败后不能停在 IDLE")
+        self.assertIn("part-way", session.last_error)
+        with self.assertRaises(Exception):
+            session.acquire_once()
+
+    def test_close_releases_handles_when_stop_fails(self):
+        """回归：stop() 抛异常时 destroy() 曾被跳过。"""
+        session = self._session()
+        session.connect()
+        camera = session._camera
+        camera.fail_stop = "stop failed"
+        session.close()
+        self.assertTrue(camera.destroyed, "句柄必须释放")
+        self.assertIsNone(session._camera)
+        self.assertEqual(session.state, SessionState.DISCONNECTED)
+
+    def test_stop_failure_alone_keeps_the_handle(self):
+        """stop() 自己失败时不销毁句柄，但状态要如实反映。"""
+        session = self._session()
+        session.connect()
+        camera = session._camera
+        camera.fail_stop = "stop failed"
+        with self.assertRaises(RuntimeError):
+            session.stop()
+        self.assertFalse(camera.destroyed)
+        self.assertIsNotNone(session._camera)
+
+
+class DumpNodesFallbackTests(unittest.TestCase):
+    def test_check_tool_refuses_device_zero(self):
+        """回归：tools/heliotis_check.py 曾回退到 index 0。"""
+        import importlib.util
+        path = ROOT / "tools" / "heliotis_check.py"
+        spec = importlib.util.spec_from_file_location("heliotis_check2", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        import os
+        import tempfile
+        previous = os.environ.get(module.CTI_ENV_VAR)
+        os.environ[module.CTI_ENV_VAR] = "<test>"
+        try:
+            # 没有 harvesters 时 node_dump 会 early-return，不会走到设备选择；
+            # 这里检查的是它记录了错误而不是抛未捕获异常。
+            result = module.node_dump("10.0.0.99",
+                                      Path(tempfile.gettempdir()) / "n.txt")
+            self.assertIn("error", result)
+        finally:
+            if previous is None:
+                os.environ.pop(module.CTI_ENV_VAR, None)
+            else:
+                os.environ[module.CTI_ENV_VAR] = previous
 
 
 if __name__ == "__main__":

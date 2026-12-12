@@ -28,10 +28,19 @@ class IntensityStrategy:
         self._initialised = False
 
     # ------------------------------------------------------------------
-    def initial_setup(self) -> None:
-        """Register the camera runs with; written once while idle."""
+    def initial_setup(self, n_periods: int | None = None,
+                      n_frames: int | None = None) -> None:
+        """Register the camera runs with; written once while idle.
+
+        ``n_periods`` and ``n_frames`` come from the configuration. The first
+        version wrote the module constants here and accepted any config, so a
+        caller asking for 200 periods / 8 frames got 100 / 4 on the hardware
+        while the packet recorded 200 / 8.
+        """
         if self._initialised:
             return
+        periods = N_PERIODS if n_periods is None else int(n_periods)
+        frames = N_FRAMES if n_frames is None else int(n_frames)
         node = self._node
 
         node.TransferQueueMaxBlockCount.value = 2
@@ -60,8 +69,8 @@ class IntensityStrategy:
             node.DAC0Selector.value = 4
             node.DAC0Value.value = int(1.7 / 3.3 * 4096)
 
-        node.LockInTargetTimeConstantNPeriods.value = N_PERIODS
-        node.AcquisitionBurstFrameCount.value = N_FRAMES
+        node.LockInTargetTimeConstantNPeriods.value = periods
+        node.AcquisitionBurstFrameCount.value = frames
         self._initialised = True
 
     # ------------------------------------------------------------------
@@ -96,10 +105,19 @@ class IntensityStrategy:
                 raise CameraError(
                     f"expected at least 4 payload components, got "
                     f"{len(components)}.")
-            frames = [
-                component.data % 2 ** 15 // 4
-                for component in components[:4]
-            ]
+            frames = []
+            for component in components[:4]:
+                data = component.data
+                # **Harvesters 给的是展平的一维缓冲**，长度为
+                # width*height。直接 np.array 会得到 (4, 5120)，然后被
+                # 下面的形状检查拒绝。模拟器提供二维数组，掩盖了这一点。
+                flat = np.asarray(data).reshape(-1)
+                if flat.size != rows * cols:
+                    raise CameraError(
+                        f"payload component has {flat.size} values, but the "
+                        f"node map says {rows}x{cols} = {rows * cols}.")
+                frames.append(
+                    (flat % 2 ** 15 // 4).reshape(rows, cols))
         burst = np.array(frames)
         if burst.ndim != 3 or burst.shape[0] < 4:
             raise CameraError(f"malformed payload shape {burst.shape}.")

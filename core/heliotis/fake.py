@@ -94,23 +94,43 @@ class FakeCamera:
         self._n_frames = max(4, n_frames)
         self.started = False
         self.destroyed = False
+        #: Harvesters exposes is_acquiring(), not a ``started`` attribute.
+        self._acquiring = False
+        #: When True, ``fetch`` returns 1-D components like the real SDK.
+        self.flat_components = False
         #: Set to raise on the next fetch, to exercise the error paths.
         self.fail_next_fetch: str | None = None
+        #: Set to raise from stop(), to exercise the cleanup path.
+        self.fail_stop: str | None = None
         #: Every fetch records how many times it was called.
         self.fetch_count = 0
+        self.start_count = 0
+        self.stop_count = 0
 
     # ---- SDK surface --------------------------------------------------
     def start(self) -> None:
         if self.destroyed:
             raise RuntimeError("camera destroyed")
         self.started = True
+        self._acquiring = True
+        self.start_count += 1
+
+    def is_acquiring(self) -> bool:
+        return self._acquiring
 
     def stop(self) -> None:
+        self.stop_count += 1
+        if self.fail_stop is not None:
+            message = self.fail_stop
+            self.fail_stop = None
+            raise RuntimeError(message)
         self.started = False
+        self._acquiring = False
 
     def destroy(self) -> None:
         self.destroyed = True
         self.started = False
+        self._acquiring = False
 
     def fetch(self, timeout=None) -> FakeBuffer:
         if self.fail_next_fetch is not None:
@@ -130,7 +150,11 @@ class FakeCamera:
         for _ in range(self._n_frames):
             noise = self._rng.integers(0, 8, (self._height, self._width),
                                        dtype=np.uint16)
-            components.append(FakeComponent((base + noise).astype(np.uint16)))
+            data = (base + noise).astype(np.uint16)
+            if self.flat_components:
+                # 真实 Harvesters 的 component.data 是展平的一维缓冲
+                data = data.reshape(-1)
+            components.append(FakeComponent(data))
         return FakeBuffer(FakePayload(components))
 
     def drain(self) -> None:
