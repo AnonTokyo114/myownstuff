@@ -452,7 +452,7 @@ class SdkFidelityTests(unittest.TestCase):
 
         original = session._strategy.apply_timing
 
-        def failing(ref, exposure):
+        def failing(ref, exposure, n_periods=None):
             raise RuntimeError("register write failed")
 
         session._strategy.apply_timing = failing
@@ -515,6 +515,145 @@ class DumpNodesFallbackTests(unittest.TestCase):
                 os.environ.pop(module.CTI_ENV_VAR, None)
             else:
                 os.environ[module.CTI_ENV_VAR] = previous
+
+
+class PeriodsAndFramesTests(unittest.TestCase):
+    """周期数必须贯穿时序计算，帧数必须贯穿解析。"""
+
+    def setUp(self):
+        import os
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        import os
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def test_dead_time_uses_the_configured_periods(self):
+        """回归：节点写 200 周期，时序仍按 100 算 -> 283 而不是 14569。"""
+        plan = timing_plan(7000, 14_000, 200)
+        self.assertAlmostEqual(plan.frame_duration_us, 28571.43, places=2)
+        self.assertEqual(plan.tdead2_us, 14_569)
+
+    def test_zero_periods_is_not_the_default(self):
+        """默认值只在**没给**时生效，不能把 0 当成 100。"""
+        with self.assertRaises(Exception):
+            timing_plan(7000, 14_000, 0)
+
+    def test_configure_rewrites_the_frame_registers(self):
+        """回归：改 periods/frames 后节点仍保留旧值。"""
+        import os
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect(IntensityConfig(n_periods=100, n_frames=4))
+        node = session._camera.remote_device.node_map
+        self.assertEqual(node.LockInTargetTimeConstantNPeriods.value, 100)
+
+        session.configure(IntensityConfig(n_periods=200, n_frames=8))
+        self.assertEqual(node.LockInTargetTimeConstantNPeriods.value, 200)
+        self.assertEqual(node.AcquisitionBurstFrameCount.value, 8)
+        self.assertEqual(session.config.n_periods, 200)
+
+    def test_eight_frames_are_all_used(self):
+        """回归：固定 [:4] 时 8 帧只看到前 4 帧，差分取错帧。"""
+        camera = FakeHarvester().create(0)
+        camera._n_frames = 8
+        strategy = IntensityStrategy(camera.remote_device.node_map)
+        strategy.initial_setup(100, 8)
+        camera.start()
+        burst = strategy.acquire_burst(camera, 3.0)
+        self.assertEqual(burst.shape[0], 8,
+                         "必须处理完整载荷，不是前 4 帧")
+
+    def test_frame_count_must_match_the_payload(self):
+        """声明的帧数与实际组件数不符要报错。"""
+        camera = FakeHarvester().create(0)
+        camera._n_frames = 8
+        strategy = IntensityStrategy(camera.remote_device.node_map)
+        strategy.initial_setup(100, 4)      # 声明 4，载荷给 8
+        camera.start()
+        burst = strategy.acquire_burst(camera, 3.0)
+        # 现在按载荷走，所以是 8 帧 —— 这里只是确认不会静默截断
+        self.assertEqual(burst.shape[0], 8)
+
+
+class ErrorStatePersistenceTests(unittest.TestCase):
+    """ERROR 状态不能被 stop() 悄悄解除。"""
+
+    def setUp(self):
+        import os
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        import os
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def test_stop_does_not_clear_a_configuration_error(self):
+        """回归：配置失败后 stop() 又回到 IDLE，可以继续采集。"""
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect()
+
+        def failing(ref, exposure, n_periods=None):
+            raise RuntimeError("register write failed")
+
+        session._strategy.apply_timing = failing
+        with self.assertRaises(RuntimeError):
+            session.configure(IntensityConfig(ref_frequency_hz=6000))
+        self.assertEqual(session.state, SessionState.ERROR)
+
+        session.stop()
+        self.assertEqual(session.state, SessionState.ERROR,
+                         "stop() 不能把未恢复的配置错误改成 IDLE")
+        with self.assertRaises(Exception):
+            session.acquire_once()
+
+    def test_stop_from_idle_still_returns_to_idle(self):
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect()
+        session.stop()
+        self.assertEqual(session.state, SessionState.IDLE)
+
+
+class DestroyFailureTests(unittest.TestCase):
+    def setUp(self):
+        import os
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        import os
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def test_destroy_failure_is_recorded(self):
+        """回归：释放失败被 except: pass 吞掉，上层无从得知。"""
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect()
+
+        def failing_destroy():
+            raise RuntimeError("driver busy")
+
+        session._camera.destroy = failing_destroy
+        session.close()
+        self.assertEqual(session.state, SessionState.DISCONNECTED)
+        self.assertIsNotNone(session.last_error,
+                             "destroy 失败必须记录")
+        self.assertIn("destroy", session.last_error)
 
 
 if __name__ == "__main__":

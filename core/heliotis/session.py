@@ -192,7 +192,7 @@ class CameraSession:
         # 把配置里的 periods/frames 真正写进去 —— 不传的话会用模块常量
         self._strategy.initial_setup(config.n_periods, config.n_frames)
         self._strategy.apply_timing(config.ref_frequency_hz,
-                                    config.exposure_us)
+                                    config.exposure_us, config.n_periods)
 
     # ---- configure ---------------------------------------------------
     def configure(self, config: IntensityConfig):
@@ -207,8 +207,11 @@ class CameraSession:
         if self._strategy is None:
             raise CameraStateError("Not connected.")
         try:
+            # 帧参数也要写：只改 config 不动节点，会让硬件和记录分叉。
+            self._strategy.set_frame_shape(config.n_periods, config.n_frames)
             plan = self._strategy.apply_timing(config.ref_frequency_hz,
-                                               config.exposure_us)
+                                               config.exposure_us,
+                                               config.n_periods)
         except Exception as exc:                     # noqa: BLE001
             self._state = SessionState.ERROR
             self._last_error = (
@@ -272,13 +275,25 @@ class CameraSession:
         """Stop acquisition. Safe to call when already stopped."""
         if self._state is SessionState.DISCONNECTED:
             return
+        # ERROR 不是"正在采集"，stop() 既没必要也**不该**改写它 ——
+        # 之前无条件设 STOPPING，把"配置写了一半"这条信息抹掉了。
+        if self._state is SessionState.ERROR:
+            if self._camera is not None:
+                try:
+                    self._camera.stop()
+                except Exception:                    # noqa: BLE001
+                    pass
+            return
         self._state = SessionState.STOPPING
         try:
             if self._camera is not None:
                 self._camera.stop()
         finally:
             self._running = False
-            if self._state is not SessionState.DISCONNECTED:
+            # **只把 STOPPING 收回到 IDLE**。ERROR 是"配置可能已半途写入"，
+            # stop() 并不能修复它；把它改回 IDLE 会让下一次采集带着错误的
+            # 标签继续跑。
+            if self._state is SessionState.STOPPING:
                 self._state = SessionState.IDLE
 
     def close(self) -> None:
@@ -306,8 +321,12 @@ class CameraSession:
         if camera is not None:
             try:
                 camera.destroy()
-            except Exception:                            # noqa: BLE001
-                pass
+            except Exception as exc:                     # noqa: BLE001
+                # 释放失败必须让人知道：句柄可能还在，另一个窗口不该
+                # 以为这台相机空了。
+                self._last_error = (
+                    f"destroy() failed: {exc}. The camera handle may still "
+                    f"be open.")
         self._harvester = None
 
     def __enter__(self) -> "CameraSession":

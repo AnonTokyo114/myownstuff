@@ -74,11 +74,28 @@ class IntensityStrategy:
         self._initialised = True
 
     # ------------------------------------------------------------------
-    def apply_timing(self, ref_frequency_hz: int,
-                     exposure_us: int) -> TimingPlan:
-        """Validate and write the four timing registers."""
+    def set_frame_shape(self, n_periods: int, n_frames: int) -> None:
+        """Write the periods/frames registers (idle only).
+
+        Kept separate from ``initial_setup`` so ``configure()`` can change them
+        without redoing the whole mode setup — but it does have to happen, or
+        the node keeps 100/4 while the config says otherwise.
+        """
+        node = self._node
+        node.LockInTargetTimeConstantNPeriods.value = int(n_periods)
+        node.AcquisitionBurstFrameCount.value = int(n_frames)
+
+    def apply_timing(self, ref_frequency_hz: int, exposure_us: int,
+                     n_periods: int | None = None) -> TimingPlan:
+        """Validate and write the four timing registers.
+
+        ``n_periods`` must match what is in the node, because the frame
+        duration is ``N / f``. Computing with the module default while the
+        register holds 200 produced a 283 µs dead time instead of 14 569 µs.
+        """
         self.initial_setup()
-        plan = timing_plan(ref_frequency_hz, exposure_us)
+        plan = timing_plan(ref_frequency_hz, exposure_us,
+                           n_periods if n_periods is not None else N_PERIODS)
         node = self._node
         node.LockInTargetReferenceFrequency.value = plan.ref_frequency_hz
         for index, value in enumerate(plan.register_values, start=1):
@@ -105,8 +122,10 @@ class IntensityStrategy:
                 raise CameraError(
                     f"expected at least 4 payload components, got "
                     f"{len(components)}.")
+            # **用完整载荷**。固定 [:4] 时，配置 8 帧的相机只看到前 4 帧，
+            # "第 1 帧减倒数第 2 帧"就变成了第 1 减第 3，结果完全不对。
             frames = []
-            for component in components[:4]:
+            for component in components:
                 data = component.data
                 # **Harvesters 给的是展平的一维缓冲**，长度为
                 # width*height。直接 np.array 会得到 (4, 5120)，然后被
@@ -121,6 +140,10 @@ class IntensityStrategy:
         burst = np.array(frames)
         if burst.ndim != 3 or burst.shape[0] < 4:
             raise CameraError(f"malformed payload shape {burst.shape}.")
+        if burst.shape[0] != len(components):
+            raise CameraError(
+                f"stacked {burst.shape[0]} frames from "
+                f"{len(components)} components.")
         if burst.shape[1:] != (rows, cols):
             raise CameraError(
                 f"payload {burst.shape[1:]} does not match the node map "

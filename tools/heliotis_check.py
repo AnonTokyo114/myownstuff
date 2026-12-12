@@ -336,6 +336,11 @@ def warnings_summary(report: dict) -> list[str]:
         problems.append("no discovered device matches the configured address")
     if report.get("acquisition") and not report["acquisition"]["ok"]:
         problems.append("the minimal acquisition failed")
+    # --dump-nodes 也是被请求的操作：它失败同样要反映在退出码里，
+    # 否则一次失败的导出会让总结说"没有阻塞项"。
+    if report.get("nodes") and report["nodes"].get("written") is None:
+        detail = report["nodes"].get("error") or "unknown error"
+        problems.append(f"the requested node dump failed: {detail}")
     return problems
 
 
