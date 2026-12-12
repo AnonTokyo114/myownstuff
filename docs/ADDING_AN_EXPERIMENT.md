@@ -39,7 +39,7 @@ Two different jobs live here, and they get confused:
 | `schema_version` | Currently `1`. Unknown versions are rejected. |
 | `experiment_type` | Registry key — decides the parameter schema and the runner. |
 | `title` | Shown in the window and used for the results folder name. |
-| `mode` | `"placeholder"` uses simulated devices; `"real"` uses the instruments. |
+| `mode` | `"hardware"` drives the instruments; `"placeholder"` uses simulated devices. |
 | `instruments` | Role key → `{model, address}`. Every **required** role must be present. |
 | `parameters` | Free-form, checked by the type's validator. |
 | `results` | `{"directory": null}` means "ask me at save time". |
@@ -190,14 +190,23 @@ Then add the window branch. `ExperimentHubPage._open_window()` currently
 constructs `LaserPowerWindow` for every type — registration alone does **not**
 give you a generic execution window:
 
+`_open_window(self, config)` receives the **loaded configuration object**, not
+a key. Branch on `config.experiment_type` and pass `config` through:
+
 ```python
 # ui/pages/experiment_hub_page.py
-def _open_window(self, key: str):
-    if key == "voltage_sweep":
+def _open_window(self, config) -> None:
+    if config.experiment_type == "voltage_sweep":
         from ui.experiments.voltage_sweep_window import VoltageSweepWindow
-        return VoltageSweepWindow()
-    from ui.experiments.laser_power_window import LaserPowerWindow
-    return LaserPowerWindow()
+        window = VoltageSweepWindow(config)
+    else:
+        from ui.experiments.laser_power_window import LaserPowerWindow
+        window = LaserPowerWindow(config)
+    window.show()
+    self._windows.append(window)
+    window.destroyed.connect(
+        lambda *_: self._windows.remove(window)
+        if window in self._windows else None)
 ```
 
 Preserve that method's existing window-reference and lifecycle handling.
@@ -220,6 +229,10 @@ python main.py            -> Experiment -> Open file -> Run
 
 `placeholder` mode is the intended first run: it exercises the whole pipeline —
 device binding, sweep loop, stability check, CSV writing — without hardware.
+
+The two valid modes are exactly `"hardware"` and `"placeholder"`
+(`core.experiments.config.MODES`). There is no `"real"` — the loader rejects
+anything else.
 
 ## 5. Tests
 

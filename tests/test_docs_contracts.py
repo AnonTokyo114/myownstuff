@@ -154,5 +154,69 @@ class DocsLinkTests(unittest.TestCase):
                         f"{name} 里的链接指向不存在的 {target}")
 
 
+class DocSnippetExecutableTests(unittest.TestCase):
+    """文档里的片段必须能真的跑 —— 直接执行，而不是人工比对。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_device_selector_constructs_as_documented(self):
+        from ui.widgets.device_selector import DeviceSelector
+        selector = DeviceSelector(
+            kind="examplemeter", device_options=lambda: {}, hint="test")
+        self.assertIsNone(selector.device)
+
+    def test_device_selector_signature_is_keyword_only(self):
+        import inspect
+        from ui.widgets.device_selector import DeviceSelector
+        signature = inspect.signature(DeviceSelector.__init__)
+        self.assertIn("kind", signature.parameters)
+        self.assertIn("device_options", signature.parameters)
+        self.assertIn("hint", signature.parameters)
+        for name in ("kind", "device_options", "hint", "parent"):
+            if name in signature.parameters:
+                self.assertIs(
+                    signature.parameters[name].kind,
+                    inspect.Parameter.KEYWORD_ONLY,
+                    f"{name} 在文档里是关键字参数")
+
+    def test_connection_dialog_is_a_different_widget(self):
+        import inspect
+        from ui.widgets.device_selector import ConnectionDialog
+        self.assertIn("transports",
+                      inspect.signature(ConnectionDialog.__init__).parameters)
+
+    def test_experiment_modes_are_hardware_and_placeholder(self):
+        from core.experiments.config import MODES
+        self.assertEqual(set(MODES), {"hardware", "placeholder"})
+        self.assertNotIn("real", MODES,
+                         "文档以前写成 real，实际是 hardware")
+
+    def test_open_window_takes_config(self):
+        import inspect
+        from ui.pages.experiment_hub_page import ExperimentHubPage
+        signature = inspect.signature(ExperimentHubPage._open_window)
+        parameters = list(signature.parameters)
+        self.assertIn("config", parameters,
+                      "文档让读者用 config 分支，签名必须匹配")
+        self.assertNotIn("key", parameters)
+
+    def test_scaffold_with_class_name_produces_that_name(self):
+        import subprocess
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "new_device.py"),
+             "examplemeter", "--name", "Example Meter",
+             "--class-name", "ExampleMeter",
+             "--transports", "local", "--method", "value", "--dry-run"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=120,
+        )
+        combined = result.stdout + result.stderr
+        self.assertIn("class ExampleMeter", combined,
+                      "--class-name 没有生效")
+        self.assertIn("read_value", combined)
+
+
 if __name__ == "__main__":
     unittest.main()

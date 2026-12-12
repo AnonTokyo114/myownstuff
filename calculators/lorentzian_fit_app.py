@@ -168,21 +168,29 @@ def fit_model(x, y, p, locked, tol=1e-8, bounds=None):
     #: 锁定参数的原始值 —— 归一化会用除法再乘法，不能让它改变锁定值
     locked_values = p.copy()
 
-    # **先把 y 归一化到 O(1)**。曲线拟合的 ftol 是相对 cost 的，而
-    # cost = 0.5·Σr²。nW 量级的数据残差 ~1e-9，cost 已经 ~1e-18，任何
-    # 相对容差在第一次评估后就满足 —— 优化器于是"收敛"在初值上。
-    # 把 y 和 y0/A 同时除以同一个常数，模型形状不变，但 cost 回到 O(1)。
-    y_scale = max(float(np.ptp(y)), abs(float(p[0])), 1e-300)
-    y_norm = y / y_scale
+    # **先中心化，再按起伏尺度归一化**。
+    #
+    # 只除以 ptp(y) 时，如果基线是 1 而峰只有 2e-9，尺度会被背景吃掉：
+    # 归一化后峰的形状仍然是 1e-9 量级，梯度和容差都在背景的噪声里，
+    # 线宽会偏（实测 0.25 -> 0.2666）。减去基线估计之后，尺度只反映
+    # 数据本身的起伏，弱峰也能正常收敛。
+    #
+    # 中心化同时解决小信号问题：曲线拟合的 ftol 相对 cost，cost =
+    # 0.5·Σr²；nW 量级的残差让 cost ~1e-18，任何相对容差在第一次评估
+    # 后就满足，优化器"收敛"在初值上。中心化后 cost 回到 O(1)。
+    edge = max(1, len(y) // 10)
+    baseline = float(np.median(np.r_[y[:edge], y[-edge:]]))
+    y_shifted = y - baseline
+    y_scale = max(float(np.ptp(y_shifted)), 1e-300)
+    y_norm = y_shifted / y_scale
     p = p.copy()
-    p[0] /= y_scale
+    p[0] = (p[0] - baseline) / y_scale
     p[1] /= y_scale
     lower = lower.copy()
     upper = upper.copy()
-    lower[0] /= y_scale
-    lower[1] /= y_scale
-    upper[0] /= y_scale
-    upper[1] /= y_scale
+    for bound in (lower, upper):
+        bound[0] = (bound[0] - baseline) / y_scale
+        bound[1] /= y_scale
 
     # Normalize parameters again to improve conditioning (especially Hz vs GHz).
     scale = np.array([
@@ -216,11 +224,13 @@ def fit_model(x, y, p, locked, tol=1e-8, bounds=None):
     errors = np.full(4, np.nan)
     errors[free] = np.sqrt(np.maximum(np.diag(cov), 0)) * scale[free]
     result = expand(q)
-    # 还原到原始 y 单位：y0 和 A 是纵轴量纲，其余不变
-    result[0] *= y_scale
+    # 还原到原始 y 单位：y0 加上被减掉的基线，A 乘回尺度
+    result[0] = result[0] * y_scale + baseline
     result[1] *= y_scale
     errors[0] *= y_scale
     errors[1] *= y_scale
+    # 基线是在拟合之前估计的常量，不参与协方差
+    errors[0] = np.nan
     # 锁定参数必须**严格**等于调用方给的值。归一化是 ÷y_scale 再 ×y_scale，
     # 1e-7 会变成 1.0000000000000001e-07 —— 对锁定这个承诺来说不可接受。
     result[locked] = locked_values[locked]
@@ -502,8 +512,12 @@ class App:
             raise ValueError("CSV requires at least two columns.")
         df.columns = [str(c) for c in df.columns]
         columns = list(df.columns)
-        # 先用前两列做一次完整校验，失败就原样退出
-        array = self._read_columns(df, columns[0], columns[1])
+        # 只要**有一对**列可用就够了。timestamp,detuning,power 这种文件
+        # 前两列不一定能配对，所以不在这里强制用前两列 —— 先让用户选。
+        if not self._any_usable_pair(df, columns):
+            raise ValueError(
+                "No pair of columns has at least five distinct numeric x "
+                "values with nonconstant y data.")
         # ---- 到这里为止没有改动任何界面状态 ----
         self.df = df
         self.path = Path(path)
@@ -511,7 +525,37 @@ class App:
         self.xbox["values"] = self.ybox["values"] = columns
         self.xcol.set(columns[0])
         self.ycol.set(columns[1])
+        try:
+            array = self._read_columns(df, columns[0], columns[1])
+        except ValueError as exc:
+            # 默认列不可用，但文件本身没问题：清掉模型、请用户选列。
+            self._clear_dataset()
+            self.status.set(
+                f"Loaded {self.path.name}. The first two columns cannot be "
+                f"used ({exc}) — choose X and Y, then press «Use selected "
+                f"columns».")
+            return
         self._commit_array(array, columns[0], columns[1])
+
+    @staticmethod
+    def _any_usable_pair(df, columns) -> bool:
+        """是否存在任意一对可用的 X/Y 列。"""
+        for i, x_name in enumerate(columns):
+            for y_name in columns[i + 1:]:
+                try:
+                    App._read_columns(df, x_name, y_name)
+                except ValueError:
+                    continue
+                return True
+        return False
+
+    def _clear_dataset(self) -> None:
+        """没有可用数据时的状态：模型清空，导出会被拒绝。"""
+        self.x = self.y = self.mask = self.included = None
+        self.p = self.errors = self.fit_bounds = None
+        self.mode = "No dataset"
+        self.summary.set("No model yet.")
+        self.draw()
 
     @staticmethod
     def _read_columns(df, x_name, y_name):

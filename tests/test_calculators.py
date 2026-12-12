@@ -122,7 +122,11 @@ class FitTests(unittest.TestCase):
                            "一步就返回说明 gtol 太松，参数没被优化")
         _, sse, r2 = L.metrics(x, y, result)
         self.assertGreater(r2, 0.99)
-        self.assertTrue(np.all(np.isfinite(errors)))
+        # y0 的基线是拟合前从两端估计的常量，不参与协方差，所以是 NaN；
+        # 其余三个参数必须有有限误差。
+        self.assertTrue(np.all(np.isfinite(errors[1:])),
+                        f'自由参数的误差应有限: {errors}')
+        self.assertTrue(np.isnan(errors[0]))
 
     def test_every_tolerance_converges(self):
         x, y = _synth()
@@ -286,3 +290,77 @@ class ColumnReadingTests(unittest.TestCase):
         array = L.App._read_columns(frame, "x", "y")
         self.assertEqual(array.shape, (6, 2))
         self.assertEqual(list(array[:, 0]), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+
+
+class WeakPeakTests(unittest.TestCase):
+    """极低对比度的峰：背景不能主导归一化尺度。
+
+    回归：基线 1、峰高 2e-9、真值 HWHM 0.25 时，只按 ptp(y) 归一化会让
+    尺度被背景吃掉，拟合线宽偏到 0.2666。先中心化再按起伏尺度归一化后
+    可以回到 0.25。
+    """
+
+    def _run(self, noise=0.0, seed=3):
+        rng = np.random.default_rng(seed)
+        x = np.linspace(635.0, 639.0, 600)
+        peak = 2e-9 / (1 + ((x - 637.2) / 0.25) ** 2)
+        y = 1.0 + peak + (rng.normal(0, noise, x.size) if noise else 0.0)
+        start = L.initial_guess(x, y)
+        return L.fit_model(x, y, start, np.array([False] * 4, bool))
+
+    def test_width_is_recovered_against_a_huge_baseline(self):
+        result, _e, nfev, _m = self._run()
+        self.assertGreater(nfev, 1, "一步就停，说明归一化没起作用")
+        self.assertAlmostEqual(result[3], 0.25, delta=0.002,
+                               msg=f"线宽被背景带偏: {result[3]}")
+        self.assertAlmostEqual(result[2], 637.2, delta=0.002)
+        self.assertAlmostEqual(result[0], 1.0, places=6,
+                               msg="背景值应该还原回去")
+        self.assertAlmostEqual(result[1], 2e-9, delta=1e-12)
+
+    def test_width_survives_a_little_noise(self):
+        result, _e, _n, _m = self._run(noise=2e-11)
+        self.assertAlmostEqual(result[3], 0.25, delta=0.01)
+
+
+class MultiColumnCsvTests(unittest.TestCase):
+    """多列 CSV：只要有一对可用列就要能加载，不能强求前两列。"""
+
+    def _frame(self):
+        import pandas as pd
+        import numpy as np
+        x = np.linspace(635.0, 639.0, 300)
+        return pd.DataFrame({
+            "timestamp": np.arange(300) * 0.1,          # 单调但无意义
+            "detuning": x,
+            "power": 1e-7 + 3e-6 / (1 + ((x - 637.2) / 0.25) ** 2),
+        })
+
+    def test_detuning_and_power_are_usable(self):
+        frame = self._frame()
+        array = L.App._read_columns(frame, "detuning", "power")
+        self.assertEqual(array.shape[1], 2)
+        self.assertAlmostEqual(float(array[0, 0]), 635.0)
+
+    def test_timestamp_and_detuning_is_still_a_valid_pair(self):
+        """前两列也是合法的一对 —— 不能因为"默认选择"而拒绝整份文件。"""
+        frame = self._frame()
+        array = L.App._read_columns(frame, "timestamp", "detuning")
+        self.assertEqual(array.shape[0], 300)
+
+    def test_any_usable_pair_detects_the_good_pair(self):
+        frame = self._frame()
+        columns = list(frame.columns)
+        self.assertTrue(L.App._any_usable_pair(frame, columns))
+
+    def test_no_usable_pair_is_rejected(self):
+        import pandas as pd
+        frame = pd.DataFrame({
+            "a": ["x"] * 10,
+            "b": ["y"] * 10,
+        })
+        self.assertFalse(L.App._any_usable_pair(frame, list(frame.columns)))
+
+
+if __name__ == "__main__":
+    unittest.main()

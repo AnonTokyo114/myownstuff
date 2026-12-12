@@ -22,13 +22,17 @@ so a device window never blocks the main window and never dies with it.
 ## Quick start: generate the skeleton
 
 ```bat
-python tools\new_device.py examplemeter --name "Example Meter" --transports local --method value --dry-run
+python tools\new_device.py examplemeter --name "Example Meter" --class-name ExampleMeter --transports local --method value --dry-run
 ```
 
 `--dry-run` prints the three files without writing them. Drop it to write
 `core/examplemeter.py`, `ui/pages/examplemeter_page.py` and
 `devicegui/examplemeter_app.py`. The scaffold also prints the registration
 snippets you still have to paste.
+
+**Pass `--class-name` explicitly.** Without it the class name is the kind
+with its first letter capitalised — `Examplemeter`, not `ExampleMeter` —
+and every example below would import a name that does not exist.
 
 Arguments:
 
@@ -191,18 +195,43 @@ A device page is a `QWidget` owning a `DeviceSelector`. The rules that matter:
 - **A queued OFF wins.** If the user asks for OFF while an operation is running,
   remember it and run it once that operation finishes.
 
+`DeviceSelector` takes the device kind as a keyword and nothing positional:
+
+```python
+DeviceSelector(*, kind, device_options=None, hint="", parent=None)
+```
+
+- `kind` — the key of the `DEVICES` list to offer.
+- `device_options` — a callable returning extra keyword arguments passed to the
+  spec's factory when connecting. Use it for per-page options; return `{}` when
+  you have none.
+- `hint` — one line shown under the device list.
+
+The selector connects and disconnects itself; `selector.device` is the live
+object or `None`.
+
 ```python
 class ExampleMeterPage(QWidget):
     def __init__(self) -> None:
         super().__init__()
-        self.selector = DeviceSelector(self, "examplemeter")
+        self.selector = DeviceSelector(
+            kind="examplemeter",
+            device_options=self._device_options,
+            hint="Choose 'Placeholder device' to try it without hardware.",
+        )
         self.read_btn = QPushButton("Read")
         self.read_btn.clicked.connect(self.read_once)
         self.value_label = QLabel("—")
+        self.status = QLabel("")
+        self._tasks = DeviceTaskRunner()   # copy the wiring from stage_page.py
+
+    def _device_options(self) -> dict:
+        return {}
 
     def read_once(self) -> None:
         device = self.selector.device
         if device is None:
+            self.status.setText("Connect first.")
             return
         self._tasks.submit(
             device.read_value,
@@ -210,6 +239,10 @@ class ExampleMeterPage(QWidget):
             on_failed=lambda m: self.status.setText(f"Read failed: {m}"),
         )
 ```
+
+`ConnectionDialog(transports, *, kind, configs, device_name, parent)` is a
+different widget — it edits connection settings without connecting. Do not
+confuse the two.
 
 ## 4. Standalone entry point: `devicegui/examplemeter_app.py`
 
