@@ -165,11 +165,29 @@ def fit_model(x, y, p, locked, tol=1e-8, bounds=None):
         *(default_bounds(x) if bounds is None else bounds)
     )
     p, _ = prepare_start(p, locked, lower, upper)
-    # Normalize parameters to improve numerical conditioning (especially Hz vs
-    # GHz).
+    #: 锁定参数的原始值 —— 归一化会用除法再乘法，不能让它改变锁定值
+    locked_values = p.copy()
+
+    # **先把 y 归一化到 O(1)**。曲线拟合的 ftol 是相对 cost 的，而
+    # cost = 0.5·Σr²。nW 量级的数据残差 ~1e-9，cost 已经 ~1e-18，任何
+    # 相对容差在第一次评估后就满足 —— 优化器于是"收敛"在初值上。
+    # 把 y 和 y0/A 同时除以同一个常数，模型形状不变，但 cost 回到 O(1)。
+    y_scale = max(float(np.ptp(y)), abs(float(p[0])), 1e-300)
+    y_norm = y / y_scale
+    p = p.copy()
+    p[0] /= y_scale
+    p[1] /= y_scale
+    lower = lower.copy()
+    upper = upper.copy()
+    lower[0] /= y_scale
+    lower[1] /= y_scale
+    upper[0] /= y_scale
+    upper[1] /= y_scale
+
+    # Normalize parameters again to improve conditioning (especially Hz vs GHz).
     scale = np.array([
-        max(np.ptp(y), abs(p[0]), 1e-100),
-        max(np.ptp(y), abs(p[1]), 1e-100),
+        max(np.ptp(y_norm), abs(p[0]), 1e-100),
+        max(np.ptp(y_norm), abs(p[1]), 1e-100),
         span,
         span,
     ])
@@ -191,13 +209,23 @@ def fit_model(x, y, p, locked, tol=1e-8, bounds=None):
     # **一步之后**就以 "gtol satisfied" 返回 —— 参数停在初值附近，
     # 看上去收敛了但并没有。这里把 gtol 固定收得更紧。
     q, cov, info, msg, ier = curve_fit(
-        model, x, y, p0=q0, bounds=(lo, hi),
+        model, x, y_norm, p0=q0, bounds=(lo, hi),
         maxfev=50000, ftol=tol, xtol=tol, gtol=min(tol, 1e-12),
         full_output=True, absolute_sigma=False,
     )
     errors = np.full(4, np.nan)
     errors[free] = np.sqrt(np.maximum(np.diag(cov), 0)) * scale[free]
-    return expand(q), errors, info["nfev"], msg
+    result = expand(q)
+    # 还原到原始 y 单位：y0 和 A 是纵轴量纲，其余不变
+    result[0] *= y_scale
+    result[1] *= y_scale
+    errors[0] *= y_scale
+    errors[1] *= y_scale
+    # 锁定参数必须**严格**等于调用方给的值。归一化是 ÷y_scale 再 ×y_scale，
+    # 1e-7 会变成 1.0000000000000001e-07 —— 对锁定这个承诺来说不可接受。
+    result[locked] = locked_values[locked]
+    errors[locked] = np.nan
+    return result, errors, info["nfev"], msg
 
 
 def metrics(x, y, p):
@@ -464,37 +492,57 @@ class App:
             self.safe(lambda: self.load_csv(path))
 
     def load_csv(self, path):
+        """读取并**完整验证**之后才替换当前状态。
+
+        以前是先设 df/path/file_label 再验证；文件 B 数值无效时虽然报错，
+        文件名已经换成 B，旧数据和旧拟合却还在，导出还会用 B 的名字。
+        """
         df = pd.read_csv(path, header=0 if self.header.get() else None)
         if df.shape[1] < 2:
             raise ValueError("CSV requires at least two columns.")
         df.columns = [str(c) for c in df.columns]
+        columns = list(df.columns)
+        # 先用前两列做一次完整校验，失败就原样退出
+        array = self._read_columns(df, columns[0], columns[1])
+        # ---- 到这里为止没有改动任何界面状态 ----
         self.df = df
         self.path = Path(path)
         self.file_label.set(self.path.name)
-        self.xbox["values"] = self.ybox["values"] = list(df.columns)
-        self.xcol.set(df.columns[0])
-        self.ycol.set(df.columns[1])
-        self.use_columns()
+        self.xbox["values"] = self.ybox["values"] = columns
+        self.xcol.set(columns[0])
+        self.ycol.set(columns[1])
+        self._commit_array(array, columns[0], columns[1])
 
-    def use_columns(self):
-        if self.df is None:
-            raise ValueError("Open a CSV first.")
-        if self.xcol.get() == self.ycol.get():
+    @staticmethod
+    def _read_columns(df, x_name, y_name):
+        """从 DataFrame 取两列，清洗并排序；不合法就抛错。"""
+        if x_name == y_name:
             raise ValueError("Choose distinct X and Y columns.")
-        a = self.df[[self.xcol.get(), self.ycol.get()]].apply(
+        a = df[[x_name, y_name]].apply(
             pd.to_numeric, errors="coerce"
         ).to_numpy(float)
         a = a[np.isfinite(a).all(axis=1)]
         a = a[np.argsort(a[:, 0], kind="stable")]
         validate_data(a[:, 0], a[:, 1])
-        self.x, self.y = a.T
-        self.included = np.ones(len(a), bool)
-        self.labels = (self.xcol.get(), self.ycol.get())
+        return a
+
+    def _commit_array(self, array, x_name, y_name):
+        """校验通过后的一次性状态提交。"""
+        self.x, self.y = array.T
+        self.included = np.ones(len(array), bool)
+        self.labels = (x_name, y_name)
         self.reset_bounds()
         for lock in self.locked:
             lock.set(False)
         self.p = self.errors = self.fit_bounds = None
         self.full_range()
+
+    def use_columns(self):
+        if self.df is None:
+            raise ValueError("Open a CSV first.")
+        # 同样先校验——选错列时不能把旧数据换成半成品
+        array = self._read_columns(self.df, self.xcol.get(), self.ycol.get())
+        self._commit_array(array, self.xcol.get(), self.ycol.get())
 
     def selected(self):
         self.require_data()

@@ -1,17 +1,15 @@
 # Adding an experiment
 
-An experiment is a **JSON file plus a runner**. The file describes what to
-measure; the runner knows how to talk to the instruments and how to save the
-result. The menu and the parser both read a registry, so adding a new kind of
-experiment does not touch the windows.
+An experiment is **a JSON configuration file plus a runner**. The file says what
+to measure; the runner knows how to drive the instruments and how to save the
+result.
 
-There are two different jobs here, and they are usually confused:
+Two different jobs live here, and they get confused:
 
-1. **Writing a new experiment file** for a kind that already exists — you only
-   edit JSON.
-2. **Adding a new kind of experiment** — you write a runner and register it.
+1. **Writing a new configuration** for a kind that already exists — JSON only.
+2. **Adding a new kind** — metadata, a validator, a runner, and a window.
 
-## 1. The file format
+## 1. The configuration file
 
 ```json
 {
@@ -20,8 +18,8 @@ There are two different jobs here, and they are usually confused:
   "title": "Laser power vs drive voltage",
   "mode": "placeholder",
   "instruments": {
-    "source": {"model": "EXP-LD-2", "address": "COM5"},
-    "meter": {"model": "EXP-PM100", "address": "COM6"}
+    "daq": {"model": "daq_default", "address": "local"},
+    "power_meter": {"model": "pm100d_default", "address": "USB0::0x1313::0x8078"}
   },
   "parameters": {
     "sweep": {"start_v": 0.0, "stop_v": 1.0, "step_v": 0.1,
@@ -34,144 +32,203 @@ There are two different jobs here, and they are usually confused:
 }
 ```
 
-### Outer fields (every experiment)
+### Outer fields
 
 | Field | Meaning |
 | --- | --- |
-| `schema_version` | Currently `1`. The loader rejects anything it does not know. |
-| `experiment_type` | Registry key. Decides which runner and which parameter schema. |
-| `title` | Shown in the window and used as the results folder name. |
+| `schema_version` | Currently `1`. Unknown versions are rejected. |
+| `experiment_type` | Registry key — decides the parameter schema and the runner. |
+| `title` | Shown in the window and used for the results folder name. |
 | `mode` | `"placeholder"` uses simulated devices; `"real"` uses the instruments. |
-| `instruments` | Role name → `{model, address}`. Every role the runner needs must be present. |
-| `parameters` | Free-form, validated by the runner. |
+| `instruments` | Role key → `{model, address}`. Every **required** role must be present. |
+| `parameters` | Free-form, checked by the type's validator. |
 | `results` | `{"directory": null}` means "ask me at save time". |
 
-### Parameter validation
+The `instruments` keys must match the `InstrumentRole.key` values of the
+registered type. For the built-in experiment those are `daq` and `power_meter`.
+
+### Parameter validation is strict
 
 Unknown keys are **rejected**, not ignored. A typo like `minimum_wait` instead of
-`minimum_wait_s` should fail loudly when the file is loaded, not silently fall
-back to a default and measure something you did not ask for.
+`minimum_wait_s` should fail when the file is loaded, not silently fall back to a
+default and measure something you did not ask for.
 
 ## 2. Where results go
 
 ```
 results/<title>-<timestamp>/
     config.json      the exact file that was run
-    raw.csv          every reading, including the ones that failed stability
+    raw.csv          every reading, including ones that failed stability
     summary.csv      one row per sweep point
     run.log          timing and diagnostics
 ```
 
-`raw.csv` keeps the rejected readings so the stability criterion can be
-re-examined later. Do not discard them.
+`raw.csv` deliberately keeps the rejected readings so the stability criterion can
+be re-examined later. Do not discard them.
 
-## 3. Adding a new kind of experiment
+## 3. Adding a new kind
 
-### 3.1 Write the runner: `core/experiments/<name>.py`
+### 3.1 The registry types
 
-A runner is a class with three responsibilities: validate parameters, run the
-sweep, and write results. It must not import Qt.
+```python
+@dataclass(frozen=True)
+class InstrumentRole:
+    key: str
+    label: str
+    required: bool = True
+    hint: str = ""
+
+
+@dataclass
+class ExperimentType:
+    key: str
+    title: str
+    description: str
+    instruments: tuple[InstrumentRole, ...]
+    default_parameters: dict[str, Any] = field(default_factory=dict)
+    supports: tuple[str, ...] = ()          # "pause_resume", "manual_adjust", ...
+    help_path: str | None = None            # repo-relative README
+    validator: Callable[[dict[str, Any]], None] | None = None
+```
+
+Note what is **not** in `ExperimentType`: there is no `runner` field and no
+`window` field. Registration supplies metadata and validation only. The runner is
+imported by your own code, and the window is wired in step 3.3.
+
+### 3.2 Write the module: `core/experiments/<name>.py`
 
 ```python
 from __future__ import annotations
 
-from core.experiments.registry import ExperimentType, register
+from typing import Any
+
+from core.experiments.registry import (
+    ExperimentType, InstrumentRole, register,
+)
+
+TYPE_KEY = "voltage_sweep"
+
+DEFAULT_PARAMETERS = {
+    "sweep": {"start_v": 0.0, "stop_v": 1.0, "step_v": 0.1},
+    "acquisition": {"readings_per_point": 10},
+}
 
 
-class VoltageSweep:
-    """Drive a source, read a meter, save a curve."""
+def validate_parameters(parameters: dict[str, Any]) -> None:
+    """Raise ValueError with a message the user can act on."""
+    sweep = parameters.get("sweep")
+    if not isinstance(sweep, dict):
+        raise ValueError("parameters.sweep must be an object.")
+    for key in ("start_v", "stop_v", "step_v"):
+        if key not in sweep:
+            raise ValueError(f"parameters.sweep.{key} is required.")
+    if sweep["step_v"] <= 0:
+        raise ValueError("parameters.sweep.step_v must be positive.")
+    acquisitions = parameters.get("acquisition", {})
+    if int(acquisitions.get("readings_per_point", 1)) < 1:
+        raise ValueError(
+            "parameters.acquisition.readings_per_point must be at least 1.")
+
+
+class VoltageSweepRunner:
+    """Runs a sweep. No Qt, no widgets."""
 
     def __init__(self, config) -> None:
         self.config = config
 
-    def validate(self) -> None:
+    def run(self, devices, progress=None) -> None:
+        progress = progress or (lambda _fraction, _message: None)
         sweep = self.config.parameters["sweep"]
-        if sweep["step_v"] <= 0:
-            raise ValueError("step_v must be positive.")
+        count = max(1, int(round(
+            (sweep["stop_v"] - sweep["start_v"]) / sweep["step_v"])) + 1)
+        try:
+            for index in range(count):
+                volts = sweep["start_v"] + index * sweep["step_v"]
+                devices["source"].set_voltage(volts)
+                devices["meter"].read_power()
+                progress((index + 1) / count, f"{volts:.3f} V")
+        finally:
+            # A final state in a finally block means an exception mid-sweep
+            # still leaves the source where the user asked.
+            devices["source"].set_voltage(0.0)
 
-    def run(self, devices, progress=None) -> "Result":
-        progress = progress or (lambda _f, _m: None)
-        voltages = self._voltages()
-        rows = []
-        for index, volts in enumerate(voltages):
-            devices["source"].set_voltage(volts)
-            reading = devices["meter"].read_power()
-            rows.append((volts, reading))
-            progress(index / len(voltages), f"{volts:.3f} V")
-        return self._build(rows)
 
-    def _voltages(self):
-        sweep = self.config.parameters["sweep"]
-        start, stop = sweep["start_v"], sweep["stop_v"]
-        step = sweep["step_v"]
-        values = []
-        volts = start
-        while volts <= stop + 1e-12:
-            values.append(round(volts, 12))
-            volts += step
-        return values
+register(ExperimentType(
+    key=TYPE_KEY,
+    title="Voltage sweep",
+    description="Sweep a source voltage and record a meter reading at each point.",
+    instruments=(
+        InstrumentRole(key="source", label="Voltage source",
+                       hint="Supplies the control voltage"),
+        InstrumentRole(key="meter",  label="Power meter",
+                       hint="Reads the response"),
+    ),
+    default_parameters=DEFAULT_PARAMETERS,
+    supports=(),
+    help_path="experiments/voltage_sweep/README.md",
+    validator=validate_parameters,
+))
 ```
 
 **Rules for the runner**
 
-- `validate()` raises `ValueError` with a message the user can act on.
-- `run()` takes a `progress` callback and never touches the UI directly.
-- **The final state must be safe.** If the file specifies a final voltage, apply
-  it in a `finally:` block so an exception mid-sweep still leaves the source
-  where the user asked.
+- `validate_parameters` raises `ValueError` with an actionable message.
+- `run()` takes a `progress` callback and never touches the UI.
+- **The final state must be safe**, in a `finally:` block.
 - Units are SI at the boundary.
-- Anything that can take longer than a second must report progress.
+- Anything that can take longer than a second reports progress.
 
-### 3.2 Register it
+### 3.3 Register the module and wire the window
 
-```python
-register(ExperimentType(
-    key="voltage_sweep",
-    title="Voltage sweep",
-    summary="Sweep a source voltage and record a meter reading at each point.",
-    runner="core.experiments.voltage_sweep:VoltageSweep",
-    roles=("source", "meter"),
-    window="ui.experiments.voltage_sweep_window:VoltageSweepWindow",
-))
-```
-
-`key` is what goes in `experiment_type`. `roles` is the set of instrument role
-names the runner expects. The window is what the Experiment page opens; if you
-omit it, the generic file editor is used.
-
-Registration happens at import time, so add the module to
-`core/experiments/__init__.py`:
+Import it in `core/experiments/__init__.py` so registration actually happens:
 
 ```python
-from core.experiments import voltage_sweep  # noqa: F401  (registers)
+from core.experiments import voltage_sweep  # noqa: F401  (registers on import)
 ```
 
-### 3.3 The window (optional)
+Then add the window branch. `ExperimentHubPage._open_window()` currently
+constructs `LaserPowerWindow` for every type — registration alone does **not**
+give you a generic execution window:
+
+```python
+# ui/pages/experiment_hub_page.py
+def _open_window(self, key: str):
+    if key == "voltage_sweep":
+        from ui.experiments.voltage_sweep_window import VoltageSweepWindow
+        return VoltageSweepWindow()
+    from ui.experiments.laser_power_window import LaserPowerWindow
+    return LaserPowerWindow()
+```
+
+Preserve that method's existing window-reference and lifecycle handling.
+
+### 3.4 The window
 
 If the parameters are more than a handful of numbers, write a small form under
 `ui/experiments/` that builds and saves the JSON above. It should:
 
-- Validate on save, using the runner's own `validate()`.
-- Never connect to instruments — that is the run button's job.
+- Validate on save using the **same** `validate_parameters` the registry holds.
+- Never connect to instruments — that is the Run button's job.
 - Show the resolved output directory before starting.
+- Run the sweep on a worker (the runner is synchronous and will block otherwise).
 
 ## 4. Running
 
-```bash
-# from the GUI: Experiment -> Open file -> Run
-python main.py
+```text
+python main.py            -> Experiment -> Open file -> Run
 ```
 
-`placeholder` mode is the intended first run: it exercises the whole pipeline
-(device selection, sweep loop, stability check, CSV writing) without hardware.
+`placeholder` mode is the intended first run: it exercises the whole pipeline —
+device binding, sweep loop, stability check, CSV writing — without hardware.
 
 ## 5. Tests
 
-- `validate()` rejects each field you said it would.
+- `validate_parameters` rejects each field you claimed it would.
 - The sweep produces the expected number of points, including the endpoint
   behaviour you chose.
 - A failure mid-run still applies the final-state command.
 - The placeholder devices make the run deterministic enough to assert on.
 
-Put them in `tests/test_experiments_<name>.py` and use
-`tests/fixtures/` for sample configs.
+Put them in `tests/test_experiments_<name>.py`. The existing implementation is
+`core/experiments/wetlab_laser.py` + `core/experiments/laser_power_curve.py`
+with `tests/test_experiments.py`, and is worth reading before writing a new one.

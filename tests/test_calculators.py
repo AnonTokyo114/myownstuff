@@ -214,5 +214,75 @@ class HubPageTests(unittest.TestCase):
             page.deleteLater()
 
 
-if __name__ == "__main__":
-    unittest.main()
+class CrossUnitConsistencyTests(unittest.TestCase):
+    """同一条曲线换单位后必须得到同样的结果。
+
+    回归：y 在 nW 量级时，曲线拟合的 cost 已经小到 1e-18，相对容差第一
+    次评估就满足，参数停在初值上 —— 一个看不出问题的"假收敛"。
+    """
+
+    def _fit_scaled(self, factor):
+        rng = np.random.default_rng(7)
+        x = np.linspace(635.0, 639.0, 600)
+        base = 1e-7 + 3e-6 / (1 + ((x - 637.2) / 0.25) ** 2)
+        y = (base + rng.normal(0, 2e-8, x.size)) * factor
+        start = L.initial_guess(x, y)
+        result, errors, nfev, _msg = L.fit_model(
+            x, y, start, np.array([False] * 4, bool))
+        return x, y, result, errors, nfev
+
+    def test_all_scales_reach_the_same_peak(self):
+        results = {}
+        for label, factor in (("W", 1.0), ("nW", 1e-3), ("pW", 1e-6)):
+            with self.subTest(scale=label):
+                _x, _y, result, _e, nfev = self._fit_scaled(factor)
+                self.assertGreater(nfev, 1,
+                                   f"{label}: 一步就停，说明没真正优化")
+                self.assertAlmostEqual(result[2], 637.2, delta=0.01)
+                self.assertAlmostEqual(result[3], 0.25, delta=0.02)
+                results[label] = (result[2], result[3])
+        centres = [v[0] for v in results.values()]
+        widths = [v[1] for v in results.values()]
+        self.assertLess(max(centres) - min(centres), 1e-6,
+                        f"换单位改变了峰位: {results}")
+        self.assertLess(max(widths) - min(widths), 1e-6,
+                        f"换单位改变了线宽: {results}")
+
+    def test_amplitudes_scale_with_the_data(self):
+        """还原后的 A 必须跟着单位走，不是永远 3e-6。"""
+        _x, _y, wide, _e, _n = self._fit_scaled(1.0)
+        _x2, _y2, narrow, _e2, _n2 = self._fit_scaled(1e-3)
+        self.assertAlmostEqual(wide[1] / narrow[1], 1e3, delta=1e-2)
+
+
+class ColumnReadingTests(unittest.TestCase):
+    """_read_columns 是纯函数，可以在没有 Tkinter 的情况下测。"""
+
+    def test_rejects_identical_columns(self):
+        import pandas as pd
+        frame = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+        with self.assertRaises(ValueError):
+            L.App._read_columns(frame, "a", "a")
+
+    def test_rejects_too_few_distinct_x(self):
+        import pandas as pd
+        frame = pd.DataFrame({"x": [1, 1, 1], "y": [2, 3, 4]})
+        with self.assertRaises(ValueError):
+            L.App._read_columns(frame, "x", "y")
+
+    def test_rejects_non_numeric(self):
+        import pandas as pd
+        frame = pd.DataFrame({"x": list(range(10)),
+                              "y": ["bad"] * 10})
+        with self.assertRaises(ValueError):
+            L.App._read_columns(frame, "x", "y")
+
+    def test_sorts_and_drops_non_finite_rows(self):
+        import pandas as pd
+        frame = pd.DataFrame({
+            "x": [6.0, 1.0, 2.0, 5.0, 4.0, 3.0, float("nan")],
+            "y": [60.0, 10.0, 20.0, 50.0, 40.0, 30.0, 99.0],
+        })
+        array = L.App._read_columns(frame, "x", "y")
+        self.assertEqual(array.shape, (6, 2))
+        self.assertEqual(list(array[:, 0]), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
