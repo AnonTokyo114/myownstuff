@@ -562,7 +562,7 @@ class PeriodsAndFramesTests(unittest.TestCase):
     def test_eight_frames_are_all_used(self):
         """回归：固定 [:4] 时 8 帧只看到前 4 帧，差分取错帧。"""
         camera = FakeHarvester().create(0)
-        camera._n_frames = 8
+        camera.node_map.AcquisitionBurstFrameCount.value = 8
         strategy = IntensityStrategy(camera.remote_device.node_map)
         strategy.initial_setup(100, 8)
         camera.start()
@@ -573,12 +573,13 @@ class PeriodsAndFramesTests(unittest.TestCase):
     def test_frame_count_must_match_the_payload(self):
         """声明的帧数与实际组件数不符要报错。"""
         camera = FakeHarvester().create(0)
-        camera._n_frames = 8
         strategy = IntensityStrategy(camera.remote_device.node_map)
-        strategy.initial_setup(100, 4)      # 声明 4，载荷给 8
+        strategy.initial_setup(100, 4)      # 声明 4
+        # 载荷给 8 —— 现在只能靠显式注入制造这种不一致
+        camera.override_frame_count = 8
         camera.start()
         burst = strategy.acquire_burst(camera, 3.0)
-        # 现在按载荷走，所以是 8 帧 —— 这里只是确认不会静默截断
+        # 策略层处理完整载荷；不一致由 session 拒绝
         self.assertEqual(burst.shape[0], 8)
 
 
@@ -715,7 +716,7 @@ class PayloadFrameCountTests(unittest.TestCase):
         session = CameraSession(FakeHarvester, connect_retries=1)
         self.addCleanup(session.close)
         session.connect(IntensityConfig(n_frames=8))
-        session._camera._n_frames = 4          # 相机只给 4 帧
+        session._camera.override_frame_count = 4   # 相机只给 4 帧
         with self.assertRaises(CameraError) as ctx:
             session.acquire_once()
         self.assertIn("4 frames", str(ctx.exception))
@@ -726,7 +727,7 @@ class PayloadFrameCountTests(unittest.TestCase):
         session = CameraSession(FakeHarvester, connect_retries=1)
         self.addCleanup(session.close)
         session.connect(IntensityConfig(n_frames=4))
-        session._camera._n_frames = 8
+        session._camera.override_frame_count = 8
         with self.assertRaises(CameraError):
             session.acquire_once()
 
@@ -787,6 +788,84 @@ class StaleFrameTests(unittest.TestCase):
         self.addCleanup(session.close)
         session.connect()
         self.assertEqual(session._camera.drain_count, 0)
+
+
+class QuiesceFailureTests(unittest.TestCase):
+    """清理失败必须阻止配置提交。"""
+
+    def setUp(self):
+        import os
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        import os
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def _session(self):
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect(IntensityConfig(ref_frequency_hz=7000))
+        return session
+
+    def test_stop_failure_blocks_the_configuration_change(self):
+        """回归：stop() 失败被吞，新配置照写，旧帧被标成新配置。"""
+        session = self._session()
+        camera = session._camera
+        camera.fail_stop = "stop failed"
+        with self.assertRaises(CameraError) as ctx:
+            session.configure(IntensityConfig(ref_frequency_hz=6000))
+        self.assertIn("Could not stop", str(ctx.exception))
+        self.assertEqual(session.state, SessionState.ERROR)
+        # 配置没有换过去
+        self.assertEqual(session.config.ref_frequency_hz, 7000)
+
+    def test_drain_failure_blocks_the_configuration_change(self):
+        session = self._session()
+        camera = session._camera
+        camera.fail_drain = "drain failed"
+        with self.assertRaises(CameraError) as ctx:
+            session.configure(IntensityConfig(ref_frequency_hz=6000))
+        self.assertIn("Could not clear", str(ctx.exception))
+        self.assertEqual(session.state, SessionState.ERROR)
+        self.assertEqual(session.config.ref_frequency_hz, 7000)
+
+    def test_a_clean_quiesce_still_allows_the_change(self):
+        session = self._session()
+        session.configure(IntensityConfig(ref_frequency_hz=6000))
+        self.assertEqual(session.state, SessionState.IDLE)
+        self.assertEqual(session.config.ref_frequency_hz, 6000)
+
+
+class SimulatorFollowsTheNodeTests(unittest.TestCase):
+    """模拟器的帧数必须来自节点，和真实相机一致。"""
+
+    def test_simulated_session_honours_the_frame_count(self):
+        """回归：模拟器始终生成 4 帧，8 帧配置每次都报错。"""
+        with SimulatedSession() as session:
+            session.connect(IntensityConfig(n_frames=8))
+            packet = session.acquire_once()
+            self.assertEqual(packet.config.n_frames, 8)
+
+    def test_reconfiguring_the_simulator_changes_the_frame_count(self):
+        with SimulatedSession() as session:
+            session.connect(IntensityConfig(n_frames=4))
+            session.acquire_once()
+            session.configure(IntensityConfig(n_frames=8))
+            packet = session.acquire_once()
+            self.assertEqual(packet.config.n_frames, 8)
+
+    def test_a_mismatch_is_still_reproducible_by_injection(self):
+        """帧数不符仍然可测，但要显式注入。"""
+        with SimulatedSession() as session:
+            session.connect(IntensityConfig(n_frames=8))
+            session._session._camera.override_frame_count = 4
+            with self.assertRaises(CameraError):
+                session.acquire_once()
 
 
 if __name__ == "__main__":

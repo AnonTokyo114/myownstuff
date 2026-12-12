@@ -271,16 +271,23 @@ class CameraSession:
         camera = self._camera
         if camera is None:
             return
+        # **失败必须传出去**。吞掉的后果很具体：队列里的旧帧还在，新配置
+        # 照写，于是下一次采集把 7000 Hz 的数据标成 6000 Hz。
         try:
             camera.stop()
-        except Exception:                            # noqa: BLE001
-            pass
+        except Exception as exc:                     # noqa: BLE001
+            raise CameraError(
+                f"Could not stop acquisition before reconfiguring: {exc}. "
+                f"The configuration was not changed.") from exc
         drain = getattr(camera, "drain", None)
         if callable(drain):
             try:
                 drain()
-            except Exception:                        # noqa: BLE001
-                pass
+            except Exception as exc:                 # noqa: BLE001
+                raise CameraError(
+                    f"Could not clear the frame queue before "
+                    f"reconfiguring: {exc}. The configuration was not "
+                    f"changed.") from exc
 
     def plan_for(self, config: IntensityConfig):
         """The timing plan without touching the camera (for the UI).
