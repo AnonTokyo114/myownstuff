@@ -16,6 +16,43 @@ from PySide6.QtWidgets import (
 )
 from ui.version import HOME_FOOTER
 
+#: 首页卡片：``(page key, icon, title, description)``。
+#:
+#: **必须覆盖 ``ui.main_window.PAGES`` 里除 ``home`` 之外的每一项** ——
+#: 之前这里是硬编码的，加了页面却忘了加卡片，侧边栏有、首页没有。
+#: ``tests/test_home_cards.py`` 会检查这一点。
+HOME_CARDS = [
+    ("calculus", "∫", "Calculus",
+     "Definite / indefinite integrals, derivatives, partial derivatives "
+     "and Taylor expansions — numeric and symbolic, with LaTeX output."),
+    ("formula", "∑", "Formula Renderer",
+     "Turn LaTeX source into a transparent PNG for slides and reports."),
+    ("optics", "◇", "Optics",
+     "Three optical models in separate windows: ideal thin lens "
+     "(quick layout arithmetic), surface ray tracing (EFL/BFL, spot "
+     "size, best focus, spherical aberration), and Fourier optics "
+     "(planned)."),
+    ("experiment", "⚗", "Experiment",
+     "Run a registered experiment: bind its instruments, set the "
+     "parameters, and watch the curve build up. Load or save "
+     ".experiment.json files."),
+    ("matrix", "▦", "Matrix Calculator",
+     "Eigen-decomposition, matrix arithmetic, 1D eigenfunctions and "
+     "parameter sweeps — numeric and symbolic."),
+    ("plotter", "📈", "Plotter",
+     "Load a CSV/TSV and plot its columns: line, scatter, bar, step or "
+     "stem, single or stacked subplots."),
+    ("calculators", "🧮", "Other Calculators",
+     "Standalone analysis tools, each in its own window. Currently a "
+     "single-Lorentzian fitting workbench for CSV data."),
+    ("device", "⚙", "Device Interface",
+     "Launch the laboratory instruments. Stage (ASI LX-4000), filter "
+     "wheel (Thorlabs FW102C) and NI-DAQ (analog outputs, photon "
+     "counting, pulse generator) are implemented; camera, laser and "
+     "oscilloscope are placeholders. Each opens in its own window and "
+     "can also run standalone from a terminal."),
+]
+
 
 class NavCard(QFrame):
     """可点击的功能卡片：图标 + 标题 + 一句说明。"""
@@ -96,36 +133,7 @@ class HomePage(QWidget):
         grid.setSpacing(14)
         grid.setContentsMargins(0, 0, 0, 0)
 
-        cards = [
-            ("calculus", "∫", "Calculus",
-             "Definite / indefinite integrals, derivatives, partial derivatives "
-             "and Taylor expansions — numeric and symbolic, with LaTeX output."),
-            ("formula", "∑", "Formula Renderer",
-             "Turn LaTeX source into a transparent PNG for slides and reports."),
-            ("optics", "◇", "Optics",
-             "Three optical models in separate windows: ideal thin lens "
-             "(quick layout arithmetic), surface ray tracing (EFL/BFL, spot "
-             "size, best focus, spherical aberration), and Fourier optics "
-             "(planned)."),
-            ("experiment", "⚗", "Experiment",
-             "Run a registered experiment: bind its instruments, set the "
-             "parameters, and watch the curve build up. Load or save "
-             ".experiment.json files."),
-            ("matrix", "▦", "Matrix Calculator",
-             "Eigen-decomposition, matrix arithmetic, 1D eigenfunctions and "
-             "parameter sweeps — numeric and symbolic."),
-            ("plotter", "📈", "Plotter",
-             "Load a CSV/TSV and plot its columns: line, scatter, bar, step or "
-             "stem, single or stacked subplots."),
-            ("device", "⚙", "Device Interface",
-             "Launch the laboratory instruments. Stage (ASI LX-4000), filter "
-             "wheel (Thorlabs FW102C) and NI-DAQ (analog outputs, photon "
-             "counting, pulse generator) are implemented; camera, laser and "
-             "oscilloscope are placeholders. Each opens in its own window and "
-             "can also run standalone from a terminal."),
-        ]
-
-        for index, (key, icon, name, desc) in enumerate(cards):
+        for index, (key, icon, name, desc) in enumerate(HOME_CARDS):
             card = NavCard(key, icon, name, desc)
             card.clicked.connect(self.navigate.emit)
             grid.addWidget(card, index // 3, index % 3)
