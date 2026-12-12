@@ -1,0 +1,178 @@
+"""A fake Harvester and camera.
+
+Enough of the real API for the session to run end to end without the vendor SDK
+or a physical camera: a node map with attribute access, ``create``, ``start``,
+``fetch`` returning a buffer of ``uint16`` components, ``stop`` and ``destroy``.
+
+The tests use this directly. ``sim.py`` wraps it behind the same interface the
+real backend offers, so the UI can be developed without hardware.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+#: Rows and columns the fake sensor reports.
+DEFAULT_HEIGHT = 64
+DEFAULT_WIDTH = 80
+
+
+class FakeNode:
+    """One GenICam node: only ``.value`` matters here."""
+
+    def __init__(self, value=None) -> None:
+        self.value = value
+
+
+class FakeNodeMap:
+    """Attribute access creates nodes on demand, like a real node map.
+
+    Real GenICam raises for an unknown feature; creating on demand keeps the
+    fake permissive so a strategy that touches a new register does not break the
+    simulation. The tests assert on the values, not on the access pattern.
+    """
+
+    def __init__(self) -> None:
+        self.__dict__["_nodes"] = {}
+
+    def __getattr__(self, name: str) -> FakeNode:
+        nodes = self.__dict__["_nodes"]
+        if name not in nodes:
+            nodes[name] = FakeNode()
+        return nodes[name]
+
+    def known(self, name: str) -> bool:
+        return name in self.__dict__["_nodes"]
+
+    def value_of(self, name: str, default=None):
+        node = self.__dict__["_nodes"].get(name)
+        return default if node is None else node.value
+
+    def reset(self) -> None:
+        self.__dict__["_nodes"] = {}
+
+
+class FakeComponent:
+    def __init__(self, data: np.ndarray) -> None:
+        self.data = data
+
+
+class FakePayload:
+    def __init__(self, components) -> None:
+        self.components = list(components)
+
+
+class FakeBuffer:
+    def __init__(self, payload: FakePayload) -> None:
+        self.payload = payload
+
+    def __enter__(self) -> "FakeBuffer":
+        return self
+
+    def __exit__(self, *_exc) -> bool:
+        return False
+
+
+class FakeRemoteDevice:
+    def __init__(self, node_map: FakeNodeMap) -> None:
+        self.node_map = node_map
+
+
+class FakeCamera:
+    """A camera that produces deterministic frames."""
+
+    def __init__(self, height: int = DEFAULT_HEIGHT,
+                 width: int = DEFAULT_WIDTH, seed: int = 1234,
+                 n_frames: int = 4) -> None:
+        self.node_map = FakeNodeMap()
+        self.node_map.Height.value = height
+        self.node_map.Width.value = width
+        self.remote_device = FakeRemoteDevice(self.node_map)
+        self._rng = np.random.default_rng(seed)
+        self._height = height
+        self._width = width
+        self._n_frames = max(4, n_frames)
+        self.started = False
+        self.destroyed = False
+        #: Set to raise on the next fetch, to exercise the error paths.
+        self.fail_next_fetch: str | None = None
+        #: Every fetch records how many times it was called.
+        self.fetch_count = 0
+
+    # ---- SDK surface --------------------------------------------------
+    def start(self) -> None:
+        if self.destroyed:
+            raise RuntimeError("camera destroyed")
+        self.started = True
+
+    def stop(self) -> None:
+        self.started = False
+
+    def destroy(self) -> None:
+        self.destroyed = True
+        self.started = False
+
+    def fetch(self, timeout=None) -> FakeBuffer:
+        if self.fail_next_fetch is not None:
+            message = self.fail_next_fetch
+            self.fail_next_fetch = None
+            raise TimeoutError(message) if "timeout" in message.lower() \
+                else RuntimeError(message)
+        if self.destroyed:
+            raise RuntimeError("camera destroyed")
+        if not self.started:
+            raise RuntimeError("camera not started")
+        self.fetch_count += 1
+        # A ramp plus noise, so differences are non-trivial but stable.
+        base = np.arange(self._height * self._width,
+                         dtype=np.uint16).reshape(self._height, self._width)
+        components = []
+        for _ in range(self._n_frames):
+            noise = self._rng.integers(0, 8, (self._height, self._width),
+                                       dtype=np.uint16)
+            components.append(FakeComponent((base + noise).astype(np.uint16)))
+        return FakeBuffer(FakePayload(components))
+
+    def drain(self) -> None:
+        """Pretend to flush the queue; the fake has nothing buffered."""
+        return None
+
+
+class FakeDeviceInfo:
+    def __init__(self, id_: str) -> None:
+        self.id_ = id_
+
+
+class FakeHarvester:
+    """Stands in for ``harvesters.core.Harvester``."""
+
+    def __init__(self, device_ids=None, height: int = DEFAULT_HEIGHT,
+                 width: int = DEFAULT_WIDTH, seed: int = 1234) -> None:
+        # **不能用 device_ids or [...]**：空列表是 falsy，会把
+        # "发现的设备是空的" 这条路径变成"有一个默认设备"。
+        if device_ids is None:
+            device_ids = ["DiaphusTL_DEV_192.168.2.78"]
+        self.device_info_list = [FakeDeviceInfo(id_) for id_ in device_ids]
+        self._height = height
+        self._width = width
+        self._seed = seed
+        self.added_files: list[str] = []
+        self.update_count = 0
+        self.created: list[FakeCamera] = []
+        #: Raise from ``update()`` to exercise discovery failures.
+        self.fail_update: str | None = None
+
+    def add_file(self, path: str) -> None:
+        self.added_files.append(path)
+
+    def update(self) -> None:
+        self.update_count += 1
+        if self.fail_update is not None:
+            message = self.fail_update
+            self.fail_update = None
+            raise RuntimeError(message)
+
+    def create(self, index: int) -> FakeCamera:
+        camera = FakeCamera(self._height, self._width, self._seed)
+        self.created.append(camera)
+        return camera

@@ -1,0 +1,21 @@
+# Heliotis C4 camera extras — install ONLY on the camera computer.
+#
+# The main application does not need any of these. `core/heliotis/` imports the
+# vendor binding lazily, so a machine without this file installed still starts
+# the GUI and uses every other device.
+#
+# Pin versions from the working installation on the lab computer before
+# upgrading. The producer (.cti) file is a separate vendor install, not a pip
+# package — set DIAPHUS_GENTL64_FILE to its path.
+#
+# Python 3.14 working for PM100D does not establish GenICam wheel or vendor
+# producer compatibility. Record the interpreter that already works with this
+# camera before changing anything.
+
+harvesters>=1.3
+genicam>=1.1
+packaging>=23.0
+
+# Display and export for the camera page (stage 2+).
+pyqtgraph>=0.13
+tifffile>=2023.7

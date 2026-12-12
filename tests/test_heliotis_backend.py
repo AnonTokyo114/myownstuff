@@ -1,0 +1,385 @@
+"""Heliotis C4 backend, stage 1: timing, arithmetic, session lifecycle.
+
+Runs entirely against ``FakeHarvester`` — no SDK, no camera, no Qt.
+
+The two defects the handoff report reproduced without hardware are pinned here
+by name: the exposure default that fails its own limit, and the unsigned
+subtraction that turns 10 - 20 into 65 526.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+
+from core.heliotis import (  # noqa: E402
+    CameraError,
+    CameraSession,
+    IntensityConfig,
+    SimulatedSession,
+    TimingPlan,
+)
+from core.heliotis.fake import FakeHarvester  # noqa: E402
+from core.heliotis.intensity import IntensityStrategy  # noqa: E402
+from core.heliotis.models import (  # noqa: E402
+    DEFAULT_EXPOSURE_US,
+    N_PERIODS,
+    crop_centre,
+    intensity_image,
+)
+from core.heliotis.session import (  # noqa: E402
+    CTI_ENV_VAR,
+    SessionState,
+    _load_harvester_class,
+)
+from core.heliotis.timing import (  # noqa: E402
+    frame_duration_us,
+    max_exposure_us,
+    safe_default_exposure,
+    timing_plan,
+    validate_timing,
+)
+
+
+class TimingTests(unittest.TestCase):
+    def test_frame_duration_at_the_default(self):
+        self.assertAlmostEqual(frame_duration_us(7000), 14285.714, places=3)
+
+    def test_max_exposure_matches_the_driver(self):
+        # 100/7000*1e6 - 1 - 1 = 14283.71...
+        self.assertAlmostEqual(max_exposure_us(7000), 14283.714, places=3)
+
+    def test_driver_default_is_rejected(self):
+        """INT 24 / 169-213: 140 000 µs fails at 7 kHz by its own check."""
+        with self.assertRaises(CameraError) as ctx:
+            validate_timing(7000, 140_000)
+        message = str(ctx.exception)
+        self.assertIn("14283", message.replace(",", ""))
+        self.assertIn("exceeds", message)
+
+    def test_widget_default_is_accepted(self):
+        """UI 133 passes 14 000 µs — the value the widget actually used."""
+        validate_timing(7000, 14_000)
+        plan = timing_plan(7000, 14_000)
+        self.assertEqual(plan.texp1_us, 14_000)
+        self.assertEqual(plan.tdead2_us, 283)
+
+    def test_frequency_range(self):
+        for bad in (304, 135_001):
+            with self.subTest(frequency=bad):
+                with self.assertRaises(CameraError):
+                    validate_timing(bad, 1000)
+
+    def test_exposure_range(self):
+        with self.assertRaises(CameraError):
+            validate_timing(7000, 0)
+        with self.assertRaises(CameraError):
+            validate_timing(7000, 400_000)
+
+    def test_register_order(self):
+        plan = timing_plan(7000, 14_000)
+        self.assertEqual(plan.register_values,
+                         (1, 14_000.0, 283.0, 1.0))
+
+    def test_safe_default_fits_every_frequency(self):
+        for frequency in (305, 1000, 7000, 135_000):
+            with self.subTest(frequency=frequency):
+                exposure = safe_default_exposure(frequency)
+                validate_timing(frequency, exposure)
+
+
+class SignedArithmeticTests(unittest.TestCase):
+    def test_difference_is_signed(self):
+        """INT 382-394 / 438: uint16 10-20 was 65 526."""
+        frames = np.zeros((4, 2, 2), dtype=np.uint16)
+        frames[1] = 10
+        frames[2] = 20
+        image = intensity_image(frames)
+        self.assertEqual(image.dtype, np.float64)
+        self.assertTrue(np.all(image == -10.0),
+                        f"expected -10, got {image.ravel()[0]}")
+
+    def test_uint16_alone_would_wrap(self):
+        """Demonstrates the bug being fixed, so the test cannot silently rot."""
+        frames = np.zeros((4, 2, 2), dtype=np.uint16)
+        frames[1] = 10
+        frames[2] = 20
+        naive = frames[1] - frames[-2]
+        self.assertEqual(int(naive.ravel()[0]), 65526)
+
+    def test_positive_difference(self):
+        frames = np.zeros((4, 3, 3), dtype=np.uint16)
+        frames[1] = 30
+        frames[2] = 10
+        self.assertTrue(np.all(intensity_image(frames) == 20.0))
+
+    def test_rejects_a_short_burst(self):
+        with self.assertRaises(CameraError):
+            intensity_image(np.zeros((2, 4, 4), dtype=np.uint16))
+
+
+class CropTests(unittest.TestCase):
+    def test_removes_the_requested_rows(self):
+        array = np.arange(20.0).reshape(10, 2)
+        cropped = crop_centre(array, 3)
+        self.assertEqual(cropped.shape, (4, 2))
+        np.testing.assert_array_equal(cropped, array[3:-3])
+
+    def test_refuses_to_over_crop(self):
+        with self.assertRaises(CameraError):
+            crop_centre(np.zeros((4, 2)), 3)
+
+    def test_zero_crop_is_a_no_op(self):
+        array = np.zeros((5, 2))
+        self.assertIs(crop_centre(array, 0), array)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_defaults_are_self_consistent(self):
+        config = IntensityConfig()
+        self.assertLess(config.exposure_us, config.max_exposure_us)
+        # 100/7000*1e6 = 14285.714...; 减掉 14000 + 1 + 1 剩 283.714
+        self.assertAlmostEqual(config.dead_time_us, 283.714, places=3)
+
+    def test_booleans_are_not_integers(self):
+        with self.assertRaises(CameraError):
+            IntensityConfig(ref_frequency_hz=True)
+
+    def test_needs_four_frames(self):
+        with self.assertRaises(CameraError):
+            IntensityConfig(n_frames=2)
+
+    def test_is_frozen(self):
+        config = IntensityConfig()
+        with self.assertRaises(Exception):
+            config.exposure_us = 1000          # type: ignore[misc]
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def _session(self, **kwargs):
+        session = CameraSession(FakeHarvester, connect_retries=1, **kwargs)
+        self.addCleanup(session.close)
+        return session
+
+    def test_connect_reaches_idle(self):
+        session = self._session()
+        self.assertEqual(session.state, SessionState.DISCONNECTED)
+        session.connect()
+        self.assertEqual(session.state, SessionState.IDLE)
+        self.assertIsNotNone(session.config)
+
+    def test_missing_env_var_is_explained(self):
+        os.environ.pop(CTI_ENV_VAR, None)
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        with self.assertRaises(CameraError) as ctx:
+            session.connect()
+        self.assertIn(CTI_ENV_VAR, str(ctx.exception))
+        self.assertEqual(session.state, SessionState.ERROR)
+
+    def test_unknown_ip_does_not_fall_back(self):
+        """INT 107 / LOCK 164: the driver silently used device zero."""
+        session = self._session()
+        with self.assertRaises(CameraError) as ctx:
+            session.connect(IntensityConfig(ip_address="10.0.0.99"))
+        message = str(ctx.exception)
+        self.assertIn("10.0.0.99", message)
+        self.assertIn("DiaphusTL_DEV_192.168.2.78", message,
+                      "错误里要列出实际发现的设备")
+        self.assertEqual(session.state, SessionState.ERROR)
+
+    def test_no_devices_is_reported(self):
+        session = CameraSession(lambda: FakeHarvester(device_ids=[]),
+                                connect_retries=1)
+        with self.assertRaises(CameraError) as ctx:
+            session.connect()
+        self.assertIn("no devices", str(ctx.exception).lower())
+
+    def test_acquire_produces_a_packet(self):
+        session = self._session()
+        session.connect()
+        packet = session.acquire_once()
+        self.assertEqual(packet.mode, "intensity")
+        self.assertEqual(packet.image.dtype, np.float64)
+        self.assertEqual(packet.shape, packet.image.shape)
+        self.assertEqual(packet.burst_id, 1)
+        self.assertGreater(packet.shape[0], 0)
+        self.assertEqual(session.state, SessionState.IDLE)
+
+    def test_burst_ids_increase(self):
+        session = self._session()
+        session.connect()
+        first = session.acquire_once()
+        second = session.acquire_once()
+        self.assertEqual((first.burst_id, second.burst_id), (1, 2))
+        self.assertTrue(second.superseded_by(second) is False)
+        self.assertTrue(first.superseded_by(second))
+
+    def test_configure_bumps_the_revision(self):
+        session = self._session()
+        session.connect()
+        before = session.session_revision
+        session.configure(IntensityConfig(exposure_us=10_000))
+        self.assertEqual(session.session_revision, before + 1)
+
+    def test_acquire_before_connect_is_refused(self):
+        session = self._session()
+        with self.assertRaises(Exception):
+            session.acquire_once()
+
+    def test_stop_is_idempotent(self):
+        session = self._session()
+        session.connect()
+        session.stop()
+        session.stop()
+        self.assertEqual(session.state, SessionState.IDLE)
+
+    def test_close_releases_handles(self):
+        session = self._session()
+        session.connect()
+        camera = session._camera
+        session.close()
+        self.assertTrue(camera.destroyed)
+        self.assertIsNone(session._camera)
+        self.assertEqual(session.state, SessionState.DISCONNECTED)
+
+    def test_status_is_a_snapshot(self):
+        session = self._session()
+        session.connect()
+        status = session.status()
+        self.assertEqual(status["state"], "idle")
+        self.assertIn("max_exposure_us", status["config"])
+        # 修改返回的 dict 不应影响会话
+        status["config"]["exposure_us"] = -1
+        self.assertGreater(session.config.exposure_us, 0)
+
+
+class SimulatedSessionTests(unittest.TestCase):
+    def test_end_to_end_without_sdk(self):
+        with SimulatedSession() as session:
+            session.connect()
+            packet = session.acquire_once()
+            self.assertEqual(packet.mode, "intensity")
+            self.assertTrue(session.status()["simulated"])
+
+    def test_simulator_does_not_leave_the_env_var_set(self):
+        previous = os.environ.get(CTI_ENV_VAR)
+        try:
+            with SimulatedSession() as session:
+                session.connect()
+            self.assertEqual(os.environ.get(CTI_ENV_VAR), previous)
+        finally:
+            if previous is not None:
+                os.environ[CTI_ENV_VAR] = previous
+
+
+class StrategyTests(unittest.TestCase):
+    """The register writes, against the fake node map."""
+
+    def _strategy(self):
+        camera = FakeHarvester().create(0)
+        return IntensityStrategy(camera.remote_device.node_map), camera
+
+    def test_initial_setup_writes_the_mode(self):
+        strategy, camera = self._strategy()
+        strategy.initial_setup()
+        node = camera.remote_device.node_map
+        self.assertEqual(node.DeviceOperationMode.value, "LockInCam")
+        self.assertEqual(node.LowLevelMode.value, "On")
+        self.assertEqual(node.Rotation.value, 270)
+        self.assertEqual(node.TriggerMode.value, "Off")
+        self.assertEqual(node.AcquisitionBurstFrameCount.value, 4)
+        self.assertEqual(node.LockInTargetTimeConstantNPeriods.value,
+                         N_PERIODS)
+
+    def test_initial_setup_is_idempotent(self):
+        strategy, camera = self._strategy()
+        strategy.initial_setup()
+        node = camera.remote_device.node_map
+        node.Rotation.value = 0          # 模拟被别处改掉
+        strategy.initial_setup()
+        self.assertEqual(node.Rotation.value, 0,
+                         "第二次调用不应重写节点")
+
+    def test_apply_timing_writes_four_floats(self):
+        strategy, camera = self._strategy()
+        plan = strategy.apply_timing(7000, 14_000)
+        node = camera.remote_device.node_map
+        self.assertEqual(node.LockInTargetReferenceFrequency.value, 7000)
+        # 最后一次写入的是 selector 4 的 texp2
+        self.assertEqual(node.S4DevFloatSelector.value, 4)
+        self.assertEqual(node.S4DevFloatValue.value, 1.0)
+        self.assertIsInstance(plan, TimingPlan)
+
+    def test_apply_timing_rejects_the_bad_default(self):
+        strategy, _camera = self._strategy()
+        with self.assertRaises(CameraError):
+            strategy.apply_timing(7000, 140_000)
+
+
+class HarvesterImportTests(unittest.TestCase):
+    def test_import_is_lazy_and_explained(self):
+        """没有 SDK 时给出的错误必须点名缺哪个包。"""
+        try:
+            _load_harvester_class()
+        except CameraError as exc:
+            self.assertIn("Harvesters", str(exc))
+        except Exception as exc:                          # noqa: BLE001
+            self.fail(f"unexpected error type: {type(exc).__name__}: {exc}")
+
+
+class PacketTests(unittest.TestCase):
+    def _packet(self, **overrides):
+        from core.heliotis.models import AcquisitionPacket
+        values = dict(
+            mode="intensity",
+            config=IntensityConfig(),
+            session_revision=1,
+            burst_id=1,
+            shape=(2, 2),
+            image=np.zeros((2, 2)),
+            host_time_s=0.0,
+        )
+        values.update(overrides)
+        return AcquisitionPacket(**values)
+
+    def test_rejects_a_shape_mismatch(self):
+        with self.assertRaises(CameraError):
+            self._packet(shape=(3, 3))
+
+    def test_rejects_a_non_float_image(self):
+        with self.assertRaises(CameraError):
+            self._packet(image=np.zeros((2, 2), dtype=np.uint16))
+
+    def test_rejects_non_finite(self):
+        image = np.zeros((2, 2))
+        image[0, 0] = np.nan
+        with self.assertRaises(CameraError):
+            self._packet(image=image)
+
+    def test_superseded_by_a_newer_revision(self):
+        old = self._packet(session_revision=1, burst_id=5)
+        new = self._packet(session_revision=2, burst_id=1)
+        self.assertTrue(old.superseded_by(new))
+        self.assertFalse(new.superseded_by(old))
+
+
+if __name__ == "__main__":
+    unittest.main()

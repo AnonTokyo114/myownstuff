@@ -1,0 +1,286 @@
+"""The SDK owner: one object that owns the camera handle.
+
+Nothing here imports Harvesters at module level. A machine without the vendor
+runtime can import this file, start the GUI and use every other device; the
+import happens inside ``connect()`` and the failure names the missing package.
+
+The session is not thread-safe by itself. The intended use, per the report, is
+one owner thread: the UI submits commands and this object runs them. Stage 1
+keeps it synchronous so it can be tested; the queueing and the Qt bridge come
+with the page.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from enum import Enum
+
+from core.heliotis.intensity import IntensityStrategy
+from core.heliotis.models import (
+    AcquisitionPacket,
+    CameraError,
+    CameraStateError,
+    IntensityConfig,
+    intensity_image,
+)
+from core.heliotis.timing import timing_plan
+
+#: Environment variable the vendor producer path is read from.
+CTI_ENV_VAR = "DIAPHUS_GENTL64_FILE"
+
+DEFAULT_CONNECT_RETRIES = 3
+DEFAULT_RETRY_DELAY_S = 0.0      # the driver waits 3 s; tests do not
+DEFAULT_FETCH_TIMEOUT_S = 3.0
+
+
+class SessionState(str, Enum):
+    DISCONNECTED = "disconnected"
+    CONNECTING = "connecting"
+    IDLE = "idle"
+    ACQUIRING = "acquiring"
+    STOPPING = "stopping"
+    ERROR = "error"
+
+
+def _load_harvester_class():
+    """Import the vendor binding, or explain why it is unavailable."""
+    try:
+        from harvesters.core import Harvester            # noqa: PLC0415
+    except ImportError as exc:
+        raise CameraError(
+            "Harvesters is not installed, so the Heliotis C4 cannot be "
+            "opened. Install the camera extras from "
+            "requirements-heliotis.txt on the camera computer. The rest of "
+            "the application works without it.") from exc
+    return Harvester
+
+
+class CameraSession:
+    """Owns one camera handle and the strategy that talks to it."""
+
+    def __init__(self, harvester_factory=None, *, connect_retries: int = 3,
+                 retry_delay_s: float = DEFAULT_RETRY_DELAY_S,
+                 fetch_timeout_s: float = DEFAULT_FETCH_TIMEOUT_S) -> None:
+        self._harvester_factory = harvester_factory or _load_harvester_class
+        self._connect_retries = max(1, int(connect_retries))
+        self._retry_delay_s = float(retry_delay_s)
+        self._fetch_timeout_s = float(fetch_timeout_s)
+
+        self._harvester = None
+        self._camera = None
+        self._strategy: IntensityStrategy | None = None
+        self._config: IntensityConfig | None = None
+        self._state = SessionState.DISCONNECTED
+        self._session_revision = 0
+        self._burst_id = 0
+        self._last_error: str | None = None
+        self._running = False
+
+    # ---- state -------------------------------------------------------
+    @property
+    def state(self) -> SessionState:
+        return self._state
+
+    @property
+    def config(self) -> IntensityConfig | None:
+        return self._config
+
+    @property
+    def session_revision(self) -> int:
+        return self._session_revision
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def status(self) -> dict:
+        """A cached snapshot — the UI must read this, not the node map."""
+        return {
+            "state": self._state.value,
+            "config": None if self._config is None else {
+                "ref_frequency_hz": self._config.ref_frequency_hz,
+                "exposure_us": self._config.exposure_us,
+                "n_periods": self._config.n_periods,
+                "n_frames": self._config.n_frames,
+                "frame_duration_us": self._config.frame_duration_us,
+                "max_exposure_us": self._config.max_exposure_us,
+            },
+            "session_revision": self._session_revision,
+            "burst_id": self._burst_id,
+            "last_error": self._last_error,
+        }
+
+    def _require(self, allowed: tuple[SessionState, ...]) -> None:
+        if self._state not in allowed:
+            raise CameraStateError(
+                f"Cannot do that while {self._state.value}; "
+                f"expected one of {[s.value for s in allowed]}.")
+
+    # ---- connect -----------------------------------------------------
+    def connect(self, config: IntensityConfig | None = None) -> None:
+        """Open the camera and put it in intensity mode."""
+        if self._state is not SessionState.DISCONNECTED:
+            raise CameraStateError(
+                f"Already {self._state.value}; disconnect first.")
+        config = config or IntensityConfig()
+        self._state = SessionState.CONNECTING
+        self._last_error = None
+        for attempt in range(1, self._connect_retries + 1):
+            try:
+                self._open(config)
+            except Exception as exc:                     # noqa: BLE001
+                self._cleanup_handles()
+                if attempt >= self._connect_retries:
+                    self._state = SessionState.ERROR
+                    self._last_error = str(exc)
+                    raise CameraError(
+                        f"Could not connect to the camera at "
+                        f"{config.ip_address}: {exc}") from exc
+                if self._retry_delay_s:
+                    time.sleep(self._retry_delay_s)
+                continue
+            self._config = config
+            self._session_revision += 1
+            self._burst_id = 0
+            self._state = SessionState.IDLE
+            return
+
+    def _open(self, config: IntensityConfig) -> None:
+        cti_file = os.environ.get(CTI_ENV_VAR)
+        if not cti_file:
+            raise CameraError(
+                f"Environment variable {CTI_ENV_VAR} is not set. It must "
+                f"point at the vendor GenTL producer (.cti) file.")
+
+        harvester = self._harvester_factory()
+        harvester.add_file(cti_file)
+        harvester.update()
+        self._harvester = harvester
+
+        infos = list(getattr(harvester, "device_info_list", []) or [])
+        identities = [getattr(info, "id_", "") for info in infos]
+        if not identities:
+            raise CameraError(
+                "The producer reported no devices. Check that the camera is "
+                "powered, on the same subnet, and that the .cti file matches "
+                "this installation.")
+
+        # **Do not fall back to device 0.** The supplied driver silently
+        # used the first camera when the requested IP was absent, which means
+        # a stale address quietly drives whatever is plugged in.
+        selected = None
+        for index, identity in enumerate(identities):
+            if config.ip_address in identity:
+                selected = index
+                break
+        if selected is None:
+            raise CameraError(
+                f"No device matching {config.ip_address}. Discovered: "
+                f"{identities}. Fix the address or the camera selection.")
+
+        camera = harvester.create(selected)
+        self._camera = camera
+        self._strategy = IntensityStrategy(camera.remote_device.node_map)
+        self._strategy.initial_setup()
+        self._strategy.apply_timing(config.ref_frequency_hz,
+                                    config.exposure_us)
+
+    # ---- configure ---------------------------------------------------
+    def configure(self, config: IntensityConfig):
+        """Apply new timing. Allowed while idle."""
+        self._require((SessionState.IDLE,))
+        if self._strategy is None:
+            raise CameraStateError("Not connected.")
+        plan = self._strategy.apply_timing(config.ref_frequency_hz,
+                                           config.exposure_us)
+        self._config = config
+        # A configuration change starts a new revision: packets captured with
+        # the old one are stale by definition.
+        self._session_revision += 1
+        self._burst_id = 0
+        return plan
+
+    def plan_for(self, config: IntensityConfig):
+        """The timing plan without touching the camera (for the UI)."""
+        return timing_plan(config.ref_frequency_hz, config.exposure_us)
+
+    # ---- acquire -----------------------------------------------------
+    def acquire_once(self) -> AcquisitionPacket:
+        """One burst. The caller stops by not calling it again."""
+        self._require((SessionState.IDLE,))
+        if self._camera is None or self._strategy is None:
+            raise CameraStateError("Not connected.")
+        if self._config is None:
+            raise CameraStateError("No configuration applied.")
+        self._state = SessionState.ACQUIRING
+        started = time.time()
+        try:
+            if not getattr(self._camera, "started", True):
+                self._camera.start()
+            burst = self._strategy.acquire_burst(
+                self._camera, self._fetch_timeout_s)
+            image = intensity_image(burst)
+            self._burst_id += 1
+            packet = AcquisitionPacket(
+                mode="intensity",
+                config=self._config,
+                session_revision=self._session_revision,
+                burst_id=self._burst_id,
+                shape=(int(image.shape[0]), int(image.shape[1])),
+                image=image,
+                host_time_s=started,
+                frame_ids=None,
+                notes=(
+                    "difference of frames 1 and -2 after cropping",
+                    "raw; no offset calibration applied",
+                ),
+            )
+        except Exception as exc:                         # noqa: BLE001
+            self._state = SessionState.IDLE
+            self._last_error = str(exc)
+            raise
+        self._state = SessionState.IDLE
+        return packet
+
+    # ---- stop / close ------------------------------------------------
+    def stop(self) -> None:
+        """Stop acquisition. Safe to call when already stopped."""
+        if self._state is SessionState.DISCONNECTED:
+            return
+        self._state = SessionState.STOPPING
+        try:
+            if self._camera is not None:
+                self._camera.stop()
+        finally:
+            self._running = False
+            if self._state is not SessionState.DISCONNECTED:
+                self._state = SessionState.IDLE
+
+    def close(self) -> None:
+        """Release the camera and the producer.
+
+        Synchronous in stage 1. The page will run it on the owner thread and
+        keep the device lease until it returns — the report's point is that
+        returning early while the worker is still alive is not enough.
+        """
+        self.stop()
+        self._cleanup_handles()
+        self._state = SessionState.DISCONNECTED
+        self._config = None
+        self._strategy = None
+
+    def _cleanup_handles(self) -> None:
+        camera, self._camera = self._camera, None
+        if camera is not None:
+            try:
+                camera.destroy()
+            except Exception:                            # noqa: BLE001
+                pass
+        self._harvester = None
+
+    def __enter__(self) -> "CameraSession":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
