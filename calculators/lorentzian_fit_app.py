@@ -229,8 +229,6 @@ def fit_model(x, y, p, locked, tol=1e-8, bounds=None):
     result[1] *= y_scale
     errors[0] *= y_scale
     errors[1] *= y_scale
-    # 基线是在拟合之前估计的常量，不参与协方差
-    errors[0] = np.nan
     # 锁定参数必须**严格**等于调用方给的值。归一化是 ÷y_scale 再 ×y_scale，
     # 1e-7 会变成 1.0000000000000001e-07 —— 对锁定这个承诺来说不可接受。
     result[locked] = locked_values[locked]
@@ -539,9 +537,16 @@ class App:
 
     @staticmethod
     def _any_usable_pair(df, columns) -> bool:
-        """是否存在任意一对可用的 X/Y 列。"""
-        for i, x_name in enumerate(columns):
-            for y_name in columns[i + 1:]:
+        """是否存在任意一对可用的 X/Y 列。
+
+        **两个方向都要试**：frequency（21 个不同值）在前、counts（只有
+        三个等级）在后时，"前作 X" 可用；反过来 counts 作 X 就会被
+        "至少五个不同 x" 拒绝。只试一个方向会漏掉前者。
+        """
+        for x_name in columns:
+            for y_name in columns:
+                if x_name == y_name:
+                    continue
                 try:
                     App._read_columns(df, x_name, y_name)
                 except ValueError:

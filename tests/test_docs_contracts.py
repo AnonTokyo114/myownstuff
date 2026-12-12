@@ -220,3 +220,75 @@ class DocSnippetExecutableTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GuidePageExampleTests(unittest.TestCase):
+    """把 docs/ADDING_A_DEVICE.en.md 里的页面示例**原样**跑一遍。
+
+    以前文档写的是不存在的 DeviceTaskRunner()，构造页面直接 NameError。
+    这里把那段代码抄进来执行，接口一变就红。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_documented_page_example_constructs(self):
+        from PySide6.QtWidgets import QLabel, QPushButton, QWidget
+
+        from ui.widgets.device_selector import DeviceSelector
+        from ui.workers import DeviceTaskSession
+
+        class ExampleMeterPage(QWidget):      # == the guide's snippet
+            def __init__(self) -> None:
+                super().__init__()
+                self._session = 0
+                self._busy = False
+                self._tasks = DeviceTaskSession(self)
+                self.selector = DeviceSelector(
+                    kind="examplemeter",
+                    device_options=self._device_options,
+                    hint="Choose 'Placeholder device' to try it without "
+                         "hardware.",
+                )
+                self.read_btn = QPushButton("Read")
+                self.read_btn.clicked.connect(self.read_once)
+                self.value_label = QLabel("—")
+                self.status = QLabel("")
+
+            @property
+            def device(self):
+                return self.selector.device
+
+            def _device_options(self) -> dict:
+                return {}
+
+            def read_once(self) -> None:
+                device = self.device
+                if device is None:
+                    self.status.setText("Connect first.")
+                    return
+                self._tasks.submit(
+                    device.read_value,
+                    on_done=lambda v: self.value_label.setText(f"{v:.6g}"),
+                    on_failed=lambda m: self.status.setText(
+                        f"Read failed: {m}"),
+                )
+
+        page = ExampleMeterPage()
+        try:
+            self.assertIsNone(page.device)
+            page.read_once()
+            self.assertEqual(page.status.text(), "Connect first.")
+            self.assertEqual(page._tasks.generation(), 0)
+        finally:
+            page.deleteLater()
+
+    def test_task_session_requires_session_and_device(self):
+        import inspect
+        from ui.workers import DeviceTaskSession
+        self.assertEqual(
+            list(inspect.signature(DeviceTaskSession.__init__).parameters),
+            ["self", "owner"],
+            "DeviceTaskSession 只接受 owner —— 文档里不能写成无参构造")

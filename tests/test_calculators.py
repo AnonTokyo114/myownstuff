@@ -122,11 +122,10 @@ class FitTests(unittest.TestCase):
                            "一步就返回说明 gtol 太松，参数没被优化")
         _, sse, r2 = L.metrics(x, y, result)
         self.assertGreater(r2, 0.99)
-        # y0 的基线是拟合前从两端估计的常量，不参与协方差，所以是 NaN；
-        # 其余三个参数必须有有限误差。
-        self.assertTrue(np.all(np.isfinite(errors[1:])),
-                        f'自由参数的误差应有限: {errors}')
-        self.assertTrue(np.isnan(errors[0]))
+        # 四个参数都是自由的，协方差应该给每一项一个有限误差 ——
+        # 包括基线。之前无条件把 errors[0] 清成 NaN，GUI 会显示 ± nan。
+        self.assertTrue(np.all(np.isfinite(errors)),
+                        f'自由参数的误差应全部有限: {errors}')
 
     def test_every_tolerance_converges(self):
         x, y = _synth()
@@ -364,3 +363,32 @@ class MultiColumnCsvTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BaselineErrorTests(unittest.TestCase):
+    """自由拟合时基线误差必须保留。
+
+    回归：曾经无条件执行 errors[0] = np.nan，含噪数据拟合正常但 GUI 显示
+    ± nan，CSV 那一列是空的，还误触发不确定度警告。
+    """
+
+    def _fit(self, locked):
+        rng = np.random.default_rng(7)
+        x = np.linspace(635.0, 639.0, 600)
+        y = (1e-7 + 3e-6 / (1 + ((x - 637.2) / 0.25) ** 2)
+             + rng.normal(0, 2e-8, x.size))
+        start = np.array([1e-7, 3e-6, 637.0, 0.2])
+        return L.fit_model(x, y, start, np.asarray(locked, bool))
+
+    def test_free_baseline_has_a_finite_error(self):
+        _result, errors, _n, _m = self._fit([False] * 4)
+        self.assertTrue(np.isfinite(errors[0]),
+                        f"自由基线没有误差: {errors}")
+        self.assertGreater(errors[0], 0.0)
+        self.assertTrue(np.all(np.isfinite(errors)))
+
+    def test_locked_baseline_has_no_error(self):
+        result, errors, _n, _m = self._fit([True, False, False, False])
+        self.assertTrue(np.isnan(errors[0]),
+                        "锁定的参数不应有误差")
+        self.assertEqual(result[0], 1e-7)

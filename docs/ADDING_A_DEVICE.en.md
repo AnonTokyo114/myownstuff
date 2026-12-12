@@ -210,10 +210,24 @@ DeviceSelector(*, kind, device_options=None, hint="", parent=None)
 The selector connects and disconnects itself; `selector.device` is the live
 object or `None`.
 
+The task guard is `DeviceTaskSession(owner)`. It reads two attributes off the
+owning widget: `owner._session` (an integer generation you bump on
+connect/disconnect/close) and `owner.device` (the live object, possibly `None`).
+A task whose generation or device no longer matches is dropped instead of
+touching the UI.
+
 ```python
+from ui.workers import DeviceTaskSession
+
+
 class ExampleMeterPage(QWidget):
     def __init__(self) -> None:
         super().__init__()
+        # Generation counter and task guard — required before any submit().
+        self._session = 0
+        self._busy = False
+        self._tasks = DeviceTaskSession(self)
+
         self.selector = DeviceSelector(
             kind="examplemeter",
             device_options=self._device_options,
@@ -223,13 +237,17 @@ class ExampleMeterPage(QWidget):
         self.read_btn.clicked.connect(self.read_once)
         self.value_label = QLabel("—")
         self.status = QLabel("")
-        self._tasks = DeviceTaskRunner()   # copy the wiring from stage_page.py
+
+    # DeviceTaskSession reads these two from the owner.
+    @property
+    def device(self):
+        return self.selector.device
 
     def _device_options(self) -> dict:
         return {}
 
     def read_once(self) -> None:
-        device = self.selector.device
+        device = self.device
         if device is None:
             self.status.setText("Connect first.")
             return
@@ -239,6 +257,12 @@ class ExampleMeterPage(QWidget):
             on_failed=lambda m: self.status.setText(f"Read failed: {m}"),
         )
 ```
+
+Bump `self._session` whenever the connection changes (`+= 1`), otherwise a
+reply that arrives after a disconnect will still update the labels.
+
+`ui/pages/stage_page.py` is the shortest complete page using this pattern; copy
+its connect/disconnect handlers rather than re-deriving them.
 
 `ConnectionDialog(transports, *, kind, configs, device_name, parent)` is a
 different widget — it edits connection settings without connecting. Do not
