@@ -151,7 +151,15 @@ def fit_warnings(x, p, errors, locked, lower, upper):
 
 
 def fit_model(x, y, p, locked, tol=1e-8, bounds=None):
-    """Fit unlocked parameters, holding locked parameters exactly constant."""
+    """Fit unlocked parameters, holding locked parameters exactly constant.
+
+    The optimisation runs **entirely in normalised coordinates** and only the
+    result is converted back. Evaluating the model on raw x would defeat the
+    purpose: with x around 5e14 and a linewidth of 2.5e4, the finite-difference
+    step in x0 is absorbed by floating-point rounding, the gradient reads zero,
+    and the fit "converges" at the starting value - reporting a centre error of
+    0 Hz. Subtracting the offset first keeps the differences resolvable.
+    """
     validate_data(x, y)
     p = np.asarray(p, float).copy()
     locked = np.asarray(locked, bool)
@@ -160,77 +168,62 @@ def fit_model(x, y, p, locked, tol=1e-8, bounds=None):
         raise ValueError("Unlock at least one parameter to optimize.")
     if not np.all(np.isfinite(p)) or p[3] <= 0:
         raise ValueError("Parameters must be finite and HWHM must be positive.")
-    span = np.ptp(x)
+    span = float(np.ptp(x))
     lower, upper = validate_bounds(
         *(default_bounds(x) if bounds is None else bounds)
     )
     p, _ = prepare_start(p, locked, lower, upper)
-    #: 锁定参数的原始值 —— 归一化会用除法再乘法，不能让它改变锁定值
     locked_values = p.copy()
 
-    # **先中心化，再按起伏尺度归一化**。
+    # ---- 归一化：x 中心化到扫描范围，y 减去基线后按起伏缩放 ----
     #
-    # 只除以 ptp(y) 时，如果基线是 1 而峰只有 2e-9，尺度会被背景吃掉：
-    # 归一化后峰的形状仍然是 1e-9 量级，梯度和容差都在背景的噪声里，
-    # 线宽会偏（实测 0.25 -> 0.2666）。减去基线估计之后，尺度只反映
-    # 数据本身的起伏，弱峰也能正常收敛。
-    #
-    # 中心化同时解决小信号问题：曲线拟合的 ftol 相对 cost，cost =
-    # 0.5·Σr²；nW 量级的残差让 cost ~1e-18，任何相对容差在第一次评估
-    # 后就满足，优化器"收敛"在初值上。中心化后 cost 回到 O(1)。
+    # y 的基线必须先减掉，否则基线会主导尺度：基线 1、峰高 2e-9 时，
+    # 归一化后的峰仍是 1e-9 量级，线宽会偏（0.25 -> 0.2666）。
+    # 同时这也把小信号问题解决掉：cost 回到 O(1)，ftol 不再第一次就满足。
     edge = max(1, len(y) // 10)
     baseline = float(np.median(np.r_[y[:edge], y[-edge:]]))
-    y_shifted = y - baseline
-    y_scale = max(float(np.ptp(y_shifted)), 1e-300)
-    y_norm = y_shifted / y_scale
-    p = p.copy()
-    p[0] = (p[0] - baseline) / y_scale
-    p[1] /= y_scale
-    lower = lower.copy()
-    upper = upper.copy()
-    for bound in (lower, upper):
-        bound[0] = (bound[0] - baseline) / y_scale
-        bound[1] /= y_scale
+    y_scale = max(float(np.ptp(y - baseline)), 1e-300)
+    x_offset = float(x.min())
+    x_scale = max(span, 1e-300)
+    x_norm = (x - x_offset) / x_scale
+    y_norm = (y - baseline) / y_scale
 
-    # Normalize parameters again to improve conditioning (especially Hz vs GHz).
-    scale = np.array([
-        max(np.ptp(y_norm), abs(p[0]), 1e-100),
-        max(np.ptp(y_norm), abs(p[1]), 1e-100),
-        span,
-        span,
-    ])
-    offset = np.array([p[0], 0.0, x.min(), 0.0])
+    #: 每个参数的归一化尺度与偏移，用来在原始/归一化坐标间往返
+    param_scale = np.array([y_scale, y_scale, x_scale, x_scale])
+    param_offset = np.array([baseline, 0.0, x_offset, 0.0])
 
-    def expand(q):
-        v = p.copy()
-        v[free] = offset[free] + scale[free] * q
-        return v
+    def to_norm(values):
+        return (np.asarray(values, float) - param_offset) / param_scale
 
-    def model(xx, *q):
-        return lorentzian(xx, *expand(q))
+    def to_raw(values):
+        return np.asarray(values, float) * param_scale + param_offset
 
-    q0 = (p[free] - offset[free]) / scale[free]
-    lo = (lower[free] - offset[free]) / scale[free]
-    hi = (upper[free] - offset[free]) / scale[free]
-    # `gtol` 必须比 `ftol`/`xtol` 更严：参数已经缩放到 O(1)，缩放
-    # 空间里的梯度天然很小。用 `gtol=tol` 时，tol=1e-8 会让优化在
-    # **一步之后**就以 "gtol satisfied" 返回 —— 参数停在初值附近，
-    # 看上去收敛了但并没有。这里把 gtol 固定收得更紧。
+    p_norm = to_norm(p)
+    lower_norm = to_norm(lower)
+    upper_norm = to_norm(upper)
+
+    def model(xn, *q):
+        full = p_norm.copy()
+        full[free] = q
+        return full[0] + full[1] / (1.0 + ((xn - full[2]) / full[3]) ** 2)
+
+    q0 = p_norm[free]
+    lo = lower_norm[free]
+    hi = upper_norm[free]
+    # gtol 要比 ftol 更严：参数已是 O(1)，缩放空间里的梯度天然很小。
     q, cov, info, msg, ier = curve_fit(
-        model, x, y_norm, p0=q0, bounds=(lo, hi),
+        model, x_norm, y_norm, p0=q0, bounds=(lo, hi),
         maxfev=50000, ftol=tol, xtol=tol, gtol=min(tol, 1e-12),
         full_output=True, absolute_sigma=False,
     )
+    fitted = p_norm.copy()
+    fitted[free] = q
+    result = to_raw(fitted)
     errors = np.full(4, np.nan)
-    errors[free] = np.sqrt(np.maximum(np.diag(cov), 0)) * scale[free]
-    result = expand(q)
-    # 还原到原始 y 单位：y0 加上被减掉的基线，A 乘回尺度
-    result[0] = result[0] * y_scale + baseline
-    result[1] *= y_scale
-    errors[0] *= y_scale
-    errors[1] *= y_scale
-    # 锁定参数必须**严格**等于调用方给的值。归一化是 ÷y_scale 再 ×y_scale，
-    # 1e-7 会变成 1.0000000000000001e-07 —— 对锁定这个承诺来说不可接受。
+    errors[free] = (np.sqrt(np.maximum(np.diag(cov), 0))
+                    * param_scale[free])
+    # 锁定参数必须**严格**等于调用方给的值：往返换算会带来
+    # 1e-7 -> 1.0000000000000001e-07 这样的误差，对"锁定"不可接受。
     result[locked] = locked_values[locked]
     errors[locked] = np.nan
     return result, errors, info["nfev"], msg

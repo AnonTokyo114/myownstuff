@@ -392,3 +392,65 @@ class BaselineErrorTests(unittest.TestCase):
         self.assertTrue(np.isnan(errors[0]),
                         "锁定的参数不应有误差")
         self.assertEqual(result[0], 1e-7)
+
+
+class LargeAbsoluteXTests(unittest.TestCase):
+    """大绝对频率、小扫描范围。
+
+    回归：x 在 5e14 Hz 附近、线宽 2.5e4 Hz 时，如果模型在原始坐标上求值，
+    curve_fit 的数值差分步长会被浮点舍入吞掉 —— 梯度读成 0，拟合停在初值
+    上并报告"中心误差 0 Hz"。现在全程在归一化坐标上计算。
+    """
+
+    BASE = 5e14
+    OFFSET = 20370.0
+    WIDTH = 25000.0
+
+    def _data(self):
+        x = self.BASE + np.linspace(-2e5, 2e5, 500)
+        y = 1.0 + 2.0 / (1 + ((x - (self.BASE + self.OFFSET))
+                              / self.WIDTH) ** 2)
+        return x, y
+
+    def test_recovers_a_narrow_line_on_a_huge_carrier(self):
+        x, y = self._data()
+        start = L.initial_guess(x, y)
+        result, errors, nfev, _m = L.fit_model(
+            x, y, start, np.array([False] * 4, bool))
+        self.assertGreater(nfev, 1, "一步就停，说明梯度被舍入吃掉了")
+        self.assertAlmostEqual(result[2] - self.BASE, self.OFFSET,
+                               delta=1.0)
+        self.assertAlmostEqual(result[3], self.WIDTH, delta=1.0)
+        # 误差必须是有意义的正数，不能是 0 或 NaN
+        self.assertGreater(errors[2], 0.0)
+        self.assertTrue(np.isfinite(errors[2]))
+
+    def test_recovers_from_a_far_off_start(self):
+        x, y = self._data()
+        start = np.array([0.0, 1.0, self.BASE + 100000.0, 80000.0])
+        result, _e, _n, _m = L.fit_model(
+            x, y, start, np.array([False] * 4, bool))
+        self.assertAlmostEqual(result[2] - self.BASE, self.OFFSET,
+                               delta=1.0)
+        self.assertAlmostEqual(result[3], self.WIDTH, delta=1.0)
+
+    def test_matches_the_detuning_version(self):
+        """先把绝对频率减掉，结果必须一致。"""
+        x, y = self._data()
+        direct, _e, _n, _m = L.fit_model(
+            x, y, L.initial_guess(x, y), np.array([False] * 4, bool))
+        detuned, _e2, _n2, _m2 = L.fit_model(
+            x - self.BASE, y, L.initial_guess(x - self.BASE, y),
+            np.array([False] * 4, bool))
+        self.assertAlmostEqual(direct[2] - self.BASE, detuned[2], delta=1.0)
+        self.assertAlmostEqual(direct[3], detuned[3], delta=1.0)
+
+    def test_locked_centre_is_held_on_a_huge_carrier(self):
+        x, y = self._data()
+        start = np.array([1.0, 2.0, self.BASE + self.OFFSET, self.WIDTH / 2])
+        locked = np.array([False, False, True, False])
+        result, errors, _n, _m = L.fit_model(x, y, start, locked)
+        self.assertEqual(result[2], self.BASE + self.OFFSET,
+                         "锁定中心必须严格不变")
+        self.assertTrue(np.isnan(errors[2]))
+        self.assertAlmostEqual(result[3], self.WIDTH, delta=50.0)
