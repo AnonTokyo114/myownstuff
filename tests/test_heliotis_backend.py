@@ -38,6 +38,7 @@ from core.heliotis.session import (  # noqa: E402
     CTI_ENV_VAR,
     SessionState,
     _default_harvester_factory,
+    identity_matches,
 )
 from core.heliotis.timing import (  # noqa: E402
     frame_duration_us,
@@ -654,6 +655,138 @@ class DestroyFailureTests(unittest.TestCase):
         self.assertIsNotNone(session.last_error,
                              "destroy 失败必须记录")
         self.assertIn("destroy", session.last_error)
+
+
+class IdentityMatchingTests(unittest.TestCase):
+    """设备身份必须精确匹配，不能是子串。"""
+
+    IDENTITY = "DiaphusTL_DEV_192.168.2.78"
+
+    def test_exact_ip_matches(self):
+        self.assertTrue(identity_matches(self.IDENTITY, "192.168.2.78"))
+
+    def test_a_prefix_does_not_match(self):
+        """回归：请求 .7 会选中 .78。"""
+        self.assertFalse(identity_matches(self.IDENTITY, "192.168.2.7"))
+        self.assertFalse(identity_matches(self.IDENTITY, "192.168.2"))
+        self.assertFalse(identity_matches(self.IDENTITY, "192.168.2.780"))
+
+    def test_the_full_identity_matches(self):
+        self.assertTrue(identity_matches(self.IDENTITY, self.IDENTITY))
+
+    def test_unrelated_addresses_do_not_match(self):
+        self.assertFalse(identity_matches(self.IDENTITY, "10.0.0.1"))
+
+
+class PlanForTests(unittest.TestCase):
+    def test_plan_for_uses_the_configured_periods(self):
+        """回归：预览按 100 周期算，实际写入按 200。"""
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        plan = session.plan_for(IntensityConfig(n_periods=200))
+        self.assertEqual(plan.tdead2_us, 14_569)
+
+    def test_plan_for_matches_what_gets_written(self):
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        preview = session.plan_for(IntensityConfig(n_periods=200,
+                                                   exposure_us=14_000))
+        from core.heliotis.timing import timing_plan
+        applied = timing_plan(7000, 14_000, 200)
+        self.assertEqual(preview.tdead2_us, applied.tdead2_us)
+
+
+class PayloadFrameCountTests(unittest.TestCase):
+    """实际帧数必须等于配置，两个方向都不接受。"""
+
+    def setUp(self):
+        import os
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        import os
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def test_fewer_frames_than_configured_is_refused(self):
+        """回归：配置 8 帧、收到 4 帧时仍返回标记为 8 帧的包。"""
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect(IntensityConfig(n_frames=8))
+        session._camera._n_frames = 4          # 相机只给 4 帧
+        with self.assertRaises(CameraError) as ctx:
+            session.acquire_once()
+        self.assertIn("4 frames", str(ctx.exception))
+        self.assertIn("says 8", str(ctx.exception))
+        self.assertEqual(session.state, SessionState.IDLE)
+
+    def test_more_frames_than_configured_is_refused(self):
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect(IntensityConfig(n_frames=4))
+        session._camera._n_frames = 8
+        with self.assertRaises(CameraError):
+            session.acquire_once()
+
+    def test_matching_counts_are_accepted(self):
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect(IntensityConfig(n_frames=8))
+        session._camera._n_frames = 8
+        packet = session.acquire_once()
+        self.assertEqual(packet.config.n_frames, 8)
+
+
+class StaleFrameTests(unittest.TestCase):
+    """配置切换必须清掉队列里的旧帧。"""
+
+    def setUp(self):
+        import os
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        import os
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def _stale_payload(self, camera, value: int):
+        from core.heliotis.fake import FakeComponent, FakePayload
+        frame = np.full((camera._height, camera._width), value, np.uint16)
+        return [FakeComponent(frame.copy()) for _ in range(4)]
+
+    def test_configure_drains_the_queue(self):
+        """回归：切配置后旧帧被标成新配置。"""
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect(IntensityConfig(ref_frequency_hz=7000))
+        camera = session._camera
+        # 队列里塞一份"旧配置下抓的帧"
+        camera.stale_frames.append(self._stale_payload(camera, 100))
+        self.assertEqual(len(camera.stale_frames), 1)
+
+        session.configure(IntensityConfig(ref_frequency_hz=6000))
+        self.assertEqual(camera.drain_count, 1, "configure 必须清队列")
+        self.assertEqual(len(camera.stale_frames), 0)
+
+        # 下一包必须是新抓的帧，不是那份旧的
+        packet = session.acquire_once()
+        self.assertEqual(packet.config.ref_frequency_hz, 6000)
+        # 旧帧是常量 100，差分为 0；正常帧带噪声，差分不会是全零。
+        self.assertFalse(np.all(packet.image == 0.0),
+                         "返回的是旧帧（常量差分 0），说明队列没清干净")
+
+    def test_acquire_without_reconfigure_keeps_the_queue(self):
+        """只有配置切换才清队列 —— 普通采集不该丢帧。"""
+        session = CameraSession(FakeHarvester, connect_retries=1)
+        self.addCleanup(session.close)
+        session.connect()
+        self.assertEqual(session._camera.drain_count, 0)
 
 
 if __name__ == "__main__":

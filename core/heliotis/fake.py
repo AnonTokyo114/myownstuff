@@ -106,6 +106,13 @@ class FakeCamera:
         self.fetch_count = 0
         self.start_count = 0
         self.stop_count = 0
+        #: Frames buffered before a configuration change. A real producer
+        #: keeps a FIFO; ``drain()`` is what clears it. Left alone, the first
+        #: fetch after reconfiguring returns these and they get labelled with
+        #: the new settings.
+        self.stale_frames: list = []
+        #: Records that drain() was called.
+        self.drain_count = 0
 
     # ---- SDK surface --------------------------------------------------
     def start(self) -> None:
@@ -143,6 +150,9 @@ class FakeCamera:
         if not self.started:
             raise RuntimeError("camera not started")
         self.fetch_count += 1
+        if self.stale_frames:
+            # 模拟 FIFO 里还留着旧配置下的帧
+            return FakeBuffer(FakePayload(self.stale_frames.pop(0)))
         # A ramp plus noise, so differences are non-trivial but stable.
         base = np.arange(self._height * self._width,
                          dtype=np.uint16).reshape(self._height, self._width)
@@ -158,8 +168,9 @@ class FakeCamera:
         return FakeBuffer(FakePayload(components))
 
     def drain(self) -> None:
-        """Pretend to flush the queue; the fake has nothing buffered."""
-        return None
+        """Flush the queued frames, like the producer's queue reset."""
+        self.drain_count += 1
+        self.stale_frames.clear()
 
 
 class FakeDeviceInfo:

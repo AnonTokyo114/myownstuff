@@ -199,7 +199,18 @@ def discovery(ip_address: str) -> dict:
         _warn("devices", "the producer reported none")
     info["devices"] = devices
 
-    match = [d["index"] for d in devices if ip_address in (d["id"] or "")]
+    def _matches(identity: str) -> bool:
+        identity = identity or ""
+        if identity == ip_address:
+            return True
+        import re as _re
+        if _re.fullmatch(r"(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)", ip_address):
+            return ip_address in _re.findall(
+                r"(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)", identity)
+        return False
+
+    match = [d["index"] for d in devices
+             if _matches(d["id"] or "")]
     if match:
         _ok("matching", f"device {match[0]} matches {ip_address}")
     elif devices:
@@ -229,7 +240,11 @@ def node_dump(ip_address: str, destination: Path) -> dict:
         for candidate, entry in enumerate(harvester.device_info_list):
             identity = getattr(entry, "id_", "") or ""
             identities.append(identity)
-            if ip_address in identity:
+            import re as _re
+            if identity == ip_address or (
+                    _re.fullmatch(r"(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?!\d)", ip_address)
+                    and ip_address in _re.findall(
+                        r"(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)", identity)):
                 index = candidate
                 break
         if index is None:

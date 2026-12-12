@@ -13,6 +13,7 @@ with the page.
 from __future__ import annotations
 
 import os
+import re
 import time
 from enum import Enum
 
@@ -41,6 +42,36 @@ class SessionState(str, Enum):
     ACQUIRING = "acquiring"
     STOPPING = "stopping"
     ERROR = "error"
+
+
+#: An IPv4 address embedded in a device identity.
+_IP_PATTERN = re.compile(
+    r"(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)")
+
+#: ``\b`` does not work here: the identity is
+#: ``DiaphusTL_DEV_192.168.2.78`` and ``_`` is a word
+#: character, so there is no boundary before the address.
+#: Digit-based lookarounds are what actually isolate it.
+
+
+def identity_matches(identity: str, requested: str) -> bool:
+    """Does this device identity correspond to ``requested``?
+
+    Exact string match, or an exact match of the IPv4 address inside it.
+
+    **Not a substring test**: ``"192.168.2.7" in "DiaphusTL_DEV_192.168.2.78"``
+    is True, so asking for .7 silently selected .78. Asking for the full
+    identity still works.
+    """
+    identity = identity or ""
+    requested = (requested or "").strip()
+    if not requested:
+        return False
+    if identity == requested:
+        return True
+    if _IP_PATTERN.fullmatch(requested):
+        return requested in _IP_PATTERN.findall(identity)
+    return False
 
 
 def _default_harvester_factory():
@@ -178,7 +209,7 @@ class CameraSession:
         # a stale address quietly drives whatever is plugged in.
         selected = None
         for index, identity in enumerate(identities):
-            if config.ip_address in identity:
+            if identity_matches(identity, config.ip_address):
                 selected = index
                 break
         if selected is None:
@@ -207,6 +238,10 @@ class CameraSession:
         if self._strategy is None:
             raise CameraStateError("Not connected.")
         try:
+            # **先停采集并清空缓冲**。producer 的 FIFO 里可能还留着旧
+            # 配置下抓的帧；不停不清的话，下一个包会把它们当成新配置
+            # 的数据，还带着新 revision。
+            self._quiesce()
             # 帧参数也要写：只改 config 不动节点，会让硬件和记录分叉。
             self._strategy.set_frame_shape(config.n_periods, config.n_frames)
             plan = self._strategy.apply_timing(config.ref_frequency_hz,
@@ -226,9 +261,35 @@ class CameraSession:
         self._burst_id = 0
         return plan
 
+    def _quiesce(self) -> None:
+        """Stop acquisition and drop anything already queued.
+
+        Called before a configuration change. The producer keeps a FIFO, so
+        without this a frame captured at the old settings can be returned as
+        the first result of the new ones.
+        """
+        camera = self._camera
+        if camera is None:
+            return
+        try:
+            camera.stop()
+        except Exception:                            # noqa: BLE001
+            pass
+        drain = getattr(camera, "drain", None)
+        if callable(drain):
+            try:
+                drain()
+            except Exception:                        # noqa: BLE001
+                pass
+
     def plan_for(self, config: IntensityConfig):
-        """The timing plan without touching the camera (for the UI)."""
-        return timing_plan(config.ref_frequency_hz, config.exposure_us)
+        """The timing plan without touching the camera (for the UI).
+
+        Must use the same period count the hardware will use, or the preview
+        shows 283 µs while the actual dead time is 14 569 µs.
+        """
+        return timing_plan(config.ref_frequency_hz, config.exposure_us,
+                           config.n_periods)
 
     # ---- acquire -----------------------------------------------------
     def acquire_once(self) -> AcquisitionPacket:
@@ -247,6 +308,12 @@ class CameraSession:
             self._camera.start()
             burst = self._strategy.acquire_burst(
                 self._camera, self._fetch_timeout_s)
+            # 载荷帧数必须等于配置里的帧数，两个方向都不接受。
+            if burst.shape[0] != self._config.n_frames:
+                raise CameraError(
+                    f"payload has {burst.shape[0]} frames but the "
+                    f"configuration says {self._config.n_frames}. The camera "
+                    f"and the applied settings disagree; reconnect.")
             image = intensity_image(burst)
             self._burst_id += 1
             packet = AcquisitionPacket(
