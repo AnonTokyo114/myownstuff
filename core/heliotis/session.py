@@ -30,6 +30,10 @@ from core.heliotis.timing import timing_plan
 #: Environment variable the vendor producer path is read from.
 CTI_ENV_VAR = "DIAPHUS_GENTL64_FILE"
 
+#: Enumeration timeout for the producer. The successful lab diagnostic used
+#: 5000 ms; without a timeout a stuck producer blocks forever.
+ENUMERATION_TIMEOUT_MS = 5000
+
 DEFAULT_CONNECT_RETRIES = 3
 DEFAULT_RETRY_DELAY_S = 0.0      # the driver waits 3 s; tests do not
 DEFAULT_FETCH_TIMEOUT_S = 3.0
@@ -193,7 +197,11 @@ class CameraSession:
 
         harvester = self._harvester_factory()
         harvester.add_file(cti_file)
-        harvester.update()
+        # 显式超时：没有它时，卡住的 producer 会让 update() 无限等。
+        try:
+            harvester.update(timeout=ENUMERATION_TIMEOUT_MS)
+        except TypeError:
+            harvester.update()
         self._harvester = harvester
 
         infos = list(getattr(harvester, "device_info_list", []) or [])
@@ -313,15 +321,16 @@ class CameraSession:
             # 没有它，getattr 的默认值 True 会让 start() 永远被跳过，于是
             # 采集一次都没有真正开始。start() 在 SDK 上是幂等的。
             self._camera.start()
-            burst = self._strategy.acquire_burst(
-                self._camera, self._fetch_timeout_s)
-            # 载荷帧数必须等于配置里的帧数，两个方向都不接受。
-            if burst.shape[0] != self._config.n_frames:
+            blocks = self._strategy.acquire_burst(
+                self._camera, self._config.n_frames, self._fetch_timeout_s)
+            # 解码后的**逻辑**帧数必须等于配置。原始平面数是 2 倍，
+            # 不再是判断依据。
+            if blocks.shape[1] != self._config.n_frames:
                 raise CameraError(
-                    f"payload has {burst.shape[0]} frames but the "
+                    f"decoded {blocks.shape[1]} logical frames but the "
                     f"configuration says {self._config.n_frames}. The camera "
                     f"and the applied settings disagree; reconnect.")
-            image = intensity_image(burst)
+            image = intensity_image(blocks)
             self._burst_id += 1
             packet = AcquisitionPacket(
                 mode="intensity",
@@ -333,7 +342,9 @@ class CameraSession:
                 host_time_s=started,
                 frame_ids=None,
                 notes=(
-                    "difference of frames 1 and -2 after cropping",
+                    f"rawIQ: {2 * self._config.n_frames} planes "
+                    f"(2 channels x {self._config.n_frames} frames); "
+                    f"intensity = block 0, frames 1 - -2",
                     "raw; no offset calibration applied",
                 ),
             )
@@ -401,7 +412,17 @@ class CameraSession:
                 self._last_error = (
                     f"destroy() failed: {exc}. The camera handle may still "
                     f"be open.")
-        self._harvester = None
+        # producer 也要释放。不 reset 的后果在实验室出现过：第二次
+        # open 时发现不了设备。
+        harvester, self._harvester = self._harvester, None
+        reset = getattr(harvester, "reset", None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception as exc:                     # noqa: BLE001
+                self._last_error = (
+                    f"producer reset failed: {exc}. The next connection may "
+                    f"not see the camera.")
 
     def __enter__(self) -> "CameraSession":
         return self

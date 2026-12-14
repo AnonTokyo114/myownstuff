@@ -42,6 +42,22 @@ PACKAGES = ("harvesters", "genicam", "numpy", "packaging",
 #: Vendor identity strings, so a machine with a different CTI is noticed.
 EXPECTED_DEVICE_NAME = "DiaphusTL_DEV_192.168.2.78"
 
+#: Enumeration timeout. The successful lab diagnostic used 5000 ms.
+ENUMERATION_TIMEOUT_MS = 5000
+
+
+def _reset_harvester(harvester) -> None:
+    """Release the producer. Failures are reported, never swallowed."""
+    if harvester is None:
+        return
+    reset = getattr(harvester, "reset", None)
+    if not callable(reset):
+        return
+    try:
+        reset()
+    except Exception as exc:                         # noqa: BLE001
+        _warn("reset", f"producer reset failed: {type(exc).__name__}: {exc}")
+
 
 def _section(title: str) -> None:
     print(f"\n=== {title} " + "=" * max(0, 60 - len(title)))
@@ -174,12 +190,20 @@ def discovery(ip_address: str) -> dict:
     try:
         harvester = Harvester()
         harvester.add_file(cti)
-        harvester.update()
+        # 显式超时：实验室那次诊断用 5000 ms 成功过一次；没有超时的
+        # update() 在 producer 卡住时会无限等。
+        try:
+            harvester.update(timeout=ENUMERATION_TIMEOUT_MS)
+        except TypeError:
+            # 某些版本没有 timeout 参数
+            harvester.update()
         info["available"] = True
     except Exception as exc:                         # noqa: BLE001
         _miss("update", f"{type(exc).__name__}: {exc}")
         info["error"] = f"{type(exc).__name__}: {exc}"
         return info
+    finally:
+        _reset_harvester(harvester)
 
     devices = []
     for index, entry in enumerate(harvester.device_info_list):
@@ -228,11 +252,15 @@ def node_dump(ip_address: str, destination: Path) -> dict:
     """
     _section("Node map")
     info = {"written": None, "count": 0, "error": None}
+    harvester = None
     try:
         from harvesters.core import Harvester        # noqa: PLC0415
         harvester = Harvester()
         harvester.add_file(os.environ[CTI_ENV_VAR])
-        harvester.update()
+        try:
+            harvester.update(timeout=ENUMERATION_TIMEOUT_MS)
+        except TypeError:
+            harvester.update()
         # **不**因为找不到就退回设备 0：那会在用户以为连的是另一台
         # 相机时打开实际插着的那台。与后端的规则保持一致。
         index = None
@@ -255,6 +283,7 @@ def node_dump(ip_address: str, destination: Path) -> dict:
     except Exception as exc:                         # noqa: BLE001
         _miss("create", f"{type(exc).__name__}: {exc}")
         info["error"] = f"{type(exc).__name__}: {exc}"
+        _reset_harvester(locals().get("harvester"))
         return info
 
     try:
@@ -275,8 +304,9 @@ def node_dump(ip_address: str, destination: Path) -> dict:
     finally:
         try:
             camera.destroy()
-        except Exception:                            # noqa: BLE001
-            pass
+        except Exception as exc:                     # noqa: BLE001
+            _warn("destroy", f"{type(exc).__name__}: {exc}")
+        _reset_harvester(harvester)
     return info
 
 

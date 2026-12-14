@@ -97,33 +97,39 @@ class TimingTests(unittest.TestCase):
 
 
 class SignedArithmeticTests(unittest.TestCase):
+    def _blocks(self, first, second, size=2, n_frames=4):
+        """Build decoded blocks with block-0 frames 1 and -2 set."""
+        from core.heliotis.models import decode_rawiq_blocks
+        components = [np.zeros((size, size), np.uint16)
+                      for _ in range(2 * n_frames)]
+        components[1] = np.full((size, size), first, np.uint16)
+        components[n_frames - 2] = np.full((size, size), second, np.uint16)
+        return decode_rawiq_blocks(components, n_frames=n_frames,
+                                   height=size, width=size)
+
     def test_difference_is_signed(self):
-        """INT 382-394 / 438: uint16 10-20 was 65 526."""
-        frames = np.zeros((4, 2, 2), dtype=np.uint16)
-        frames[1] = 10
-        frames[2] = 20
-        image = intensity_image(frames)
+        """uint16 10-20 used to wrap to 65 526; the signed path gives -10."""
+        blocks = self._blocks(40, 80)          # /4 -> 10 and 20
+        image = intensity_image(blocks, pixels=0)
         self.assertEqual(image.dtype, np.float64)
         self.assertTrue(np.all(image == -10.0),
                         f"expected -10, got {image.ravel()[0]}")
 
     def test_uint16_alone_would_wrap(self):
         """Demonstrates the bug being fixed, so the test cannot silently rot."""
-        frames = np.zeros((4, 2, 2), dtype=np.uint16)
-        frames[1] = 10
-        frames[2] = 20
-        naive = frames[1] - frames[-2]
+        frames = np.zeros((2, 4, 2, 2), dtype=np.uint16)
+        frames[0, 1] = 10
+        frames[0, 2] = 20
+        naive = frames[0, 1] - frames[0, -2]
         self.assertEqual(int(naive.ravel()[0]), 65526)
 
     def test_positive_difference(self):
-        frames = np.zeros((4, 3, 3), dtype=np.uint16)
-        frames[1] = 30
-        frames[2] = 10
-        self.assertTrue(np.all(intensity_image(frames) == 20.0))
+        blocks = self._blocks(120, 40, size=3)   # /4 -> 30 and 10
+        self.assertTrue(np.all(intensity_image(blocks, pixels=0) == 20.0))
 
     def test_rejects_a_short_burst(self):
         with self.assertRaises(CameraError):
-            intensity_image(np.zeros((2, 4, 4), dtype=np.uint16))
+            intensity_image(np.zeros((2, 2, 4, 4), dtype=np.int32))
 
 
 class CropTests(unittest.TestCase):
@@ -431,7 +437,8 @@ class SdkFidelityTests(unittest.TestCase):
         session.connect()
         session._camera.flat_components = True
         packet = session.acquire_once()
-        self.assertEqual(packet.shape, (session._camera._height,
+        # 64 行传感器，裁剪上下各 5 行 -> 54
+        self.assertEqual(packet.shape, (session._camera._height - 10,
                                         session._camera._width))
 
     def test_configured_periods_and_frames_reach_the_node_map(self):
@@ -559,28 +566,34 @@ class PeriodsAndFramesTests(unittest.TestCase):
         self.assertEqual(node.AcquisitionBurstFrameCount.value, 8)
         self.assertEqual(session.config.n_periods, 200)
 
-    def test_eight_frames_are_all_used(self):
-        """回归：固定 [:4] 时 8 帧只看到前 4 帧，差分取错帧。"""
+    def test_eight_logical_frames_decode_as_two_blocks(self):
+        """8 帧 rawIQ = 16 个平面，解成 (2, 8, rows, cols)。"""
         camera = FakeHarvester().create(0)
         camera.node_map.AcquisitionBurstFrameCount.value = 8
         strategy = IntensityStrategy(camera.remote_device.node_map)
         strategy.initial_setup(100, 8)
         camera.start()
-        burst = strategy.acquire_burst(camera, 3.0)
-        self.assertEqual(burst.shape[0], 8,
-                         "必须处理完整载荷，不是前 4 帧")
+        blocks = strategy.acquire_burst(camera, 8, 3.0)
+        self.assertEqual(blocks.shape[:2], (2, 8),
+                         "应是 2 个通道块 × 8 个逻辑帧")
 
-    def test_frame_count_must_match_the_payload(self):
-        """声明的帧数与实际组件数不符要报错。"""
+    def test_four_logical_frames_need_eight_planes(self):
+        camera = FakeHarvester().create(0)
+        camera.node_map.AcquisitionBurstFrameCount.value = 4
+        strategy = IntensityStrategy(camera.remote_device.node_map)
+        strategy.initial_setup(100, 4)
+        camera.start()
+        blocks = strategy.acquire_burst(camera, 4, 3.0)
+        self.assertEqual(blocks.shape[:2], (2, 4))
+
+    def test_wrong_plane_count_is_refused(self):
         camera = FakeHarvester().create(0)
         strategy = IntensityStrategy(camera.remote_device.node_map)
-        strategy.initial_setup(100, 4)      # 声明 4
-        # 载荷给 8 —— 现在只能靠显式注入制造这种不一致
-        camera.override_frame_count = 8
+        strategy.initial_setup(100, 4)
+        camera.override_component_count = 8     # 8 平面 = 4 帧才对
         camera.start()
-        burst = strategy.acquire_burst(camera, 3.0)
-        # 策略层处理完整载荷；不一致由 session 拒绝
-        self.assertEqual(burst.shape[0], 8)
+        with self.assertRaises(CameraError):
+            strategy.acquire_burst(camera, 8, 3.0)   # 期望 16
 
 
 class ErrorStatePersistenceTests(unittest.TestCase):
@@ -716,17 +729,19 @@ class PayloadFrameCountTests(unittest.TestCase):
         session = CameraSession(FakeHarvester, connect_retries=1)
         self.addCleanup(session.close)
         session.connect(IntensityConfig(n_frames=8))
-        session._camera.override_frame_count = 4   # 相机只给 4 帧
+        session._camera.override_component_count = 8   # 8 平面 = 4 帧
         with self.assertRaises(CameraError) as ctx:
             session.acquire_once()
-        self.assertIn("4 frames", str(ctx.exception))
-        self.assertIn("says 8", str(ctx.exception))
+        message = str(ctx.exception)
+        self.assertIn("8 components", message)
+        self.assertIn("16", message, "应说明期望 2×8 个组件")
         self.assertEqual(session.state, SessionState.IDLE)
 
     def test_more_frames_than_configured_is_refused(self):
         session = CameraSession(FakeHarvester, connect_retries=1)
         self.addCleanup(session.close)
         session.connect(IntensityConfig(n_frames=4))
+        # 配置 4 帧 -> 期望 8 个平面；这里给 16 个（8 帧的载荷）
         session._camera.override_frame_count = 8
         with self.assertRaises(CameraError):
             session.acquire_once()

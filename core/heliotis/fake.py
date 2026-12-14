@@ -106,9 +106,13 @@ class FakeCamera:
         self.fail_stop: str | None = None
         #: Set to raise from drain(), to exercise the cleanup path.
         self.fail_drain: str | None = None
-        #: When set, fetch produces this many frames instead of the node's
-        #: value — a deliberate mismatch for testing the payload check.
+        #: When set, fetch produces this many **logical frames** instead of
+        #: the node's value (so 2 * this many planes). A deliberate mismatch
+        #: for testing the payload check.
         self.override_frame_count: int | None = None
+        #: When set, fetch produces exactly this many raw planes, ignoring the
+        #: 2-channel layout — a deliberate malformed payload.
+        self.override_component_count: int | None = None
         #: Every fetch records how many times it was called.
         self.fetch_count = 0
         self.start_count = 0
@@ -160,24 +164,43 @@ class FakeCamera:
         if self.stale_frames:
             # 模拟 FIFO 里还留着旧配置下的帧
             return FakeBuffer(FakePayload(self.stale_frames.pop(0)))
-        # 帧数从节点读 —— configure() 写多少，这里就生成多少。
+        # 逻辑帧数从节点读 —— configure() 写多少，这里就生成多少。
         if self.override_frame_count is not None:
-            frame_count = int(self.override_frame_count)
+            logical_frames = int(self.override_frame_count)
         else:
-            frame_count = int(
+            logical_frames = int(
                 self.node_map.AcquisitionBurstFrameCount.value or 4)
+        # **rawIQ 布局给 2 * n_frames 个平面**：block 0 是旧驱动的 "I"
+        # 栈，block 1 是 "Q" 栈。两个块必须有明显不同的模式，否则"把
+        # 两个块混在一起"的 bug 在测试里看不出来。
+        #
         # A ramp plus noise, so differences are non-trivial but stable.
         base = np.arange(self._height * self._width,
                          dtype=np.uint16).reshape(self._height, self._width)
         components = []
-        for _ in range(max(1, frame_count)):
-            noise = self._rng.integers(0, 8, (self._height, self._width),
-                                       dtype=np.uint16)
-            data = (base + noise).astype(np.uint16)
-            if self.flat_components:
-                # 真实 Harvesters 的 component.data 是展平的一维缓冲
-                data = data.reshape(-1)
-            components.append(FakeComponent(data))
+        for block in range(2):
+            offset = 0 if block == 0 else 1000
+            for _ in range(max(1, logical_frames)):
+                if self.override_component_count is not None:
+                    break
+                noise = self._rng.integers(
+                    0, 8, (self._height, self._width), dtype=np.uint16)
+                data = (base + offset + noise).astype(np.uint16)
+                if self.flat_components:
+                    # 真实 Harvesters 的 component.data 是展平的一维缓冲
+                    data = data.reshape(-1)
+                components.append(FakeComponent(data))
+        if self.override_component_count is not None:
+            total = int(self.override_component_count)
+            components = []
+            for index in range(total):
+                noise = self._rng.integers(
+                    0, 8, (self._height, self._width), dtype=np.uint16)
+                data = (base + (0 if index < total // 2 else 1000)
+                        + noise).astype(np.uint16)
+                if self.flat_components:
+                    data = data.reshape(-1)
+                components.append(FakeComponent(data))
         return FakeBuffer(FakePayload(components))
 
     def drain(self) -> None:

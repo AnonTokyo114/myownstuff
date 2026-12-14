@@ -184,19 +184,80 @@ def crop_centre(array: np.ndarray, pixels: int = CROP_PIXELS) -> np.ndarray:
     return array[pixels:-pixels, :]
 
 
-def intensity_image(burst: np.ndarray, pixels: int = CROP_PIXELS) -> np.ndarray:
-    """Difference two frames of a burst into one float64 image.
+def decode_rawiq_blocks(components, *, n_frames: int, height: int,
+                        width: int) -> np.ndarray:
+    """Decode the observed rawIQ layout into ``(2, n_frames, rows, cols)``.
 
-    The supplied driver does this on ``uint16``: ``10 - 20`` becomes 65 526.
-    Converting to a signed type first is the whole fix — the report reproduces
-    it, and the test here pins it.
+    The low-level rawIQ profile delivers **2 * n_frames** Mono16 planes, not
+    n_frames: block 0 is the legacy "I" stack and block 1 the "Q" stack, each
+    with n_frames logical frames. Treating all eight planes as eight successive
+    frames mixes the two blocks.
+
+    The old intensity driver selected ``components[0:4]`` and then ``[1] - [-2]``.
+    With four logical frames those are components 1 and 2. Using ``[-2]`` on the
+    *whole* payload (eight planes) gives component 6 instead - a different
+    measurement: uncropped sigma 9.44 vs 2.91 on the lab capture.
+
+    These are the legacy bit-unpacked, signed values. No physical I/Q phase or
+    gain calibration is implied.
     """
-    if burst.ndim != 3:
+    for name, value in (("n_frames", n_frames), ("height", height),
+                        ("width", width)):
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or value <= 0):
+            raise CameraError(f"{name} must be a positive integer, "
+                              f"got {value!r}.")
+    expected = 2 * n_frames
+    if len(components) != expected:
         raise CameraError(
-            f"expected a (frames, rows, cols) burst, got {burst.shape}.")
-    if burst.shape[0] < 4:
+            f"rawIQ payload has {len(components)} components; expected "
+            f"2 channels x {n_frames} frames = {expected}. This layout is the "
+            f"observed low-level rawIQ profile; do not guess another one.")
+    planes = []
+    for index, component in enumerate(components):
+        raw = np.asarray(component)
+        if raw.dtype != np.uint16:
+            raise CameraError(
+                f"component {index}: expected uint16 Mono16, got "
+                f"{raw.dtype}.")
+        if raw.size != height * width:
+            raise CameraError(
+                f"component {index}: {raw.size} values, expected "
+                f"{height * width}.")
+        planes.append(
+            (raw.reshape(height, width) % 32768 // 4).astype(np.int32))
+    return np.stack(planes).reshape(2, n_frames, height, width)
+
+
+def legacy_intensity_blocks(blocks: np.ndarray,
+                            pixels: int = CROP_PIXELS) -> np.ndarray:
+    """The old intensity extraction, from the decoded blocks.
+
+    ``blocks[0, 1] - blocks[0, -2]``: **first block only**. With four logical
+    frames that is block 0 frames 1 and 2, matching the supplied driver; with
+    more frames it is still inside block 0 rather than reaching into block 1.
+
+    The crop is applied once, here.
+    """
+    blocks = np.asarray(blocks)
+    if blocks.ndim != 4 or blocks.shape[0] != 2 or blocks.shape[3] < 1:
         raise CameraError(
-            "a burst needs at least 4 frames to difference frames 1 and -2.")
-    a = burst[1].astype(np.int32)
-    b = burst[-2].astype(np.int32)
-    return (a - b).astype(np.float64)
+            f"expected (2, frames, rows, cols), got {blocks.shape}.")
+    if blocks.shape[1] < 4:
+        raise CameraError(
+            "the intensity extraction needs at least 4 logical frames.")
+    if pixels and blocks.shape[2] <= 2 * pixels:
+        raise CameraError(
+            f"crop of {pixels} rows would remove the whole "
+            f"{blocks.shape[2]}-row image.")
+    image = (blocks[0, 1].astype(np.int32)
+             - blocks[0, -2].astype(np.int32))
+    if pixels:
+        image = image[pixels:-pixels, :]
+    return image.astype(np.float64)
+
+
+def intensity_image(blocks: np.ndarray,
+                    pixels: int = CROP_PIXELS) -> np.ndarray:
+    """Backwards-compatible name for :func:`legacy_intensity_blocks`."""
+    return legacy_intensity_blocks(blocks, pixels)
