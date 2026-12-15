@@ -253,5 +253,51 @@ class DiscoveryOrderTests(unittest.TestCase):
         self.assertEqual(harvester.calls, [ENUMERATION_TIMEOUT_MS])
 
 
+class ScriptEntryPointTests(unittest.TestCase):
+    """`python tools/heliotis_check.py` 必须能直接启动。
+
+    回归：顶层 `from core...` 在 sys.path 处理之前，以文件方式运行直接
+    ModuleNotFoundError —— 连 --help 都起不来。用户实际就是这么调用它的。
+    """
+
+    def _run(self, *args):
+        import os
+        import subprocess
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        return subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "heliotis_check.py"), *args],
+            capture_output=True, text=True, env=env, timeout=120,
+            cwd=str(ROOT),
+        )
+
+    def test_help_runs_as_a_file(self):
+        result = self._run("--help")
+        self.assertEqual(result.returncode, 0,
+                         f"stderr: {result.stderr[:500]}")
+        self.assertIn("Heliotis", result.stdout)
+
+    def test_runs_as_a_file_without_pythonpath(self):
+        """完整跑一遍（这台机器没有 SDK，会以 1 退出但是不崩）。"""
+        result = self._run()
+        self.assertNotIn("ModuleNotFoundError", result.stderr,
+                         "以文件方式运行时应能导入 core")
+        self.assertIn("stage-0 check", result.stdout)
+        self.assertIn(result.returncode, (0, 1))
+
+    def test_module_entry_point_still_works(self):
+        import os
+        import subprocess
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        result = subprocess.run(
+            [sys.executable, "-m", "tools.heliotis_check", "--help"],
+            capture_output=True, text=True, env=env, timeout=120,
+            cwd=str(ROOT),
+        )
+        self.assertEqual(result.returncode, 0,
+                         f"stderr: {result.stderr[:500]}")
+
+
 if __name__ == "__main__":
     unittest.main()

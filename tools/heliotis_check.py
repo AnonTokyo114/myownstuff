@@ -45,6 +45,14 @@ EXPECTED_DEVICE_NAME = "DiaphusTL_DEV_192.168.2.78"
 #: Enumeration timeout. The successful lab diagnostic used 5000 ms.
 ENUMERATION_TIMEOUT_MS = 5000
 
+#: ``python tools/heliotis_check.py`` puts ``tools/`` on ``sys.path[0]`` and
+#: ``core`` is not there, so importing the backend at module level failed with
+#: "No module named 'core'" — even ``--help`` could not start. Add the repository
+#: root first, before any project import.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 #: Share the backend's implementation of "update with an explicit timeout".
 from core.heliotis.session import (  # noqa: E402
     update_with_timeout,
