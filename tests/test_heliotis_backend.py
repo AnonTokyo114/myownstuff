@@ -883,5 +883,70 @@ class SimulatorFollowsTheNodeTests(unittest.TestCase):
                 session.acquire_once()
 
 
+class ProducerCleanupTests(unittest.TestCase):
+    """初始化失败时 producer 也必须被 reset。"""
+
+    def setUp(self):
+        import os
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        import os
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def test_producer_is_reset_after_a_failed_update(self):
+        """回归：self._harvester 在 update 成功后才赋值，失败时清理不到。"""
+        resets = []
+
+        class FailingHarvester(FakeHarvester):
+            def update(self):
+                raise RuntimeError("producer stuck")
+
+            def reset(self):
+                resets.append(True)
+                self.device_info_list = []
+
+        session = CameraSession(FailingHarvester, connect_retries=2,
+                                retry_delay_s=0)
+        with self.assertRaises(CameraError):
+            session.connect()
+        self.assertEqual(len(resets), 2,
+                         f"两次尝试都应 reset，实际 {len(resets)} 次")
+        self.assertEqual(session.state, SessionState.ERROR)
+
+    def test_producer_is_reset_after_a_failed_add_file(self):
+        resets = []
+
+        class FailingAdd(FakeHarvester):
+            def add_file(self, path):
+                raise RuntimeError("bad .cti path")
+
+            def reset(self):
+                resets.append(True)
+
+        session = CameraSession(FailingAdd, connect_retries=1)
+        with self.assertRaises(CameraError):
+            session.connect()
+        self.assertEqual(len(resets), 1,
+                         "add_file 失败也要 reset producer")
+
+    def test_a_successful_connect_also_resets_on_close(self):
+        resets = []
+
+        class Counting(FakeHarvester):
+            def reset(self):
+                resets.append(True)
+
+        session = CameraSession(Counting, connect_retries=1)
+        session.connect()
+        session.close()
+        self.assertEqual(len(resets), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

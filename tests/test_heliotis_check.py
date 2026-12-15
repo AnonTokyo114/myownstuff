@@ -138,5 +138,120 @@ class EndToEndTests(unittest.TestCase):
                 os.environ[CHECK.CTI_ENV_VAR] = previous
 
 
+class DiscoveryOrderTests(unittest.TestCase):
+    """reset() 会清空 device_info_list —— 必须在它之前复制。"""
+
+    def _fake_module(self, fail_update: bool = False):
+        import types
+
+        class DeviceInfo:
+            def __init__(self, identity):
+                self.id_ = identity
+                self.vendor = "Diaphus"
+                self.model = "C4"
+                self.serial_number = "SN1"
+                self.version = "1.0"
+                self.tl_type = "GEV"
+
+        class Harvester:
+            timeout_for_update = None
+
+            def __init__(self):
+                self.added = None
+                self.update_calls = []
+                self.reset_calls = 0
+                self.device_info_list = []
+
+            def add_file(self, path):
+                self.added = path
+
+            def update(self):
+                self.update_calls.append(True)
+                if fail_update:
+                    raise RuntimeError("producer stuck")
+                self.device_info_list = [
+                    DeviceInfo("DiaphusTL_DEV_192.168.2.78")]
+
+            def reset(self):
+                # 真实 SDK 的 reset **清空列表**
+                self.reset_calls += 1
+                self.device_info_list = []
+
+        module = types.ModuleType("harvesters.core")
+        module.Harvester = Harvester
+        parent = types.ModuleType("harvesters")
+        parent.core = module
+        return parent, module
+
+    def test_discovery_reports_devices_even_after_reset(self):
+        """回归：先 reset 再读 -> 报告"没有设备"。"""
+        import os
+        import sys
+        import types as _types
+        parent, module = self._fake_module()
+        previous_mods = {k: sys.modules.get(k)
+                         for k in ("harvesters", "harvesters.core")}
+        previous_env = os.environ.get(CHECK.CTI_ENV_VAR)
+        sys.modules["harvesters"] = parent
+        sys.modules["harvesters.core"] = module
+        os.environ[CHECK.CTI_ENV_VAR] = "<test>"
+        try:
+            info = CHECK.discovery("192.168.2.78")
+        finally:
+            for key, value in previous_mods.items():
+                if value is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = value
+            if previous_env is None:
+                os.environ.pop(CHECK.CTI_ENV_VAR, None)
+            else:
+                os.environ[CHECK.CTI_ENV_VAR] = previous_env
+        self.assertEqual(len(info["devices"]), 1,
+                         "reset 之后设备列表被清空了")
+        self.assertEqual(info["devices"][0]["id"],
+                         "DiaphusTL_DEV_192.168.2.78")
+        self.assertEqual(info["matching_index"], 0)
+
+    def test_update_timeout_is_an_attribute_not_a_keyword(self):
+        """回归：1.4.2 没有 update(timeout=...)，回退会丢掉 5000 ms。"""
+        from core.heliotis.session import (
+            ENUMERATION_TIMEOUT_MS,
+            update_with_timeout,
+        )
+
+        class AttributeStyle:
+            timeout_for_update = None
+
+            def __init__(self):
+                self.updates = []
+
+            def update(self):
+                self.updates.append(self.timeout_for_update)
+
+        harvester = AttributeStyle()
+        update_with_timeout(harvester)
+        self.assertEqual(harvester.timeout_for_update,
+                         ENUMERATION_TIMEOUT_MS,
+                         "必须通过属性设置超时，否则用的是默认 1000 ms")
+        self.assertEqual(harvester.updates, [ENUMERATION_TIMEOUT_MS])
+
+    def test_keyword_style_is_still_supported(self):
+        """老版本接受 update(timeout=...) 时也要能用。"""
+        from core.heliotis.session import ENUMERATION_TIMEOUT_MS, \
+            update_with_timeout
+
+        class KeywordStyle:
+            def __init__(self):
+                self.calls = []
+
+            def update(self, timeout=None):
+                self.calls.append(timeout)
+
+        harvester = KeywordStyle()
+        update_with_timeout(harvester)
+        self.assertEqual(harvester.calls, [ENUMERATION_TIMEOUT_MS])
+
+
 if __name__ == "__main__":
     unittest.main()

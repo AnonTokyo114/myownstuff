@@ -34,6 +34,32 @@ CTI_ENV_VAR = "DIAPHUS_GENTL64_FILE"
 #: 5000 ms; without a timeout a stuck producer blocks forever.
 ENUMERATION_TIMEOUT_MS = 5000
 
+
+def update_with_timeout(harvester) -> None:
+    """Enumerate with an explicit timeout.
+
+    **Harvesters 1.4.2 does not accept ``update(timeout=...)``.** It exposes
+    ``timeout_for_update`` as an attribute, and calling ``update()`` without
+    setting it falls back to the default 1000 ms — so a "fallback" that just
+    calls ``update()`` silently loses the timeout we asked for.
+
+    Set the attribute when it exists; keep the keyword as a fallback for
+    versions that do take it.
+    """
+    if hasattr(harvester, "timeout_for_update"):
+        try:
+            harvester.timeout_for_update = ENUMERATION_TIMEOUT_MS
+            harvester.update()
+            return
+        except Exception:                                # noqa: BLE001
+            pass
+    # 没有属性时试 keyword 形式。**不能先无参调用**：有些版本的
+    # update(timeout=None) 会在默认参数下成功，我们就拿不到 5000 ms。
+    try:
+        harvester.update(timeout=ENUMERATION_TIMEOUT_MS)
+    except TypeError:
+        harvester.update()
+
 DEFAULT_CONNECT_RETRIES = 3
 DEFAULT_RETRY_DELAY_S = 0.0      # the driver waits 3 s; tests do not
 DEFAULT_FETCH_TIMEOUT_S = 3.0
@@ -196,13 +222,11 @@ class CameraSession:
                 f"point at the vendor GenTL producer (.cti) file.")
 
         harvester = self._harvester_factory()
-        harvester.add_file(cti_file)
-        # 显式超时：没有它时，卡住的 producer 会让 update() 无限等。
-        try:
-            harvester.update(timeout=ENUMERATION_TIMEOUT_MS)
-        except TypeError:
-            harvester.update()
+        # **一拿到就登记所有权**。放在 update() 成功之后的话，初始化中途
+        # 抛异常时清理函数拿不到它，producer 永远不会 reset。
         self._harvester = harvester
+        harvester.add_file(cti_file)
+        update_with_timeout(harvester)
 
         infos = list(getattr(harvester, "device_info_list", []) or [])
         identities = [getattr(info, "id_", "") for info in infos]

@@ -45,6 +45,11 @@ EXPECTED_DEVICE_NAME = "DiaphusTL_DEV_192.168.2.78"
 #: Enumeration timeout. The successful lab diagnostic used 5000 ms.
 ENUMERATION_TIMEOUT_MS = 5000
 
+#: Share the backend's implementation of "update with an explicit timeout".
+from core.heliotis.session import (  # noqa: E402
+    update_with_timeout,
+)
+
 
 def _reset_harvester(harvester) -> None:
     """Release the producer. Failures are reported, never swallowed."""
@@ -187,38 +192,35 @@ def discovery(ip_address: str) -> dict:
         return info
 
     harvester = None
+    devices = []
     try:
         harvester = Harvester()
         harvester.add_file(cti)
-        # 显式超时：实验室那次诊断用 5000 ms 成功过一次；没有超时的
-        # update() 在 producer 卡住时会无限等。
-        try:
-            harvester.update(timeout=ENUMERATION_TIMEOUT_MS)
-        except TypeError:
-            # 某些版本没有 timeout 参数
-            harvester.update()
+        update_with_timeout(harvester)
         info["available"] = True
+        # **在 reset 之前**把设备信息复制成普通 dict。真实 SDK 的 reset()
+        # 会清空 device_info_list；先 reset 再读会得到空列表，于是"发现
+        # 了相机"被报告成"没有设备"。
+        for index, entry in enumerate(harvester.device_info_list):
+            record = {
+                "index": index,
+                "id": getattr(entry, "id_", ""),
+                "vendor": getattr(entry, "vendor", None),
+                "model": getattr(entry, "model", None),
+                "serial": getattr(entry, "serial_number", None),
+                "version": getattr(entry, "version", None),
+                "tl_type": getattr(entry, "tl_type", None),
+            }
+            devices.append(record)
+            _ok(f"device {index}", record["id"])
     except Exception as exc:                         # noqa: BLE001
         _miss("update", f"{type(exc).__name__}: {exc}")
         info["error"] = f"{type(exc).__name__}: {exc}"
+        info["devices"] = devices
         return info
     finally:
         _reset_harvester(harvester)
 
-    devices = []
-    for index, entry in enumerate(harvester.device_info_list):
-        identity = getattr(entry, "id_", "")
-        record = {
-            "index": index,
-            "id": identity,
-            "vendor": getattr(entry, "vendor", None),
-            "model": getattr(entry, "model", None),
-            "serial": getattr(entry, "serial_number", None),
-            "version": getattr(entry, "version", None),
-            "tl_type": getattr(entry, "tl_type", None),
-        }
-        devices.append(record)
-        _ok(f"device {index}", identity)
     if not devices:
         _warn("devices", "the producer reported none")
     info["devices"] = devices
@@ -257,10 +259,7 @@ def node_dump(ip_address: str, destination: Path) -> dict:
         from harvesters.core import Harvester        # noqa: PLC0415
         harvester = Harvester()
         harvester.add_file(os.environ[CTI_ENV_VAR])
-        try:
-            harvester.update(timeout=ENUMERATION_TIMEOUT_MS)
-        except TypeError:
-            harvester.update()
+        update_with_timeout(harvester)
         # **不**因为找不到就退回设备 0：那会在用户以为连的是另一台
         # 相机时打开实际插着的那台。与后端的规则保持一致。
         index = None
