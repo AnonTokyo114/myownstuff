@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -202,6 +203,24 @@ class HeliotisPage(QWidget):
         subtitle.setObjectName("pageSubtitle")
         outer.addWidget(subtitle)
 
+        # Controls on the left inside a scroll area, image on the right. A
+        # single column made the window over 1000 px tall and pushed the
+        # image/log off a normal screen.
+        content = QHBoxLayout()
+        content.setSpacing(14)
+
+        self._controls_scroll = QScrollArea()
+        self._controls_scroll.setWidgetResizable(True)
+        self._controls_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._controls_scroll.setMinimumWidth(430)
+        controls = QWidget()
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(0, 0, 8, 0)
+        controls_layout.setSpacing(10)
+        self._controls_scroll.setWidget(controls)
+        content.addWidget(self._controls_scroll, 0)
+
         # ---- connection row ------------------------------------------
         connection = QFrame()
         connection.setObjectName("formBox")
@@ -234,7 +253,7 @@ class HeliotisPage(QWidget):
             row.addWidget(button)
         row.addStretch(1)
         form.addRow("", row)
-        outer.addWidget(connection)
+        controls_layout.addWidget(connection)
 
         # ---- settings ------------------------------------------------
         settings = QFrame()
@@ -283,7 +302,7 @@ class HeliotisPage(QWidget):
         row.addWidget(self.pending_label)
         row.addStretch(1)
         settings_form.addRow("", row)
-        outer.addWidget(settings)
+        controls_layout.addWidget(settings)
 
         # ---- display -------------------------------------------------
         display = QFrame()
@@ -329,28 +348,33 @@ class HeliotisPage(QWidget):
         self.roi_label.setObjectName("pageSubtitle")
         self.roi_label.setWordWrap(True)
         display_form.addRow("", self.roi_label)
-        outer.addWidget(display)
+        controls_layout.addWidget(display)
 
-        # ---- status --------------------------------------------------
+        controls_layout.addStretch(1)
+
+        # ---- right column: status, image, log ------------------------
+        right = QVBoxLayout()
+        right.setSpacing(8)
         self.status_label = QLabel("Disconnected")
         self.status_label.setWordWrap(True)
-        outer.addWidget(self.status_label)
+        right.addWidget(self.status_label)
 
-        # ---- image ---------------------------------------------------
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
         from matplotlib.figure import Figure
         self.figure = Figure(figsize=(6.0, 4.0), layout="constrained")
         self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setMinimumHeight(320)
-        outer.addWidget(self.canvas, stretch=1)
+        self.canvas.setMinimumHeight(300)
+        right.addWidget(self.canvas, stretch=1)
         self._render_empty("Not connected")
 
-        # ---- log -----------------------------------------------------
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumHeight(120)
         self.log_view.setPlaceholderText("Status messages…")
-        outer.addWidget(self.log_view)
+        right.addWidget(self.log_view)
+        content.addLayout(right, 1)
+
+        outer.addLayout(content, stretch=1)
 
         # ---- wiring --------------------------------------------------
         self.connect_btn.clicked.connect(self._do_connect)
@@ -396,8 +420,10 @@ class HeliotisPage(QWidget):
 
         figure.clear()
         ax = figure.add_subplot(111)
+        # aspect="equal": a pixel is square. With "auto" a 502x542 image
+        # was stretched to fill the canvas, turning circles into ellipses.
         image = ax.imshow(packet.image, cmap=cmap, vmin=vmin, vmax=vmax,
-                          aspect="auto", origin="upper",
+                          aspect="equal", origin="upper",
                           interpolation="nearest")
         bar = figure.colorbar(image, ax=ax)
         bar.set_label("counts (a.u.)")
@@ -412,6 +438,19 @@ class HeliotisPage(QWidget):
                 (c0 - 0.5, r0 - 0.5), c1 - c0 + 1, r1 - r0 + 1,
                 fill=False, edgecolor="white", linewidth=1.4))
         return ax
+
+    def _clear_frame(self, message: str) -> None:
+        """Drop the cached frame so display changes cannot resurrect it.
+
+        Disconnect used to clear only the canvas and keep _last_packet; a later
+        colour-map or range change then redrew the old frame.
+        """
+        self._last_packet = None
+        self._roi = None
+        self._update_roi_label()
+        self._render_empty(message)
+        if self._popout is not None:
+            self._popout.show_empty(message)
 
     def _render_empty(self, message: str) -> None:
         self.figure.clear()
@@ -632,6 +671,7 @@ class HeliotisPage(QWidget):
         self._generation += 1
         self._packets.clear()
         self._applied = None
+        self._clear_frame("Connecting…")
         self.status_label.setText(
             "Connecting (hardware)…" if mode == "hardware"
             else "Connecting (simulated)…")
@@ -745,7 +785,7 @@ class HeliotisPage(QWidget):
         self._connected = False
         self._previewing = False
         self._update_controls()
-        self._render_empty("Disconnected")
+        self._clear_frame("Disconnected")
 
     # ------------------------------------------------------------------
     # Teardown
@@ -766,16 +806,16 @@ class HeliotisPage(QWidget):
         self._shutdown_worker()
 
     def closeEvent(self, event) -> None:            # noqa: N802
-        if self._worker is not None and not self._closing:
-            # Ask the owner thread to stop and close, then wait for its
-            # acknowledgement instead of quitting under a running fetch.
-            self._closing = True
-            self._close_requested.emit(self._generation)
+        if self._worker is not None:
+            # Ignore **every** close until the worker confirms teardown. A
+            # second Close while already waiting used to fall through to
+            # _shutdown_worker(), which quits the thread under a running
+            # connect/session.close() and leaks the camera handle.
+            if not self._closing:
+                self._closing = True
+                self._close_requested.emit(self._generation)
+                QTimer.singleShot(30000, self._force_close)
             event.ignore()
-            # 采集的 fetch 超时是 3 秒，连接可能更久（5 秒以上）。
-            # 4 秒兜底会把正在 connect 的线程直接停掉，session.close()
-            # 没执行，相机句柄就漏了。这里给足时间；真超时只记日志。
-            QTimer.singleShot(30000, self._force_close)
             return
         self._shutdown_worker()
         super().closeEvent(event)
@@ -820,6 +860,16 @@ class _IntensityPopout(QWidget):
         self.status_label = QLabel("No frame yet")
         self.status_label.setObjectName("pageSubtitle")
         layout.addWidget(self.status_label)
+
+    def show_empty(self, message: str) -> None:
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        ax.text(0.5, 0.5, message, ha="center", va="center",
+                transform=ax.transAxes, color="#5b6470")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        self.canvas.draw_idle()
+        self.status_label.setText(message)
 
     def render(self, packet, cmap, vmin, vmax, roi=None) -> None:
         self._page._draw_intensity(

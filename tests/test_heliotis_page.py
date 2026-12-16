@@ -537,5 +537,96 @@ class DisplayFeatureTests(unittest.TestCase):
             self.assertGreater(target.stat().st_size, 0)
 
 
+class Stage2LayoutTests(unittest.TestCase):
+    """Close while closing, aspect ratio, window height, stale frame after
+    disconnect."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make(self):
+        from ui.pages.heliotis_page import HeliotisPage
+        page = HeliotisPage()
+        self.addCleanup(page.cleanup)
+        return page
+
+    def wait(self, predicate, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def frame(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_start()
+        self.assertTrue(self.wait(lambda: len(page._packets) > 0))
+        page._do_stop()
+        self.assertTrue(self.wait(lambda: page._last_packet is not None))
+        return page
+
+    # 1 -----------------------------------------------------------------
+    def test_a_second_close_while_waiting_is_also_ignored(self):
+        """回归：第二次 Close 直接停掉线程，session.close() 被跳过。"""
+        from PySide6.QtGui import QCloseEvent
+        page = self.frame()
+
+        first = QCloseEvent()
+        page.closeEvent(first)
+        self.assertFalse(first.isAccepted())
+        self.assertTrue(page._closing)
+        self.assertIsNotNone(page._worker, "第一次关闭不应立刻停线程")
+
+        second = QCloseEvent()
+        page.closeEvent(second)
+        self.assertFalse(second.isAccepted(),
+                         "确认前再次关闭也必须被忽略")
+        self.assertIsNotNone(page._worker,
+                             "第二次关闭不能把 worker 直接停掉")
+
+        self.assertTrue(self.wait(lambda: page._worker is None, timeout=8))
+
+    # 2 -----------------------------------------------------------------
+    def test_image_keeps_square_pixels(self):
+        page = self.frame()
+        # matplotlib normalises 'equal' to the ratio 1.0
+        self.assertEqual(float(page.figure.axes[0].get_aspect()), 1.0)
+        page._do_popout()
+        self.assertEqual(float(page._popout.figure.axes[0].get_aspect()),
+                         1.0)
+
+    # 3 -----------------------------------------------------------------
+    def test_controls_are_scrollable_and_the_window_is_compact(self):
+        from PySide6.QtWidgets import QScrollArea
+        page = self.make()
+        scrolls = page.findChildren(QScrollArea)
+        self.assertEqual(len(scrolls), 1)
+        self.assertTrue(scrolls[0].widgetResizable())
+        # 之前单列布局最小高度 1068 px，把图像/日志挤出屏幕。
+        self.assertLess(page.minimumSizeHint().height(), 800,
+                        "窗口最小高度仍然过高")
+
+    # 4 -----------------------------------------------------------------
+    def test_disconnect_drops_the_cached_frame(self):
+        """回归：断开后只清画布，保留 _last_packet；改配色旧帧又出现。"""
+        page = self.frame()
+        page._do_disconnect()
+        self.assertTrue(self.wait(lambda: not page._connected))
+        self.assertTrue(self.wait(lambda: page._last_packet is None),
+                        "断开后不应保留缓存帧")
+
+        page.cmap_box.setCurrentIndex(page.cmap_box.findData("magma"))
+        self.app.processEvents()
+        self.assertEqual(len(page.figure.axes[0].images), 0,
+                         "改配色后旧帧又出现了")
+
+
 if __name__ == "__main__":
     unittest.main()

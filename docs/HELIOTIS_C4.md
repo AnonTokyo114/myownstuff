@@ -98,6 +98,9 @@ python -m devicegui.camera_app
 
 - 显示的是**有符号的 float64** 差值（**保留负值**），单位 **a.u.**，不是功率。
 - 渲染用 packet 自己的几何：**真机 502 × 542**（512 行上下各裁 5），**模拟器 54 × 80**。
+- 画布保持**像素等比例**（aspect equal），圆不会被拉成椭圆；主窗口和 pop out 一致。
+- 左侧控制区在竖直滚动区里，右侧是状态/图像/日志 —— 窗口约 840 px 高即可，不会把图像挤出屏幕。
+- 断开或重新连接时**清空缓存帧**；之后改配色/范围不会把旧帧画回来。
 - 右侧带**有数值刻度的 colorbar**（`counts (a.u.)`）。
 - **Colour map**：Viridis / Gray / Magma / Inferno / Plasma / Turbo / Hot / Coolwarm。
 - **Range**：
