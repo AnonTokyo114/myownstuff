@@ -696,5 +696,81 @@ class Stage2WidthAndTimeoutTests(unittest.TestCase):
             "不应该需要横向滚动")
 
 
+class Stage2ClosingTests(unittest.TestCase):
+    """No connect while closing; the uncommitted hint must be visible."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make(self):
+        from ui.pages.heliotis_page import HeliotisPage
+        page = HeliotisPage()
+        self.addCleanup(page.cleanup)
+        return page
+
+    def wait(self, predicate, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def frame(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_start()
+        self.assertTrue(self.wait(lambda: len(page._packets) > 0))
+        page._do_stop()
+        self.assertTrue(self.wait(lambda: page._last_packet is not None))
+        return page
+
+    def test_closing_disables_connect_and_rejects_it(self):
+        """回归：等待关窗时还能 Connect，第二个会话没机会 close()。"""
+        from PySide6.QtGui import QCloseEvent
+        page = self.frame()
+        event = QCloseEvent()
+        page.closeEvent(event)
+        self.assertTrue(page._closing)
+        self.assertFalse(page.connect_btn.isEnabled(),
+                         "进入 Closing 后 Connect 必须禁用")
+        self.assertFalse(page.disconnect_btn.isEnabled())
+
+        generation = page._generation
+        page._do_connect()
+        self.assertEqual(page._generation, generation,
+                         "closing 期间不得发起新连接")
+        self.assertFalse(page._connecting)
+
+        # A closed signal for another generation must not stop the worker.
+        page._on_closed(generation - 1)
+        self.assertIsNotNone(page._worker)
+
+        self.assertTrue(self.wait(lambda: page._worker is None, timeout=8))
+
+    def test_uncommitted_hint_is_visible(self):
+        """回归：待应用提示被挤成 0 宽，用户看不到。"""
+        page = self.make()
+        page.resize(1120, 840)
+        page.show()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        for _ in range(5):
+            self.app.processEvents()
+
+        page.exposure_spin.setValue(10000)
+        for _ in range(10):
+            self.app.processEvents()
+        self.assertIn("Uncommitted", page.pending_label.text())
+        self.assertGreater(page.pending_label.width(), 50,
+                           "未提交提示不能是零宽")
+        self.assertGreater(page.pending_label.height(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

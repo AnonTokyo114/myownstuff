@@ -89,6 +89,10 @@ class HeliotisWorker(QObject):
         dropped on the floor: the worker always called ``connect()`` with the
         default, so editing the field had no effect.
         """
+        if self._closing:
+            # A close is already in progress; do not open a second session
+            # that the close path would not know to release.
+            return
         self._generation = int(generation)
         self._mode = mode
         self._closing = False

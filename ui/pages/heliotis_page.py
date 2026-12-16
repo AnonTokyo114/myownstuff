@@ -153,6 +153,7 @@ class HeliotisPage(QWidget):
         super().__init__()
         self._generation = 0
         self._connected = False
+        self._connecting = False
         self._previewing = False
         self._closing = False
         self._applied: IntensityConfig | None = None
@@ -314,14 +315,15 @@ class HeliotisPage(QWidget):
         row = QHBoxLayout()
         self.apply_btn = QPushButton("Apply")
         row.addWidget(self.apply_btn)
+        row.addStretch(1)
+        settings_form.addRow("", row)
+
+        # Own row, no Ignored policy: in the Apply row the label collapsed to
+        # zero width (0 x 120) and the "uncommitted" warning was invisible.
         self.pending_label = QLabel("No uncommitted changes")
         self.pending_label.setObjectName("pageSubtitle")
         self.pending_label.setWordWrap(True)
-        self.pending_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        row.addWidget(self.pending_label)
-        row.addStretch(1)
-        settings_form.addRow("", row)
+        settings_form.addRow("", self.pending_label)
         controls_layout.addWidget(settings)
 
         # ---- display -------------------------------------------------
@@ -685,8 +687,20 @@ class HeliotisPage(QWidget):
                 f"{config.exposure_us} µs — press Apply")
 
     def _update_controls(self) -> None:
+        if self._closing:
+            # Once closing, no new connect/configure may start: a second
+            # session would have no close() when the old close callback ends
+            # the worker.
+            for widget in (self.connect_btn, self.disconnect_btn,
+                           self.start_btn, self.stop_btn, self.apply_btn,
+                           self.mode_box, self.ip_edit, self.freq_spin,
+                           self.exposure_spin):
+                widget.setEnabled(False)
+            return
+
         connected = self._connected
-        self.connect_btn.setEnabled(not connected)
+        # 连接尚未有结果时也不能再发起一次 Connect。
+        self.connect_btn.setEnabled(not connected and not self._connecting)
         self.disconnect_btn.setEnabled(connected)
         self.start_btn.setEnabled(connected and not self._previewing)
         self.stop_btn.setEnabled(connected and self._previewing)
@@ -703,8 +717,11 @@ class HeliotisPage(QWidget):
     # Actions
     # ------------------------------------------------------------------
     def _do_connect(self) -> None:
+        if self._closing or self._connecting:
+            return
         mode = self.mode_box.currentData()
         self._generation += 1
+        self._connecting = True
         self._packets.clear()
         self._applied = None
         self._clear_frame("Connecting…")
@@ -715,23 +732,27 @@ class HeliotisPage(QWidget):
                                      self.ip_edit.text().strip())
 
     def _do_disconnect(self) -> None:
+        if self._closing:
+            return
         self._previewing = False
         self._disconnect_requested.emit(self._generation)
 
     def _do_start(self) -> None:
-        if not self._connected:
+        if not self._connected or self._closing:
             return
         self._previewing = True
         self._start_requested.emit()
         self._update_controls()
 
     def _do_stop(self) -> None:
+        if self._closing:
+            return
         self._previewing = False
         self._stop_requested.emit()
         self._update_controls()
 
     def _do_apply(self) -> None:
-        if not self._connected:
+        if not self._connected or self._closing:
             return
         try:
             config = self._current_config()
@@ -746,6 +767,7 @@ class HeliotisPage(QWidget):
     def _on_connected(self, generation: int) -> None:
         if generation != self._generation:
             return
+        self._connecting = False
         self._connected = True
         # _applied 不在这里设：后端可能拒绝或重置了配置（重连回到默认
         # 14000 µs）。它由 _on_status 里的 status["config"] 更新。
@@ -755,6 +777,7 @@ class HeliotisPage(QWidget):
     def _on_connect_failed(self, generation: int) -> None:
         if generation != self._generation:
             return
+        self._connecting = False
         self._connected = False
         self._update_controls()
         self.status_label.setText("Connection failed — see the log.")
@@ -776,8 +799,10 @@ class HeliotisPage(QWidget):
 
         state = status.get("state", "")
         if state == "error" and status.get("error"):
+            self._connecting = False
             self.status_label.setText(f"Error: {status['error']}")
         elif state == "disconnected":
+            self._connecting = False
             self._connected = False
             self._update_controls()
             self.status_label.setText("Disconnected")
@@ -812,7 +837,7 @@ class HeliotisPage(QWidget):
         self._append_log(f"Preview stopped: {reason}")
 
     def _on_closed(self, generation: int) -> None:
-        if generation != self._generation and not self._closing:
+        if generation != self._generation:
             return
         if self._closing:
             self._shutdown_worker()
@@ -849,6 +874,7 @@ class HeliotisPage(QWidget):
             # connect/session.close() and leaks the camera handle.
             if not self._closing:
                 self._closing = True
+                self._update_controls()
                 self._close_requested.emit(self._generation)
                 QTimer.singleShot(30000, self._on_close_timeout)
             event.ignore()

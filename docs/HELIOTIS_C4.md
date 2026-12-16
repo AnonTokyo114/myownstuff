@@ -130,6 +130,7 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 - **generation 过滤**：每次连接 +1。新的 `CameraSession` 会重置 `session_revision`，所以光靠 packet revision 分不出旧连接的回调——generation 才能。
 - **预览队列有界**（2 个 packet），日志 200 行。
 - **关窗**：请求 worker 关闭 → **等它确认** → 再关窗。不是直接 quit()。30 秒超时**只提示仍在等待**，不会停线程（强停会跳过 session.close() 并泄漏句柄）；真正收到清理确认后才关窗。
+- 进入 Closing 后 **Connect/Disconnect/Start/Stop/Apply 及配置控件全部禁用**，新的连接请求被拒绝；关闭确认按 generation 严格匹配。
 
 ### 实验室验证结果（2026-12-15）
 
