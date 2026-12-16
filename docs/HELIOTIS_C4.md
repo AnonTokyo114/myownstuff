@@ -2,7 +2,7 @@
 
 这份文档记录**已实现到哪一步**、**怎么在没有相机的情况下跑**、以及**接真机前必须先做的事**。
 
-当前状态：**只完成 Stage 1（Qt 无关的后端）**。Stage 0（环境基线）需要在实验室电脑上做，Stage 2 起的界面还没写。
+当前状态：**Stage 0（环境基线）、Stage 1（后端）和 Stage 2（独立 intensity 预览窗口）已完成**。Stage 2 窗口尚未在实验室真机上验收。Stage 3（lock-in）起还没做。
 
 ## 目录
 
@@ -19,6 +19,17 @@ requirements-heliotis.txt   只在相机电脑上装
 ```
 
 **不 import Harvesters、不 import Qt** —— 没装 SDK 的电脑照样能启动主界面、用其它设备。`harvesters` 只在 `connect()` 里惰性导入，失败信息会点名缺哪个包。
+
+## 安装（只在相机电脑上）
+
+```powershell
+python -m pip install -r requirements-heliotis.txt
+```
+
+- 相机窗口的图像和 colorbar 用 **matplotlib**（QtAgg 后端），**不需要 pyqtgraph**；主程序本来就依赖 matplotlib。
+- `harvesters` / `genicam` 只在 Hardware 模式用到；Simulated 模式不需要它们。
+- producer 是厂商单独安装的 `diaphus.cti`，不是 pip 包；用 `DIAPHUS_GENTL64_FILE` 指向它。
+- PySide6 用主程序的安装（`PySide6-Essentials` 即可）。
 
 ## 真实 payload：8 个平面 = 2 个通道块 × 4 帧
 
