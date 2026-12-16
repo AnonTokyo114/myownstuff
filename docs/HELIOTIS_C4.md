@@ -89,15 +89,29 @@ python -m devicegui.camera_app
 | **Connect / Disconnect** | 打开或释放相机 |
 | **Start preview / Stop** | 连续采集 burst |
 | **Reference frequency / Exposure** | 频率（305–135000 Hz）和曝光（µs） |
+| **Contrast** | 显示对比度（×）。紧挨频率/曝光放在设置区，但**只影响显示**、立即生效，不需要 Apply |
 | **Apply** | 把当前值写进设备；**已应用** 和 **未提交编辑** 分开显示 |
 
 固定为实验室验证过的配置：**4 个逻辑帧 × 100 个周期**。
 
-### 图像
+### 图像与显示设置
 
 - 显示的是**有符号的 float64** 差值（**保留负值**），单位 **a.u.**，不是功率。
 - 渲染用 packet 自己的几何：**真机 502 × 542**（512 行上下各裁 5），**模拟器 54 × 80**。
-- 对比度只改 matplotlib 的 `vmin`/`vmax`，**不改 packet 数据**。
+- 右侧带**有数值刻度的 colorbar**（`counts (a.u.)`）。
+- **Colour map**：Viridis / Gray / Magma / Inferno / Plasma / Turbo / Hot / Coolwarm。
+- **Range**：
+  - **Auto (each frame)**：每帧用自身 min/max（默认）。
+  - **Manual (locked)**：用 Display min / Display max 两个字段；
+    **Lock to current frame** 把当前帧的 min/max 填进去并切到 locked。
+  - 锁定色标后，亮度差别很大的两张图**不会看起来差不多亮**，这正是锁定范围的用途。
+- **Contrast（×）**：在基础范围之上，以中心为轴收窄/放宽跨度
+  （范围 = 中心 ± 半宽 / contrast；1× 等于原范围）。
+- **ROI**：在图像上左键拖一个矩形 → 显示行/列范围、像素数、mean/std/min/max a.u.；
+  **Clear ROI** 清除。ROI 坐标跟着图像像素走，换帧后统计自动更新。
+- **Pop out**：在相机窗口之外再开一个独立图像窗口，跟随同一帧和同一套显示设置。
+- **Save image…（PNG）** 和 **Save data…（NPY，有符号 float64 原数组）**。
+- 所有显示操作**只改 matplotlib 的 vmin/vmax/cmap**，不改 packet 数据。
 
 ### 线程模型
 
@@ -111,7 +125,7 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 - **一次一个 burst**：每个 burst 之后回到线程事件循环，所以 Stop / Apply / Disconnect / Close 能在 burst 之间执行。阻塞的 `while` 循环会让窗口看起来卡死，这是**故意**的。
 - **generation 过滤**：每次连接 +1。新的 `CameraSession` 会重置 `session_revision`，所以光靠 packet revision 分不出旧连接的回调——generation 才能。
 - **预览队列有界**（2 个 packet），日志 200 行。
-- **关窗**：请求 worker 关闭 → **等它确认**（最多 4 秒，fetch 超时是 3 秒）→ 再关窗。不是直接 `quit()`。
+- **关窗**：请求 worker 关闭 → **等它确认**（最多 30 秒，长于 connect + fetch 超时）→ 再关窗。不是直接 `quit()`；强制兜底会记日志。
 
 ### 实验室验证结果（2026-12-15）
 
@@ -130,9 +144,9 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 ### 还没做的
 
 - **Stage 3 lock-in**：振幅/相位、I/Q 显示、burst 保存
-- **ROI、曲线、offset 校准、导出**
+- **offset 校准**、时间曲线
 - **相机接入 Experiment**
-- **相位/增益校準** —— 捕获是静态的、无源 ID，I/Q 的绝对物理标签没确认
+- **相位/增益校准** —— 捕获是静态的、无源 ID，I/Q 的绝对物理标签没确认
 
 ## 没有相机怎么跑
 

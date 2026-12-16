@@ -4,26 +4,32 @@ An independent device window (launched through ``devicegui.camera_app``). It is
 a thin view over :class:`ui.heliotis_worker.HeliotisWorker`: the page never
 touches the session or a node map, only signals and cached status.
 
-First-version scope, per the stage-2 handoff:
+Stage-2 scope plus the display controls:
 
 * **Hardware / Simulated** is an explicit choice. A failed hardware connection
   reports an error; simulation is a user selection, never a silent fallback.
 * Fixed first lab profile: 4 logical frames, 100 periods.
 * Live **signed float** intensity image, rendered from the packet's geometry —
   the lab camera gives 502 x 542 after the five-row crop, the simulator 54 x 80.
-* Display contrast is a matplotlib ``vmin``/``vmax`` only; the packet data is
-  never modified. Negative differences are meaningful and kept.
+* Display controls (all display-only; the packet array is never modified):
+  colour map, colour bar with numeric scale, automatic or manual/locked range,
+  a contrast multiplier alongside frequency/exposure, ROI statistics, and a
+  pop-out image window. Negative differences are meaningful and kept.
 """
 
 from __future__ import annotations
 
 from collections import deque
+from pathlib import Path
+
+import numpy as np
 
 from PySide6.QtCore import Signal, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -50,6 +56,84 @@ from ui.heliotis_worker import PREVIEW_QUEUE_LIMIT, HeliotisWorker
 #: Bounded log/status history.
 LOG_LIMIT = 200
 
+#: (label, matplotlib colour map name). The lab's legacy widget had a fixed set;
+#: these are the matplotlib equivalents that look reasonable for signed data.
+COLORMAPS = (
+    ("Viridis", "viridis"),
+    ("Gray", "gray"),
+    ("Magma", "magma"),
+    ("Inferno", "inferno"),
+    ("Plasma", "plasma"),
+    ("Turbo", "turbo"),
+    ("Hot", "hot"),
+    ("Coolwarm", "coolwarm"),
+)
+
+
+def display_range(image, *, manual_min=None, manual_max=None,
+                  contrast: float = 1.0) -> tuple[float, float]:
+    """Colour-scale limits for an image.
+
+    ``manual_min``/``manual_max`` given → locked range; otherwise the frame's
+    own min/max. ``contrast`` narrows the span around its centre (>1 = more
+    contrast). Pure function: the image is not modified and the caller passes
+    the result straight to ``imshow(vmin=..., vmax=...)``.
+    """
+    if manual_min is not None and manual_max is not None:
+        lo, hi = float(manual_min), float(manual_max)
+    else:
+        lo, hi = float(np.min(image)), float(np.max(image))
+    if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
+        hi = lo + 1.0
+    contrast_value = float(contrast)
+    if not np.isfinite(contrast_value) or contrast_value <= 0:
+        contrast_value = 1.0
+    centre = (lo + hi) / 2.0
+    half = (hi - lo) / 2.0 / contrast_value
+    return centre - half, centre + half
+
+
+def roi_bounds(payload_shape, x0: float, y0: float, x1: float, y1: float):
+    """Clamp a drag rectangle to pixel indices ``(r0, r1, c0, c1)`` inclusive.
+
+    The returned tuple is ordered and clipped to the image; ``None`` when the
+    selection is a click rather than a drag. Coordinates are matplotlib data
+    coordinates: x = column, y = row.
+    """
+    rows, cols = payload_shape
+    if rows <= 0 or cols <= 0:
+        return None
+    c0 = int(round(min(x0, x1)))
+    c1 = int(round(max(x0, x1)))
+    r0 = int(round(min(y0, y1)))
+    r1 = int(round(max(y0, y1)))
+    r0 = max(0, min(rows - 1, r0))
+    r1 = max(0, min(rows - 1, r1))
+    c0 = max(0, min(cols - 1, c0))
+    c1 = max(0, min(cols - 1, c1))
+    if r1 <= r0 or c1 <= c0:
+        return None
+    return r0, r1, c0, c1
+
+
+def roi_stats(image, roi) -> dict | None:
+    """Mean/std/min/max of the ROI, computed from the packet data."""
+    if roi is None:
+        return None
+    r0, r1, c0, c1 = roi
+    block = np.asarray(image, dtype=np.float64)[r0:r1 + 1, c0:c1 + 1]
+    if block.size == 0:
+        return None
+    return {
+        "rows": (r0, r1),
+        "cols": (c0, c1),
+        "mean": float(block.mean()),
+        "std": float(block.std()),
+        "min": float(block.min()),
+        "max": float(block.max()),
+        "pixels": int(block.size),
+    }
+
 
 class HeliotisPage(QWidget):
     """Heliotis C4 intensity preview window."""
@@ -72,6 +156,11 @@ class HeliotisPage(QWidget):
         self._applied: IntensityConfig | None = None
         self._packets: deque = deque(maxlen=PREVIEW_QUEUE_LIMIT)
         self._logs: deque[str] = deque(maxlen=LOG_LIMIT)
+        self._last_packet = None
+        self._main_ax = None
+        self._roi = None                 # (r0, r1, c0, c1) inclusive
+        self._drag_start = None
+        self._popout = None
 
         self._worker = HeliotisWorker()
         self._worker.packet_ready.connect(self._on_packet)
@@ -107,7 +196,8 @@ class HeliotisPage(QWidget):
         subtitle = QLabel(
             "RawIQ intensity mode. The image is the signed difference of "
             "frames 1 and -2 in the first channel block, in arbitrary units. "
-            "Display contrast does not change the data.")
+            "Display settings (contrast, range, colour map) do not change the "
+            "data.")
         subtitle.setWordWrap(True)
         subtitle.setObjectName("pageSubtitle")
         outer.addWidget(subtitle)
@@ -164,6 +254,22 @@ class HeliotisPage(QWidget):
         self.exposure_spin.setSuffix(" µs")
         settings_form.addRow("Exposure", self.exposure_spin)
 
+        # Contrast sits with the acquisition settings, as in the legacy
+        # widget's slider panel, but it is display-only: it narrows/widens
+        # the colour scale around the base range's centre and takes effect
+        # immediately, without Apply.
+        self.contrast_spin = QDoubleSpinBox()
+        self.contrast_spin.setRange(0.1, 100.0)
+        self.contrast_spin.setDecimals(2)
+        self.contrast_spin.setSingleStep(0.1)
+        self.contrast_spin.setValue(1.0)
+        self.contrast_spin.setSuffix(" ×")
+        self.contrast_spin.setToolTip(
+            "Display contrast: narrows (or widens) the colour range around "
+            "its centre. 1× is the plain auto or locked range. Does not "
+            "touch the data or the camera.")
+        settings_form.addRow("Contrast", self.contrast_spin)
+
         self.frame_note = QLabel(
             f"{N_FRAMES} frames × {N_PERIODS} periods (fixed lab profile)")
         self.frame_note.setObjectName("pageSubtitle")
@@ -178,6 +284,52 @@ class HeliotisPage(QWidget):
         row.addStretch(1)
         settings_form.addRow("", row)
         outer.addWidget(settings)
+
+        # ---- display -------------------------------------------------
+        display = QFrame()
+        display.setObjectName("formBox")
+        display_form = QFormLayout(display)
+        display_form.setContentsMargins(12, 10, 12, 10)
+
+        self.cmap_box = QComboBox()
+        for label, key in COLORMAPS:
+            self.cmap_box.addItem(label, key)
+        display_form.addRow("Colour map", self.cmap_box)
+
+        self.range_mode_box = QComboBox()
+        self.range_mode_box.addItem("Auto (each frame)", "auto")
+        self.range_mode_box.addItem("Manual (locked)", "manual")
+        display_form.addRow("Range", self.range_mode_box)
+
+        self.display_min_spin = QDoubleSpinBox()
+        self.display_max_spin = QDoubleSpinBox()
+        for spin in (self.display_min_spin, self.display_max_spin):
+            spin.setRange(-1e12, 1e12)
+            spin.setDecimals(4)
+            spin.setSuffix(" a.u.")
+            spin.setEnabled(False)
+        self.display_min_spin.setValue(-10.0)
+        self.display_max_spin.setValue(10.0)
+        display_form.addRow("Display min", self.display_min_spin)
+        display_form.addRow("Display max", self.display_max_spin)
+
+        row = QHBoxLayout()
+        self.lock_range_btn = QPushButton("Lock to current frame")
+        self.clear_roi_btn = QPushButton("Clear ROI")
+        self.popout_btn = QPushButton("Pop out")
+        self.save_png_btn = QPushButton("Save image…")
+        self.save_npy_btn = QPushButton("Save data…")
+        for button in (self.lock_range_btn, self.clear_roi_btn,
+                       self.popout_btn, self.save_png_btn, self.save_npy_btn):
+            row.addWidget(button)
+        row.addStretch(1)
+        display_form.addRow("", row)
+
+        self.roi_label = QLabel("ROI: drag on the image; none selected")
+        self.roi_label.setObjectName("pageSubtitle")
+        self.roi_label.setWordWrap(True)
+        display_form.addRow("", self.roi_label)
+        outer.addWidget(display)
 
         # ---- status --------------------------------------------------
         self.status_label = QLabel("Disconnected")
@@ -209,10 +361,58 @@ class HeliotisPage(QWidget):
         self.freq_spin.valueChanged.connect(self._refresh_pending)
         self.exposure_spin.valueChanged.connect(self._refresh_pending)
         self.mode_box.currentIndexChanged.connect(self._refresh_pending)
+        self.cmap_box.currentIndexChanged.connect(self._on_display_changed)
+        self.range_mode_box.currentIndexChanged.connect(
+            self._on_range_mode_changed)
+        self.display_min_spin.valueChanged.connect(self._on_display_changed)
+        self.display_max_spin.valueChanged.connect(self._on_display_changed)
+        self.contrast_spin.valueChanged.connect(self._on_display_changed)
+        self.lock_range_btn.clicked.connect(self._do_lock_range)
+        self.clear_roi_btn.clicked.connect(self._do_clear_roi)
+        self.popout_btn.clicked.connect(self._do_popout)
+        self.save_png_btn.clicked.connect(self._do_save_png)
+        self.save_npy_btn.clicked.connect(self._do_save_npy)
+        self.canvas.mpl_connect("button_press_event", self._on_plot_press)
+        self.canvas.mpl_connect("button_release_event", self._on_plot_release)
 
     # ------------------------------------------------------------------
-    # Display helpers
+    # Display state
     # ------------------------------------------------------------------
+    def _current_cmap(self) -> str:
+        return self.cmap_box.currentData() or "viridis"
+
+    def _effective_range(self, image) -> tuple[float, float]:
+        if self.range_mode_box.currentData() == "manual":
+            return display_range(
+                image,
+                manual_min=self.display_min_spin.value(),
+                manual_max=self.display_max_spin.value(),
+                contrast=self.contrast_spin.value())
+        return display_range(image, contrast=self.contrast_spin.value())
+
+    def _draw_intensity(self, figure, packet, *, cmap, vmin, vmax, roi=None):
+        """Draw the image, its colour bar and the ROI rectangle into a figure."""
+        from matplotlib.patches import Rectangle
+
+        figure.clear()
+        ax = figure.add_subplot(111)
+        image = ax.imshow(packet.image, cmap=cmap, vmin=vmin, vmax=vmax,
+                          aspect="auto", origin="upper",
+                          interpolation="nearest")
+        bar = figure.colorbar(image, ax=ax)
+        bar.set_label("counts (a.u.)")
+        ax.set_title(
+            f"{packet.mode}  burst {packet.burst_id}  "
+            f"{packet.shape[0]}×{packet.shape[1]}  a.u.")
+        ax.set_xlabel("column")
+        ax.set_ylabel("row")
+        if roi is not None:
+            r0, r1, c0, c1 = roi
+            ax.add_patch(Rectangle(
+                (c0 - 0.5, r0 - 0.5), c1 - c0 + 1, r1 - r0 + 1,
+                fill=False, edgecolor="white", linewidth=1.4))
+        return ax
+
     def _render_empty(self, message: str) -> None:
         self.figure.clear()
         ax = self.figure.add_subplot(111)
@@ -220,26 +420,159 @@ class HeliotisPage(QWidget):
                 transform=ax.transAxes, color="#5b6470")
         ax.set_xticks([])
         ax.set_yticks([])
+        self._main_ax = None
         self.canvas.draw_idle()
 
     def _render_packet(self, packet) -> None:
-        self.figure.clear()
-        ax = self.figure.add_subplot(111)
-        image = packet.image
-        # Contrast only — the packet array is never modified.
-        vmin = float(image.min())
-        vmax = float(image.max())
-        if vmin == vmax:
-            vmax = vmin + 1.0
-        ax.imshow(image, cmap="viridis", vmin=vmin, vmax=vmax,
-                  aspect="auto", origin="upper")
-        ax.set_title(
-            f"{packet.mode}  burst {packet.burst_id}  "
-            f"{packet.shape[0]}×{packet.shape[1]}  a.u.")
-        ax.set_xlabel("column")
-        ax.set_ylabel("row")
+        self._last_packet = packet
+        cmap = self._current_cmap()
+        vmin, vmax = self._effective_range(packet.image)
+        self._main_ax = self._draw_intensity(
+            self.figure, packet, cmap=cmap, vmin=vmin, vmax=vmax,
+            roi=self._roi)
         self.canvas.draw_idle()
+        self._update_roi_label()
+        if self._popout is not None:
+            self._popout.render(packet, cmap, vmin, vmax, self._roi)
 
+    def _refresh_display(self) -> None:
+        """Re-render the last packet after a display-setting change."""
+        packet = self._last_packet
+        if packet is None:
+            return
+        self._render_packet(packet)
+
+    def _on_display_changed(self, *_args) -> None:
+        self._refresh_display()
+
+    def _on_range_mode_changed(self, *_args) -> None:
+        manual = self.range_mode_box.currentData() == "manual"
+        self.display_min_spin.setEnabled(manual)
+        self.display_max_spin.setEnabled(manual)
+        if manual and self._last_packet is not None:
+            image = self._last_packet.image
+            self.display_min_spin.blockSignals(True)
+            self.display_max_spin.blockSignals(True)
+            try:
+                self.display_min_spin.setValue(float(np.min(image)))
+                self.display_max_spin.setValue(float(np.max(image)))
+            finally:
+                self.display_min_spin.blockSignals(False)
+                self.display_max_spin.blockSignals(False)
+        self._refresh_display()
+
+    def _do_lock_range(self) -> None:
+        if self._last_packet is None:
+            self._append_log("No frame yet to lock the display range to.")
+            return
+        image = self._last_packet.image
+        self.range_mode_box.blockSignals(True)
+        try:
+            self.range_mode_box.setCurrentIndex(
+                self.range_mode_box.findData("manual"))
+        finally:
+            self.range_mode_box.blockSignals(False)
+        self.display_min_spin.setEnabled(True)
+        self.display_max_spin.setEnabled(True)
+        self.display_min_spin.setValue(float(np.min(image)))
+        self.display_max_spin.setValue(float(np.max(image)))
+        self._refresh_display()
+        self._append_log(
+            f"Display range locked to {float(np.min(image)):.4g}…"
+            f"{float(np.max(image)):.4g} a.u.")
+
+    def _do_clear_roi(self) -> None:
+        self._roi = None
+        self._update_roi_label()
+        self._refresh_display()
+
+    def _update_roi_label(self) -> None:
+        stats = roi_stats(self._last_packet.image, self._roi) \
+            if self._last_packet is not None else None
+        if stats is None:
+            if self._roi is None:
+                self.roi_label.setText(
+                    "ROI: drag on the image; none selected")
+            else:
+                self.roi_label.setText("ROI: outside the image")
+            return
+        self.roi_label.setText(
+            f"ROI rows {stats['rows'][0]}–{stats['rows'][1]} · cols "
+            f"{stats['cols'][0]}–{stats['cols'][1]} · {stats['pixels']} px · "
+            f"mean {stats['mean']:.4g} · std {stats['std']:.4g} · "
+            f"min {stats['min']:.4g} · max {stats['max']:.4g} a.u.")
+
+    # ------------------------------------------------------------------
+    # ROI mouse handling
+    # ------------------------------------------------------------------
+    def _on_plot_press(self, event) -> None:
+        if getattr(event, "inaxes", None) is None or event.button != 1:
+            return
+        if event.inaxes is not self._main_ax or event.xdata is None:
+            return
+        self._drag_start = (float(event.xdata), float(event.ydata))
+
+    def _on_plot_release(self, event) -> None:
+        start = self._drag_start
+        self._drag_start = None
+        if start is None or self._last_packet is None:
+            return
+        if getattr(event, "xdata", None) is None:
+            return
+        if event.inaxes is not self._main_ax:
+            return
+        roi = roi_bounds(self._last_packet.shape, start[0], start[1],
+                         float(event.xdata), float(event.ydata))
+        if roi is None:
+            return
+        self._roi = roi
+        self._update_roi_label()
+        self._refresh_display()
+
+    # ------------------------------------------------------------------
+    # Popout / export
+    # ------------------------------------------------------------------
+    def _do_popout(self) -> None:
+        if self._popout is None:
+            self._popout = _IntensityPopout(self)
+        self._popout.show()
+        self._popout.raise_()
+        self._popout.activateWindow()
+        self._refresh_display()
+
+    def _do_save_png(self) -> None:
+        if self._last_packet is None:
+            self._append_log("No frame to save.")
+            return
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Save image", "heliotis-intensity.png",
+            "PNG image (*.png);;All files (*)")
+        if not path:
+            return
+        try:
+            self.figure.savefig(path, dpi=150)
+        except Exception as exc:                     # noqa: BLE001
+            self._append_log(f"Save image failed: {exc}")
+            return
+        self._append_log(f"Saved image to {path}")
+
+    def _do_save_npy(self) -> None:
+        if self._last_packet is None:
+            self._append_log("No frame to save.")
+            return
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Save data", "heliotis-intensity.npy",
+            "NumPy array (*.npy);;All files (*)")
+        if not path:
+            return
+        try:
+            np.save(path, self._last_packet.image)
+        except Exception as exc:                     # noqa: BLE001
+            self._append_log(f"Save data failed: {exc}")
+            return
+        self._append_log(f"Saved signed float64 image to {path}")
+
+    # ------------------------------------------------------------------
     def _append_log(self, text: str) -> None:
         self._logs.append(text)
         self.log_view.setPlainText("\n".join(self._logs))
@@ -289,6 +622,7 @@ class HeliotisPage(QWidget):
         self.ip_edit.setEnabled(not connected)
         self.freq_spin.setEnabled(connected)
         self.exposure_spin.setEnabled(connected)
+        # Display controls work with or without a connection.
 
     # ------------------------------------------------------------------
     # Actions
@@ -420,6 +754,12 @@ class HeliotisPage(QWidget):
         worker, self._worker = self._worker, None
         if worker is not None:
             worker.shutdown()
+        popout, self._popout = self._popout, None
+        if popout is not None:
+            try:
+                popout.close()
+            except Exception:                        # noqa: BLE001
+                pass
 
     def cleanup(self) -> None:
         """Called by the launcher on window close."""
@@ -453,3 +793,43 @@ class HeliotisPage(QWidget):
                 "forcing teardown.")
             self._shutdown_worker()
         self.close()
+
+
+class _IntensityPopout(QWidget):
+    """A second window showing the same live image.
+
+    The legacy camera widget had "Pop Out" for watching the stream on another
+    monitor. This shows the page's current display settings (colour map, range,
+    contrast and ROI) and updates from the same packets.
+    """
+
+    def __init__(self, page: HeliotisPage) -> None:
+        super().__init__(None)
+        self._page = page
+        self.setWindowTitle("Heliotis C4 — intensity (popout)")
+        self.setMinimumSize(700, 560)
+
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+        self.figure = Figure(figsize=(7.0, 5.0), layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        layout.addWidget(self.canvas, stretch=1)
+        self.status_label = QLabel("No frame yet")
+        self.status_label.setObjectName("pageSubtitle")
+        layout.addWidget(self.status_label)
+
+    def render(self, packet, cmap, vmin, vmax, roi=None) -> None:
+        self._page._draw_intensity(
+            self.figure, packet, cmap=cmap, vmin=vmin, vmax=vmax, roi=roi)
+        self.canvas.draw_idle()
+        self.status_label.setText(
+            f"burst {packet.burst_id}  {packet.shape[0]}×{packet.shape[1]}  "
+            f"[{vmin:.4g} … {vmax:.4g}] a.u.")
+
+    def closeEvent(self, event) -> None:            # noqa: N802
+        if self._page is not None and self._page._popout is self:
+            self._page._popout = None
+        super().closeEvent(event)

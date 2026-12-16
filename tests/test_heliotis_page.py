@@ -329,5 +329,213 @@ class Stage2FixTests(unittest.TestCase):
                       "应留出足够时间让 worker 完成 connect/close")
 
 
+class DisplayFeatureTests(unittest.TestCase):
+    """Colour bar, colour map, range lock, contrast, ROI, popout and export."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make(self):
+        from ui.pages.heliotis_page import HeliotisPage
+        page = HeliotisPage()
+        self.addCleanup(page.cleanup)
+        return page
+
+    def wait(self, predicate, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def frame(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_start()
+        self.assertTrue(self.wait(lambda: len(page._packets) > 0))
+        page._do_stop()
+        self.assertTrue(self.wait(lambda: page._last_packet is not None))
+        return page
+
+    # ---- pure helpers ------------------------------------------------
+    def test_display_range_auto_is_the_data_range(self):
+        from ui.pages.heliotis_page import display_range
+        import numpy as np
+        lo, hi = display_range(np.array([[-5.0, 1.0], [3.0, 7.0]]))
+        self.assertEqual((lo, hi), (-5.0, 7.0))
+
+    def test_display_range_manual_overrides(self):
+        from ui.pages.heliotis_page import display_range
+        import numpy as np
+        lo, hi = display_range(np.array([-5.0, 7.0]),
+                               manual_min=-1.0, manual_max=1.0)
+        self.assertEqual((lo, hi), (-1.0, 1.0))
+
+    def test_display_range_contrast_narrows_around_the_centre(self):
+        from ui.pages.heliotis_page import display_range
+        import numpy as np
+        lo, hi = display_range(np.array([0.0, 10.0]), contrast=2.0)
+        self.assertAlmostEqual(lo, 2.5)
+        self.assertAlmostEqual(hi, 7.5)
+
+    def test_display_range_handles_constant_and_bad_contrast(self):
+        from ui.pages.heliotis_page import display_range
+        import numpy as np
+        lo, hi = display_range(np.array([5.0, 5.0]))
+        self.assertLess(lo, hi)
+        lo, hi = display_range(np.array([0.0, 10.0]), contrast=0)
+        self.assertEqual((lo, hi), (0.0, 10.0))
+
+    def test_roi_bounds_clamps_and_orders(self):
+        from ui.pages.heliotis_page import roi_bounds
+        self.assertEqual(roi_bounds((10, 10), 2.2, 3.4, 5.1, 7.8),
+                         (3, 8, 2, 5))
+        # reversed drag still yields an ordered ROI
+        self.assertEqual(roi_bounds((10, 10), 5.0, 4.0, 1.0, 2.0),
+                         (2, 4, 1, 5))
+        # far outside is clamped to the image
+        self.assertEqual(roi_bounds((10, 10), -5, -5, 50, 50),
+                         (0, 9, 0, 9))
+        # a click (no extent) is not an ROI
+        self.assertIsNone(roi_bounds((10, 10), 3.0, 3.0, 3.2, 3.1))
+
+    def test_roi_stats(self):
+        from ui.pages.heliotis_page import roi_stats
+        import numpy as np
+        image = np.arange(16, dtype=float).reshape(4, 4)
+        stats = roi_stats(image, (1, 2, 1, 2))
+        self.assertEqual(stats["rows"], (1, 2))
+        self.assertEqual(stats["cols"], (1, 2))
+        self.assertAlmostEqual(stats["mean"], 7.5)
+        self.assertAlmostEqual(stats["min"], 5.0)
+        self.assertAlmostEqual(stats["max"], 10.0)
+        self.assertEqual(stats["pixels"], 4)
+
+    # ---- page --------------------------------------------------------
+    def test_colourbar_is_drawn_with_a_numeric_scale(self):
+        page = self.frame()
+        self.assertGreaterEqual(len(page.figure.axes), 2,
+                                "图像之外应有一个 colorbar 轴")
+        labels = [axis.get_ylabel() for axis in page.figure.axes]
+        self.assertIn("counts (a.u.)", labels)
+        bar = page.figure.axes[1]
+        self.assertTrue(bar.get_yticklabels() or bar.get_yticks().size > 0,
+                        "colorbar 应有数值刻度")
+
+    def test_colour_map_switch_changes_the_image(self):
+        page = self.frame()
+        self.assertEqual(page.figure.axes[0].images[0].cmap.name, "viridis")
+        page.cmap_box.setCurrentIndex(page.cmap_box.findData("magma"))
+        self.app.processEvents()
+        self.assertEqual(page.figure.axes[0].images[0].cmap.name, "magma")
+        page.cmap_box.setCurrentIndex(page.cmap_box.findData("gray"))
+        self.app.processEvents()
+        self.assertEqual(page.figure.axes[0].images[0].cmap.name, "gray")
+
+    def test_manual_range_lock_sets_the_clim(self):
+        page = self.frame()
+        page.range_mode_box.setCurrentIndex(
+            page.range_mode_box.findData("manual"))
+        page.display_min_spin.setValue(-1.0)
+        page.display_max_spin.setValue(1.0)
+        self.app.processEvents()
+        clim = page.figure.axes[0].images[0].get_clim()
+        self.assertAlmostEqual(clim[0], -1.0)
+        self.assertAlmostEqual(clim[1], 1.0)
+
+    def test_lock_to_current_frame_fills_the_range(self):
+        import numpy as np
+        page = self.frame()
+        image = page._last_packet.image
+        page._do_lock_range()
+        self.assertEqual(page.range_mode_box.currentData(), "manual")
+        self.assertAlmostEqual(page.display_min_spin.value(),
+                               float(np.min(image)))
+        self.assertAlmostEqual(page.display_max_spin.value(),
+                               float(np.max(image)))
+
+    def test_contrast_narrows_the_display_range(self):
+        page = self.frame()
+        before = page.figure.axes[0].images[0].get_clim()
+        page.contrast_spin.setValue(2.0)
+        self.app.processEvents()
+        after = page.figure.axes[0].images[0].get_clim()
+        self.assertAlmostEqual((after[1] - after[0]) * 2.0,
+                               before[1] - before[0], places=6)
+        centre_before = (before[0] + before[1]) / 2.0
+        centre_after = (after[0] + after[1]) / 2.0
+        self.assertAlmostEqual(centre_before, centre_after, places=6)
+
+    def test_contrast_spin_sits_with_frequency_and_exposure(self):
+        page = self.make()
+        self.assertTrue(hasattr(page, "contrast_spin"))
+        # 它不参与 hardware 配置，改它不应把配置标成未提交
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_apply()
+        self.wait(lambda: page._applied is not None)
+        page._applied = page._current_config()
+        page._refresh_pending()
+        self.assertEqual(page.pending_label.text(),
+                         "No uncommitted changes")
+        page.contrast_spin.setValue(2.0)
+        self.assertEqual(page.pending_label.text(),
+                         "No uncommitted changes",
+                         "contrast 是显示参数，不算未提交的采集配置")
+
+    def test_popout_window_shows_the_same_frame(self):
+        page = self.frame()
+        page._do_popout()
+        self.assertIsNotNone(page._popout)
+        self.assertGreaterEqual(len(page._popout.figure.axes), 2)
+        self.assertIsNotNone(page._popout.figure.axes[0].images)
+        # closing it clears the reference
+        page._popout.close()
+        self.assertIsNone(page._popout)
+
+    def test_popout_is_closed_with_the_page(self):
+        page = self.frame()
+        page._do_popout()
+        popout = page._popout
+        self.assertIsNotNone(popout)
+        page.cleanup()
+        self.assertIsNone(page._popout)
+
+    def test_save_data_writes_the_signed_packet_image(self):
+        import tempfile
+        from unittest.mock import patch
+        import numpy as np
+        page = self.frame()
+        packet = page._last_packet
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "frame.npy"
+            with patch("ui.pages.heliotis_page.QFileDialog.getSaveFileName",
+                       return_value=(str(target), "")):
+                page._do_save_npy()
+            self.assertTrue(target.exists())
+            loaded = np.load(target)
+        self.assertEqual(loaded.shape, packet.image.shape)
+        self.assertEqual(loaded.dtype, np.float64)
+        np.testing.assert_array_equal(loaded, packet.image)
+
+    def test_save_image_writes_a_png(self):
+        import tempfile
+        from unittest.mock import patch
+        page = self.frame()
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "frame.png"
+            with patch("ui.pages.heliotis_page.QFileDialog.getSaveFileName",
+                       return_value=(str(target), "")):
+                page._do_save_png()
+            self.assertTrue(target.exists())
+            self.assertGreater(target.stat().st_size, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
