@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
@@ -211,8 +212,9 @@ class HeliotisPage(QWidget):
 
         self._controls_scroll = QScrollArea()
         self._controls_scroll.setWidgetResizable(True)
+        # As-needed: content should fit, but never hide a control silently.
         self._controls_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._controls_scroll.setMinimumWidth(430)
         controls = QWidget()
         controls_layout = QVBoxLayout(controls)
@@ -230,26 +232,37 @@ class HeliotisPage(QWidget):
         self.mode_box = QComboBox()
         self.mode_box.addItem("Simulated (no SDK)", "simulated")
         self.mode_box.addItem("Hardware (Harvesters)", "hardware")
+        self.mode_box.setMaximumWidth(230)
         form.addRow("Mode", self.mode_box)
 
         self.ip_edit = QLineEdit(DEFAULT_DEVICE_NAME)
         self.ip_edit.setToolTip(
             "Camera identity or IP. The backend matches the exact address, not "
             "a prefix.")
-        form.addRow("Camera identity", self.ip_edit)
+        form.addRow("Camera", self.ip_edit)
 
-        self.producer_label = QLabel("—")
-        self.producer_label.setWordWrap(True)
-        form.addRow("GenTL producer", self.producer_label)
+        # Read-only line edit rather than a word-wrapped label: a long
+        # unbreakable path (C:\Program Files\...) gave the label a large
+        # minimum width and pushed the scroll column wider than the window.
+        self.producer_label = QLineEdit("—")
+        self.producer_label.setReadOnly(True)
+        self.producer_label.setToolTip(
+            "Path of the GenTL producer (DIAPHUS_GENTL64_FILE)")
+        form.addRow("Producer", self.producer_label)
 
         row = QHBoxLayout()
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.setObjectName("primary")
         self.disconnect_btn = QPushButton("Disconnect")
+        for button in (self.connect_btn, self.disconnect_btn):
+            row.addWidget(button)
+        row.addStretch(1)
+        form.addRow("", row)
+
+        row = QHBoxLayout()
         self.start_btn = QPushButton("Start preview")
         self.stop_btn = QPushButton("Stop")
-        for button in (self.connect_btn, self.disconnect_btn,
-                       self.start_btn, self.stop_btn):
+        for button in (self.start_btn, self.stop_btn):
             row.addWidget(button)
         row.addStretch(1)
         form.addRow("", row)
@@ -265,7 +278,8 @@ class HeliotisPage(QWidget):
         self.freq_spin.setRange(305, 135000)
         self.freq_spin.setValue(DEFAULT_REF_FREQUENCY)
         self.freq_spin.setSuffix(" Hz")
-        settings_form.addRow("Reference frequency", self.freq_spin)
+        self.freq_spin.setToolTip("Reference frequency of the lock-in")
+        settings_form.addRow("Frequency", self.freq_spin)
 
         self.exposure_spin = QSpinBox()
         self.exposure_spin.setRange(1, 327866)
@@ -292,6 +306,9 @@ class HeliotisPage(QWidget):
         self.frame_note = QLabel(
             f"{N_FRAMES} frames × {N_PERIODS} periods (fixed lab profile)")
         self.frame_note.setObjectName("pageSubtitle")
+        self.frame_note.setWordWrap(True)
+        self.frame_note.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         settings_form.addRow("", self.frame_note)
 
         row = QHBoxLayout()
@@ -299,6 +316,9 @@ class HeliotisPage(QWidget):
         row.addWidget(self.apply_btn)
         self.pending_label = QLabel("No uncommitted changes")
         self.pending_label.setObjectName("pageSubtitle")
+        self.pending_label.setWordWrap(True)
+        self.pending_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row.addWidget(self.pending_label)
         row.addStretch(1)
         settings_form.addRow("", row)
@@ -323,30 +343,45 @@ class HeliotisPage(QWidget):
         self.display_min_spin = QDoubleSpinBox()
         self.display_max_spin = QDoubleSpinBox()
         for spin in (self.display_min_spin, self.display_max_spin):
-            spin.setRange(-1e12, 1e12)
+            spin.setRange(-1e6, 1e6)
             spin.setDecimals(4)
             spin.setSuffix(" a.u.")
+            spin.setMaximumWidth(180)
             spin.setEnabled(False)
         self.display_min_spin.setValue(-10.0)
         self.display_max_spin.setValue(10.0)
-        display_form.addRow("Display min", self.display_min_spin)
-        display_form.addRow("Display max", self.display_max_spin)
+        display_form.addRow("Min", self.display_min_spin)
+        display_form.addRow("Max", self.display_max_spin)
 
         row = QHBoxLayout()
-        self.lock_range_btn = QPushButton("Lock to current frame")
+        self.lock_range_btn = QPushButton("Lock range")
+        self.lock_range_btn.setToolTip(
+            "Lock the display range to the current frame's min/max")
         self.clear_roi_btn = QPushButton("Clear ROI")
+        for button in (self.lock_range_btn, self.clear_roi_btn):
+            row.addWidget(button)
+        row.addStretch(1)
+        display_form.addRow("", row)
+
+        row = QHBoxLayout()
         self.popout_btn = QPushButton("Pop out")
         self.save_png_btn = QPushButton("Save image…")
-        self.save_npy_btn = QPushButton("Save data…")
-        for button in (self.lock_range_btn, self.clear_roi_btn,
-                       self.popout_btn, self.save_png_btn, self.save_npy_btn):
+        for button in (self.popout_btn, self.save_png_btn):
             row.addWidget(button)
+        row.addStretch(1)
+        display_form.addRow("", row)
+
+        row = QHBoxLayout()
+        self.save_npy_btn = QPushButton("Save data…")
+        row.addWidget(self.save_npy_btn)
         row.addStretch(1)
         display_form.addRow("", row)
 
         self.roi_label = QLabel("ROI: drag on the image; none selected")
         self.roi_label.setObjectName("pageSubtitle")
         self.roi_label.setWordWrap(True)
+        self.roi_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         display_form.addRow("", self.roi_label)
         controls_layout.addWidget(display)
 
@@ -623,6 +658,7 @@ class HeliotisPage(QWidget):
         path = os.environ.get(CTI_ENV_VAR)
         if path:
             self.producer_label.setText(f"{CTI_ENV_VAR} = {path}")
+            self.producer_label.setToolTip(path)
         else:
             self.producer_label.setText(
                 f"{CTI_ENV_VAR} is not set — hardware mode cannot open a "
@@ -814,25 +850,27 @@ class HeliotisPage(QWidget):
             if not self._closing:
                 self._closing = True
                 self._close_requested.emit(self._generation)
-                QTimer.singleShot(30000, self._force_close)
+                QTimer.singleShot(30000, self._on_close_timeout)
             event.ignore()
             return
         self._shutdown_worker()
         super().closeEvent(event)
 
-    def _force_close(self) -> None:
-        """Last resort after a long connect/fetch has still not finished.
+    def _on_close_timeout(self) -> None:
+        """The worker has still not confirmed teardown.
 
-        Prefer waiting over quitting: a forced quit skips session.close() and
-        leaks the camera handle. Only used if the worker ignores the close for
-        30 seconds.
+        **Never quit the thread here.** A forced quit skips session.close() and
+        leaks the camera handle — which is exactly what a 31.5 s connect would
+        hit. The timeout only reports the wait; the worker is kept until its
+        closed signal arrives, then the window closes.
         """
         if self._worker is not None:
+            self.status_label.setText(
+                "Closing — waiting for the camera to release its handle…")
             self._append_log(
-                "Close timed out waiting for the camera worker; "
-                "forcing teardown.")
-            self._shutdown_worker()
-        self.close()
+                "Still waiting for the camera worker to close; the camera "
+                "handle is not released until it confirms.")
+            QTimer.singleShot(30000, self._on_close_timeout)
 
 
 class _IntensityPopout(QWidget):

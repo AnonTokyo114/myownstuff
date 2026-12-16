@@ -628,5 +628,73 @@ class Stage2LayoutTests(unittest.TestCase):
                          "改配色后旧帧又出现了")
 
 
+class Stage2WidthAndTimeoutTests(unittest.TestCase):
+    """The 30 s timeout must not stop the worker; the controls must fit."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make(self):
+        from ui.pages.heliotis_page import HeliotisPage
+        page = HeliotisPage()
+        self.addCleanup(page.cleanup)
+        return page
+
+    def wait(self, predicate, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def frame(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_start()
+        self.assertTrue(self.wait(lambda: len(page._packets) > 0))
+        page._do_stop()
+        self.assertTrue(self.wait(lambda: page._last_packet is not None))
+        return page
+
+    def test_close_timeout_keeps_the_worker_and_reports_waiting(self):
+        """回归：30 秒兜底曾直接停线程，跳过 session.close()。"""
+        from PySide6.QtGui import QCloseEvent
+        page = self.frame()
+        event = QCloseEvent()
+        page.closeEvent(event)
+        self.assertTrue(page._closing)
+        worker = page._worker
+        self.assertIsNotNone(worker)
+
+        page._on_close_timeout()
+        self.assertIs(page._worker, worker,
+                      "超时兜底不能停掉 worker —— 应继续等清理确认")
+        self.assertIn("waiting", page.status_label.text().lower())
+
+        self.assertTrue(self.wait(lambda: page._worker is None, timeout=8))
+
+    def test_controls_fit_the_default_window_without_horizontal_scroll(self):
+        """回归：默认 1120x840 下左栏内容比视口宽 109 px，按钮被裁掉。"""
+        page = self.make()
+        page.resize(1120, 840)
+        page.show()
+        for _ in range(10):
+            self.app.processEvents()
+        controls = page._controls_scroll.widget()
+        viewport = page._controls_scroll.viewport().width()
+        self.assertLessEqual(
+            controls.minimumSizeHint().width(), viewport,
+            "左栏内容比视口宽，按钮会被裁切")
+        self.assertEqual(
+            page._controls_scroll.horizontalScrollBar().maximum(), 0,
+            "不应该需要横向滚动")
+
+
 if __name__ == "__main__":
     unittest.main()

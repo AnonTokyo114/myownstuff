@@ -100,6 +100,7 @@ python -m devicegui.camera_app
 - 渲染用 packet 自己的几何：**真机 502 × 542**（512 行上下各裁 5），**模拟器 54 × 80**。
 - 画布保持**像素等比例**（aspect equal），圆不会被拉成椭圆；主窗口和 pop out 一致。
 - 左侧控制区在竖直滚动区里，右侧是状态/图像/日志 —— 窗口约 840 px 高即可，不会把图像挤出屏幕。
+- 控制区内容宽度缩到 420 px（标签缩短、按钮分行、producer 用只读单行框），默认 1120 px 窗口下不需要横向滚动。
 - 断开或重新连接时**清空缓存帧**；之后改配色/范围不会把旧帧画回来。
 - 右侧带**有数值刻度的 colorbar**（`counts (a.u.)`）。
 - **Colour map**：Viridis / Gray / Magma / Inferno / Plasma / Turbo / Hot / Coolwarm。
@@ -128,7 +129,7 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 - **一次一个 burst**：每个 burst 之后回到线程事件循环，所以 Stop / Apply / Disconnect / Close 能在 burst 之间执行。阻塞的 `while` 循环会让窗口看起来卡死，这是**故意**的。
 - **generation 过滤**：每次连接 +1。新的 `CameraSession` 会重置 `session_revision`，所以光靠 packet revision 分不出旧连接的回调——generation 才能。
 - **预览队列有界**（2 个 packet），日志 200 行。
-- **关窗**：请求 worker 关闭 → **等它确认**（最多 30 秒，长于 connect + fetch 超时）→ 再关窗。不是直接 `quit()`；强制兜底会记日志。
+- **关窗**：请求 worker 关闭 → **等它确认** → 再关窗。不是直接 quit()。30 秒超时**只提示仍在等待**，不会停线程（强停会跳过 session.close() 并泄漏句柄）；真正收到清理确认后才关窗。
 
 ### 实验室验证结果（2026-12-15）
 
