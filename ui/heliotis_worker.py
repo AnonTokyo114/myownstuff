@@ -23,6 +23,8 @@ owns the thread and the signal contracts.
 
 from __future__ import annotations
 
+import threading
+
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
 #: Maximum number of packets queued toward the GUI before the oldest are
@@ -48,6 +50,8 @@ class HeliotisWorker(QObject):
     connected = Signal(int)
     #: ``(generation,)`` after the worker finished handling a connect error.
     connect_failed = Signal(int)
+    #: ``(generation, reason)`` — preview stopped because acquisition failed.
+    preview_stopped = Signal(int, str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -60,7 +64,12 @@ class HeliotisWorker(QObject):
         self._previewing = False
         self._generation = 0
         self._closing = False
-        #: Pending packets are coalesced in the page; the worker only emits.
+        #: Backpressure: the GUI sets this after it has consumed the previous
+        #: packet. A Qt signal only agrees to queue, so the deque in the page
+        #: cannot bound what is already in flight — 100 queued frames were
+        #: observed being processed one by one after the GUI recovered.
+        self.gui_ready = threading.Event()
+        self.gui_ready.set()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -71,23 +80,34 @@ class HeliotisWorker(QObject):
         self._thread.quit()
         self._thread.wait(5000)
 
-    @Slot(int, str)
-    def connect_camera(self, generation: int, mode: str) -> None:
-        """Open the camera in ``mode`` (``"hardware"`` or ``"simulated"``)."""
+    @Slot(int, str, str)
+    def connect_camera(self, generation: int, mode: str,
+                       address: str = "") -> None:
+        """Open the camera in ``mode`` (``"hardware"`` or ``"simulated"``).
+
+        ``address`` is the camera identity or IP from the window. It used to be
+        dropped on the floor: the worker always called ``connect()`` with the
+        default, so editing the field had no effect.
+        """
         self._generation = int(generation)
         self._mode = mode
         self._closing = False
         self._previewing = False
+        self.gui_ready.set()
         self.close_session(silent=True)
 
-        from core.heliotis import CameraSession, SimulatedSession
+        from core.heliotis import (
+            CameraSession, IntensityConfig, SimulatedSession,
+        )
 
         if mode == "simulated":
             session = SimulatedSession()
         else:
             session = CameraSession(connect_retries=1)
+        config = IntensityConfig(ip_address=address) if address else \
+            IntensityConfig()
         try:
-            session.connect()
+            session.connect(config)
         except Exception as exc:                     # noqa: BLE001
             self.message.emit(f"Connect failed: {exc}")
             self.status_changed.emit(
@@ -145,7 +165,9 @@ class HeliotisWorker(QObject):
     def close_camera(self, generation: int) -> None:
         self._closing = True
         self._previewing = False
+        preview_was = self._previewing
         self.close_session(silent=False)
+        self.gui_ready.set()
         self.closed.emit(int(generation))
 
     # ------------------------------------------------------------------
@@ -171,9 +193,19 @@ class HeliotisWorker(QObject):
         except Exception as exc:                     # noqa: BLE001
             self.message.emit(f"Acquire failed: {exc}")
             self.status_changed.emit(self._generation, session.status())
-            # A failed burst stops the preview rather than spinning on the error.
+            # A failed burst stops the preview rather than spinning on the
+            # error — and the page has to be told, or its Start button stays
+            # disabled and it claims to still be previewing.
             self._previewing = False
+            self.preview_stopped.emit(self._generation, str(exc))
             return
+        if not self.gui_ready.wait(timeout=0.0):
+            # The page has not caught up. Try again shortly instead of
+            # emitting another frame into a growing signal queue.
+            if self._previewing and not self._closing:
+                QTimer.singleShot(2, self._burst)
+            return
+        self.gui_ready.clear()
         self.packet_ready.emit(self._generation, packet)
         if self._previewing and not self._closing:
             QTimer.singleShot(0, self._burst)

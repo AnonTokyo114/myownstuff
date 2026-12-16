@@ -56,7 +56,7 @@ class HeliotisPage(QWidget):
 
     #: Requests forwarded to the worker thread. A ``@Slot`` on the worker is
     #: not emittable from the GUI; these signals are the cross-thread bridge.
-    _connect_requested = Signal(int, str)
+    _connect_requested = Signal(int, str, str)
     _disconnect_requested = Signal(int)
     _start_requested = Signal()
     _stop_requested = Signal()
@@ -79,6 +79,7 @@ class HeliotisPage(QWidget):
         self._worker.message.connect(self._append_log)
         self._worker.connected.connect(self._on_connected)
         self._worker.connect_failed.connect(self._on_connect_failed)
+        self._worker.preview_stopped.connect(self._on_preview_stopped)
         self._worker.closed.connect(self._on_closed)
 
         # Route GUI requests onto the worker's thread through queued signals.
@@ -283,8 +284,9 @@ class HeliotisPage(QWidget):
         self.stop_btn.setEnabled(connected and self._previewing)
         self.apply_btn.setEnabled(connected)
         self.mode_box.setEnabled(not connected)
-        self.ip_edit.setEnabled(not connected and
-                                self.mode_box.currentData() == "hardware")
+        # 未连接时总是可编辑 —— 之前只在 hardware 模式下启用，切到
+        # Hardware 之前根本改不了地址；而且 worker 也没接收过这个值。
+        self.ip_edit.setEnabled(not connected)
         self.freq_spin.setEnabled(connected)
         self.exposure_spin.setEnabled(connected)
 
@@ -299,7 +301,8 @@ class HeliotisPage(QWidget):
         self.status_label.setText(
             "Connecting (hardware)…" if mode == "hardware"
             else "Connecting (simulated)…")
-        self._connect_requested.emit(self._generation, mode)
+        self._connect_requested.emit(self._generation, mode,
+                                     self.ip_edit.text().strip())
 
     def _do_disconnect(self) -> None:
         self._previewing = False
@@ -334,8 +337,8 @@ class HeliotisPage(QWidget):
         if generation != self._generation:
             return
         self._connected = True
-        self._applied = self._current_config()
-        self._refresh_pending()
+        # _applied 不在这里设：后端可能拒绝或重置了配置（重连回到默认
+        # 14000 µs）。它由 _on_status 里的 status["config"] 更新。
         self._update_controls()
         self.status_label.setText("Connected — press Start preview.")
 
@@ -375,6 +378,7 @@ class HeliotisPage(QWidget):
 
     def _on_packet(self, generation: int, packet) -> None:
         if generation != self._generation:
+            self._worker.gui_ready.set()   # 别让旧连接的包卡住背压
             return           # stale connection
         self._packets.append(packet)
         self._render_packet(packet)
@@ -382,6 +386,20 @@ class HeliotisPage(QWidget):
         self.status_label.setText(
             f"Burst {packet.burst_id}  {packet.shape[0]}×{packet.shape[1]}  "
             f"float64  [{rng}] a.u.")
+        # 告诉 worker 可以发下一帧了。
+        self._release_backpressure()
+
+    def _release_backpressure(self) -> None:
+        if self._worker is not None:
+            self._worker.gui_ready.set()
+
+    def _on_preview_stopped(self, generation: int, reason: str) -> None:
+        if generation != self._generation:
+            return
+        self._previewing = False
+        self._update_controls()
+        self.status_label.setText(f"Preview stopped: {reason}")
+        self._append_log(f"Preview stopped: {reason}")
 
     def _on_closed(self, generation: int) -> None:
         if generation != self._generation and not self._closing:
@@ -414,13 +432,24 @@ class HeliotisPage(QWidget):
             self._closing = True
             self._close_requested.emit(self._generation)
             event.ignore()
-            QTimer.singleShot(4000, self._force_close)
+            # 采集的 fetch 超时是 3 秒，连接可能更久（5 秒以上）。
+            # 4 秒兜底会把正在 connect 的线程直接停掉，session.close()
+            # 没执行，相机句柄就漏了。这里给足时间；真超时只记日志。
+            QTimer.singleShot(30000, self._force_close)
             return
         self._shutdown_worker()
         super().closeEvent(event)
 
     def _force_close(self) -> None:
-        """Last resort: close after the worker's 3 s fetch timeout."""
+        """Last resort after a long connect/fetch has still not finished.
+
+        Prefer waiting over quitting: a forced quit skips session.close() and
+        leaks the camera handle. Only used if the worker ignores the close for
+        30 seconds.
+        """
         if self._worker is not None:
+            self._append_log(
+                "Close timed out waiting for the camera worker; "
+                "forcing teardown.")
             self._shutdown_worker()
         self.close()

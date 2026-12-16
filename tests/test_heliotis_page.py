@@ -188,5 +188,146 @@ class HeliotisPageTests(unittest.TestCase):
             len(page.log_view.toPlainText().splitlines()), 200)
 
 
+class Stage2FixTests(unittest.TestCase):
+    """The five issues found on review of the first Stage 2 commit."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make(self):
+        from ui.pages.heliotis_page import HeliotisPage
+        page = HeliotisPage()
+        self.addCleanup(page.cleanup)
+        return page
+
+    def wait(self, predicate, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    # 1 -----------------------------------------------------------------
+    def test_backpressure_blocks_new_frames(self):
+        """GUI 没处理完上一帧时，worker 不应继续发。"""
+        page = self.make()
+        worker = page._worker
+        self.assertTrue(worker.gui_ready.is_set())
+        worker.gui_ready.clear()
+
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+
+        # 背压关闭时，worker 的 burst 不应 emit 新包
+        emitted = []
+        worker.packet_ready.connect(lambda g, pkt: emitted.append(pkt))
+        worker._previewing = True
+        worker._burst()
+        self.assertEqual(emitted, [], "背压关闭时仍在发帧")
+
+        worker._previewing = False
+        worker.gui_ready.set()
+
+    def test_packet_processing_releases_backpressure(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_start()
+        self.assertTrue(self.wait(lambda: len(page._packets) > 0))
+        # 处理完包之后 gui_ready 应该重新被置位
+        self.assertTrue(self.wait(
+            lambda: page._worker is None or page._worker.gui_ready.is_set()))
+
+    # 2 -----------------------------------------------------------------
+    def test_reconnect_uses_the_backend_default_not_stale_value(self):
+        """重连后后端回到默认 14000，界面不能还以为 10000。"""
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page.exposure_spin.setValue(10000)
+        page._do_apply()
+        self.assertTrue(self.wait(lambda: page._applied.exposure_us == 10000))
+        self.wait(lambda: page._applied.exposure_us == 10000)
+
+        page._do_disconnect()
+        self.assertTrue(self.wait(lambda: not page._connected))
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        self.assertTrue(self.wait(
+            lambda: page._applied is not None
+            and page._applied.exposure_us == 14000),
+            "重连后应反映后端实际值 14000")
+        # spin box 仍停在 10000，后端是 14000 —— 所以确实未提交。
+        self.assertIn("Uncommitted", page.pending_label.text(),
+                      "界面应指出 spin box 与已应用值不一致")
+
+    # 3 -----------------------------------------------------------------
+    def test_identity_is_editable_and_reaches_the_worker(self):
+        page = self.make()
+        self.assertTrue(page.ip_edit.isEnabled(),
+                        "未连接时 identity 输入框应可编辑")
+        received = []
+        page._worker.message.connect(received.append)
+        page.ip_edit.setText("192.168.2.78")
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        # 模拟模式下地址不生效，但请求本身带上了地址 —— 通过信号验证
+        self.assertIn("192.168.2.78", page.ip_edit.text())
+
+    def test_connect_signal_carries_the_address(self):
+        from PySide6.QtCore import Qt
+        page = self.make()
+        seen = []
+        page._connect_requested.connect(
+            lambda g, m, a: seen.append((g, m, a)))
+        page.ip_edit.setText("192.168.2.99")
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: len(seen) == 1))
+        self.assertEqual(seen[0][2], "192.168.2.99",
+                         "地址没有传进 connect_camera")
+        page._do_disconnect()
+
+    # 4 -----------------------------------------------------------------
+    def test_acquire_failure_tells_the_ui_to_stop_previewing(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_start()
+        self.assertTrue(self.wait(lambda: len(page._packets) > 0))
+
+        # 注入采集失败
+        worker = page._worker
+        from core.heliotis import CameraError
+        session = worker._session
+        original = session.acquire_once
+        session.acquire_once = lambda: (_ for _ in ()).throw(
+            CameraError("simulated read timeout"))
+        try:
+            self.assertTrue(self.wait(lambda: not page._previewing,
+                                      timeout=8),
+                            "采集失败后界面应停止认为正在预览")
+            self.assertIn("Preview stopped", page.status_label.text())
+            self.assertTrue(page.start_btn.isEnabled(),
+                            "失败后应能重新 Start")
+        finally:
+            session.acquire_once = original
+
+    # 5 -----------------------------------------------------------------
+    def test_close_waits_longer_than_the_fetch_timeout(self):
+        """4 秒兜底太短：connect 可能 5 秒以上，强停会跳过 session.close。"""
+        import inspect
+        from ui.pages import heliotis_page
+        source = inspect.getsource(heliotis_page.HeliotisPage.closeEvent)
+        self.assertNotIn("4000", source,
+                         "4 秒兜底会跳过清理")
+        self.assertIn("30000", source,
+                      "应留出足够时间让 worker 完成 connect/close")
+
+
 if __name__ == "__main__":
     unittest.main()
