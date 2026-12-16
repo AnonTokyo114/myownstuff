@@ -301,27 +301,35 @@ python tools\heliotis_check.py --dump-nodes nodes.txt
 
 如果第 3 步选"独立解释器"，`devicegui/base.py` 的启动器要支持指定可执行文件；现在的 hub 用的是自己的 `sys.executable`。
 
-### 接真机时先验证
+### 真机验证状态
 
-- `acquire_once()` 返回的 `image.shape` 与 `(Height, Width)` 一致（现在会检查，不一致就报错）。
-- I/Q 的排列顺序、前导帧处理 —— 这些只有真实 payload 能确认。
-- 连续 10 次 connect/acquire/stop/close，两种模式各一轮。
+- **已验证（2026-12-15，后端）**：单次采集；10 轮 connect/acquire/stop/close ×
+  3 种曝光；输出 502×542 float64。payload 布局为 2 个通道块 × 4 个逻辑帧，
+  intensity 只取第一块（见上文）。
+- `acquire_once()` 返回的 `image.shape` 应为 **`(Height−10, Width)`**：raw 平面是
+  `(Height, Width)`，强度图上下各裁 5 行（512×542 → 502×542）。包自报的
+  `(Height, Width)` 仍会被校验。
+- **仍待验证**：Stage 2 窗口在真机上的连接 / 曝光 / Stop / Close；其他参考频率、
+  逻辑 burst 长度、长时间连续运行；I/Q 的绝对相位、符号与增益标定。
 
 ## 接下来要做的
 
 | Stage | 内容 | 前置 |
 |---|---|---|
-| **0** | 记录实验室电脑的解释器、Harvesters/GenICam 版本、固件、Camera 身份/IP、CTI 路径 | 需要相机电脑 |
-| 2 | Camera 窗口：连接 UI、模拟器、intensity 预览 | Stage 0 的版本信息 |
-| 3 | lock-in：I/Q 包、振幅、burst 保存 | 真实 payload 布局 |
-| 4 | ROI 曲线、参考/LED 控制、offset 校准、导出 | — |
+| **0** | 记录实验室电脑的解释器、Harvesters/GenICam 版本、固件、Camera 身份/IP、CTI 路径 | 已完成（2026-12-15） |
+| **1** | 后端（`core/heliotis`）：解码、会话、模拟器 | 已完成，真机通过 |
+| **2** | Camera 窗口：连接 UI、模拟器、intensity 预览、显示 / ROI / 导出 | 已实现，**GUI 待真机验收** |
+| 3 | lock-in：I/Q 包、振幅、burst 保存 | 真实 payload 布局已确认 |
+| 4 | 时间曲线、参考/LED 控制、offset 校准 | — |
 
 ## 明确没做的
 
 - **lock-in 模式**（Stage 3）
-- **界面**（Stage 2）
-- **ROI、offset 校准、导出**（Stage 4）
+- **时间曲线、参考/LED 控制、offset 校准**（Stage 4 剩余）
 - **把相机暴露给 Experiment**（Later）
-- **真实 SDK 的适配器** —— `CameraSession` 现在按 `harvesters` 的公开 API 写（`add_file`、`update`、`device_info_list`、`create`、`start`、`fetch`、`stop`、`destroy`），但**没有在真机上跑过**。
+- **Stage 2 GUI 的真机验收** —— 窗口已实现，但只在模拟器上测过；
+  `CameraSession` 后端已按 `harvesters` 的公开 API 实现在真机上通过。
+- **绝对相位 / 符号 / 增益标定** —— I/Q 标签沿用旧解析器的约定，没做光学标定。
+- **更高参考频率、其他逻辑 burst 长度、长时间连续运行**的真机验证。
 
 `CameraSession` 的构造函数接受 `harvester_factory`，测试用它注入 `FakeHarvester`；真机上用默认值，也就是惰性导入的那个。
