@@ -69,6 +69,71 @@ min -26  max 10  mean -0.37473  std 1.65379
 - **producer 生命周期**：实验室报告第二次打开 Harvester 时发现不了设备。检查工具和会话现在都会在关闭时 `reset()`，`update()` 显式设 5000 ms 超时。
 - **模拟器**：4 帧配置生成 8 个平面，两个块用不同模式（偏移 1000），这样"混合块"的 bug 在测试里可见。组件数不符仍可用 `override_component_count` 显式注入。
 
+## Stage 2：intensity 预览窗口
+
+**运行**（两种方式打开同一个页面）：
+
+```bat
+python -m devicegui.camera_app
+```
+
+或者 **Device Interface → Camera → Launch**。
+
+### 能做什么
+
+| 控件 | 说明 |
+|---|---|
+| **Mode** | **Simulated (no SDK)** 或 **Hardware (Harvesters)**。默认模拟；硬件失败会报错，**不会**静默退回模拟 |
+| **Camera identity** | 默认 `192.168.2.78`，精确匹配 |
+| **GenTL producer** | 显示 `DIAPHUS_GENTL64_FILE` 当前值（没设会提示） |
+| **Connect / Disconnect** | 打开或释放相机 |
+| **Start preview / Stop** | 连续采集 burst |
+| **Reference frequency / Exposure** | 频率（305–135000 Hz）和曝光（µs） |
+| **Apply** | 把当前值写进设备；**已应用** 和 **未提交编辑** 分开显示 |
+
+固定为实验室验证过的配置：**4 个逻辑帧 × 100 个周期**。
+
+### 图像
+
+- 显示的是**有符号的 float64** 差值（**保留负值**），单位 **a.u.**，不是功率。
+- 渲染用 packet 自己的几何：**真机 502 × 542**（512 行上下各裁 5），**模拟器 54 × 80**。
+- 对比度只改 matplotlib 的 `vmin`/`vmax`，**不改 packet 数据**。
+
+### 线程模型
+
+```
+GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
+   ▲                      │
+   └──信号──  packet / status / log
+```
+
+- **所有 SDK 调用在同一个 worker 线程**：connect、configure、acquire、stop、close。界面只发信号、收信号。
+- **一次一个 burst**：每个 burst 之后回到线程事件循环，所以 Stop / Apply / Disconnect / Close 能在 burst 之间执行。阻塞的 `while` 循环会让窗口看起来卡死，这是**故意**的。
+- **generation 过滤**：每次连接 +1。新的 `CameraSession` 会重置 `session_revision`，所以光靠 packet revision 分不出旧连接的回调——generation 才能。
+- **预览队列有界**（2 个 packet），日志 200 行。
+- **关窗**：请求 worker 关闭 → **等它确认**（最多 4 秒，fetch 超时是 3 秒）→ 再关窗。不是直接 `quit()`。
+
+### 实验室验证结果（2026-12-15）
+
+| 项目 | 值 |
+|---|---|
+| Python | CPython 3.14.0 64-bit（`C:\Users\duttl\...\Python314\python.exe`） |
+| Harvesters / GenICam | 1.4.2 / 1.5.1 |
+| 相机 | heliotis c4brd，序列号 145084，`DiaphusTL_DEV_192.168.2.78` |
+| Producer | `C:\Program Files\C4Utility\diaphus\win64-x64\diaphus.cti` |
+
+- **单次采集通过**：502×542 float64，范围 −21…+6 a.u.，温度 27.25
+- **10 轮连接/关闭** × 3 种曝光（14000→10000→14000 µs）= **30 次采集**，全部 502×542 float64，每轮正常关闭
+
+**这些是后端的结果，不是 STAGE 2 窗口的**。窗口本身还没在实验室跑过。
+
+### 还没做的
+
+- **Stage 3 lock-in**：振幅/相位、I/Q 显示、burst 保存
+- **ROI、曲线、offset 校准、导出**
+- **相机接入 Experiment**
+- **相位/增益校準** —— 捕获是静态的、无源 ID，I/Q 的绝对物理标签没确认
+
 ## 没有相机怎么跑
 
 ```python

@@ -55,9 +55,9 @@ DEVICE_APPS: dict[str, DeviceApp] = {
         key="camera",
         title="Camera",
         icon="◉",
-        summary="Area-scan camera for imaging / beam profiling.",
+        summary="Heliotis C4 lock-in camera — intensity preview (stage 2).",
         module="devicegui.camera_app",
-        implemented=False,
+        implemented=True,
     ),
     "laser": DeviceApp(
         key="laser",
@@ -155,6 +155,10 @@ def create_device_window(kind: str):
         from ui.pages.afg3102_page import Afg3102Page
         return Afg3102Page()
 
+    if kind == "camera":
+        from ui.pages.heliotis_page import HeliotisPage
+        return HeliotisPage()
+
     from ui.pages.placeholder_page import create_device_subpage
     return create_device_subpage(kind)
 
@@ -164,7 +168,7 @@ def create_device_window(kind: str):
 #: 导入 matplotlib 纯粹是浪费 —— 它占启动时间里相当一块。
 #:
 #: 注意 AFG 也要画：任意波形有预览图。
-DRAWS_PLOTS = {"daq", "afg3102"}
+DRAWS_PLOTS = {"daq", "afg3102", "camera"}
 
 
 def run_device_app(kind: str) -> int:
