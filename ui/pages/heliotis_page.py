@@ -705,10 +705,12 @@ class HeliotisPage(QWidget):
         self.start_btn.setEnabled(connected and not self._previewing)
         self.stop_btn.setEnabled(connected and self._previewing)
         self.apply_btn.setEnabled(connected)
-        self.mode_box.setEnabled(not connected)
+        # Mode 和 Camera 决定这次连接用的配置；连接结果回来之前不能改，
+        # 否则界面显示的和 worker 实际连上的会不一致。
+        self.mode_box.setEnabled(not connected and not self._connecting)
         # 未连接时总是可编辑 —— 之前只在 hardware 模式下启用，切到
         # Hardware 之前根本改不了地址；而且 worker 也没接收过这个值。
-        self.ip_edit.setEnabled(not connected)
+        self.ip_edit.setEnabled(not connected and not self._connecting)
         self.freq_spin.setEnabled(connected)
         self.exposure_spin.setEnabled(connected)
         # Display controls work with or without a connection.
@@ -722,6 +724,7 @@ class HeliotisPage(QWidget):
         mode = self.mode_box.currentData()
         self._generation += 1
         self._connecting = True
+        self._update_controls()          # 立即锁 Mode / Camera / Connect
         self._packets.clear()
         self._applied = None
         self._clear_frame("Connecting…")

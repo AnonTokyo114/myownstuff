@@ -772,5 +772,57 @@ class Stage2ClosingTests(unittest.TestCase):
         self.assertGreater(page.pending_label.height(), 0)
 
 
+class Stage2ConnectingUITests(unittest.TestCase):
+    """Mode and Camera must be locked while a connection is in flight."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make(self):
+        from ui.pages.heliotis_page import HeliotisPage
+        page = HeliotisPage()
+        self.addCleanup(page.cleanup)
+        return page
+
+    def wait(self, predicate, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def test_mode_and_identity_locked_while_connecting(self):
+        """回归：慢连接期间能改 Mode/Camera，界面与 worker 实际连接不一致。"""
+        page = self.make()
+        page.ip_edit.setText("192.168.2.78")
+        page._do_connect()
+        self.assertTrue(page._connecting)
+        self.assertFalse(page.mode_box.isEnabled(),
+                         "连接中不能改 Mode")
+        self.assertFalse(page.ip_edit.isEnabled(),
+                         "连接中不能改 Camera 地址")
+        self.assertFalse(page.connect_btn.isEnabled())
+
+        self.assertTrue(self.wait(lambda: page._connected))
+        self.assertFalse(page._connecting)
+        self.assertFalse(page.mode_box.isEnabled(),
+                         "已连接时 Mode 仍应锁定")
+        self.assertFalse(page.ip_edit.isEnabled())
+
+    def test_mode_and_identity_editable_again_after_connect_failure(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_disconnect()
+        self.assertTrue(self.wait(lambda: not page._connected))
+        self.assertTrue(self.wait(lambda: page.mode_box.isEnabled()))
+        self.assertTrue(page.ip_edit.isEnabled())
+
+
 if __name__ == "__main__":
     unittest.main()
