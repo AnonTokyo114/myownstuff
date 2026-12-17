@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 from core.heliotis.fake import FakeHarvester
-from core.heliotis.models import IntensityConfig
+from core.heliotis.models import IntensityConfig, LockInConfig
 from core.heliotis.session import CTI_ENV_VAR, CameraSession
 
 #: Pretend a producer file exists so the environment check passes.
@@ -40,7 +40,7 @@ class SimulatedSession:
         return self._session.state
 
     @property
-    def config(self) -> IntensityConfig | None:
+    def config(self) -> IntensityConfig | LockInConfig | None:
         return self._session.config
 
     @property
@@ -56,7 +56,8 @@ class SimulatedSession:
         status["simulated"] = True
         return status
 
-    def connect(self, config: IntensityConfig | None = None) -> None:
+    def connect(self, config: IntensityConfig | LockInConfig | None = None
+                ) -> None:
         previous = os.environ.get(CTI_ENV_VAR)
         os.environ.setdefault(CTI_ENV_VAR, SIMULATED_CTI)
         try:
@@ -68,10 +69,10 @@ class SimulatedSession:
                 # needs the genuine path.
                 os.environ.pop(CTI_ENV_VAR, None)
 
-    def configure(self, config: IntensityConfig):
+    def configure(self, config: IntensityConfig | LockInConfig):
         return self._session.configure(config)
 
-    def plan_for(self, config: IntensityConfig):
+    def plan_for(self, config: IntensityConfig | LockInConfig):
         return self._session.plan_for(config)
 
     def acquire_once(self):

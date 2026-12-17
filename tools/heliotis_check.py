@@ -8,6 +8,7 @@ into the repository and nothing is modified.
     python tools/heliotis_check.py
     python tools/heliotis_check.py --json heliotis-baseline.json
     python tools/heliotis_check.py --acquire --json heliotis-baseline.json
+    python tools/heliotis_check.py --lockin --lockin-cycles 3
     python tools/heliotis_check.py --dump-nodes nodes.txt
 
 Every check is independent: a missing SDK or producer still produces a report
@@ -368,6 +369,111 @@ def minimal_acquisition(ip_address: str) -> dict:
     return info
 
 
+def minimal_lockin_acquisition(ip_address: str, cycles: int = 1) -> dict:
+    """One or more lock-in bursts through the real backend.
+
+    Reports the applied settings, raw/logical plane counts, I/Q shapes and
+    ranges, and supports repeated connect/acquire/close cycles. This is the
+    first-hardware-check path for the separate lock-in profile; its payload
+    layout is a legacy assumption until this succeeds.
+    """
+    _section("Minimal lock-in acquisition")
+    info = {
+        "ok": False,
+        "error": None,
+        "cycles_requested": max(1, int(cycles)),
+        "cycles_completed": 0,
+        "config": None,
+        "readback": None,
+        "packet": None,
+        "nodes": {},
+    }
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    try:
+        from dataclasses import asdict
+        from core.heliotis import CameraSession, LockInConfig
+    except Exception as exc:                         # noqa: BLE001
+        _miss("backend", f"{type(exc).__name__}: {exc}")
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return info
+
+    config = LockInConfig(ip_address=ip_address)
+    info["config"] = asdict(config)
+    _ok("config", config.describe())
+    session = CameraSession(connect_retries=1)
+    try:
+        for cycle in range(info["cycles_requested"]):
+            session.connect(config)
+            _ok(f"connect cycle {cycle + 1}", session.status()["state"])
+            packet = session.acquire_once()
+            _ok(f"packet cycle {cycle + 1}", packet.summary())
+            if cycle == 0:
+                info["readback"] = dict(packet.readback)
+                info["packet"] = {
+                    "mode": packet.mode,
+                    "shape": list(packet.shape),
+                    "iq_shape": list(packet.iq.shape),
+                    "dtype": str(packet.iq.dtype),
+                    "raw_planes": packet.raw_planes,
+                    "logical_frames": packet.shape[0],
+                    "leading_frames_discarded": (
+                        packet.leading_frames_discarded),
+                    "burst_id": packet.burst_id,
+                    "session_revision": packet.session_revision,
+                    "host_time_s": packet.host_time_s,
+                    "i_min": float(packet.i_stack.min()),
+                    "i_max": float(packet.i_stack.max()),
+                    "q_min": float(packet.q_stack.min()),
+                    "q_max": float(packet.q_stack.max()),
+                    "readback": dict(packet.readback),
+                    "notes": list(packet.notes),
+                }
+                _ok("I/Q shape", list(packet.iq.shape))
+                _ok("raw planes", packet.raw_planes)
+                _ok("logical frames", packet.shape[0])
+                _ok("leading frames discarded",
+                    packet.leading_frames_discarded)
+                _ok("I range", f"{float(packet.i_stack.min()):.6g} .. "
+                    f"{float(packet.i_stack.max()):.6g}")
+                _ok("Q range", f"{float(packet.q_stack.min()):.6g} .. "
+                    f"{float(packet.q_stack.max()):.6g}")
+                nodes = session._camera.remote_device.node_map
+                for name in (
+                    "Height", "Width", "AcquisitionBurstFrameCount",
+                    "DeviceOperationMode", "Scan3dExtractionMethod",
+                    "LockInTargetReferenceFrequency",
+                    "LockInActualReferenceFrequency",
+                    "LockInTargetTimeConstantNPeriods",
+                    "LockInSensitivity", "LockInCoupling",
+                    "LockInReferenceSourceType",
+                    "LockInReferenceSourceSignal",
+                    "LockInReferenceFrequencyScaler",
+                    "LockInExpectedFrequencyDeviation",
+                    "TriggerSelector", "TriggerMode", "TriggerSource",
+                    "FrameRate", "DeviceFirmwareVersion",
+                ):
+                    try:
+                        value = getattr(nodes, name).value
+                        info["nodes"][name] = value
+                        _ok(name, value)
+                    except Exception:                # noqa: BLE001
+                        _miss(name, "not readable")
+            info["cycles_completed"] = cycle + 1
+            session.close()
+            _ok(f"close cycle {cycle + 1}", session.status()["state"])
+        info["ok"] = True
+    except Exception as exc:                         # noqa: BLE001
+        _miss("lock-in acquisition", f"{type(exc).__name__}: {exc}")
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        traceback.print_exc()
+    finally:
+        try:
+            session.close()
+        except Exception:                            # noqa: BLE001
+            pass
+    return info
+
+
 def warnings_summary(report: dict) -> list[str]:
     """The things that would stop the camera window from working."""
     problems = []
@@ -388,6 +494,8 @@ def warnings_summary(report: dict) -> list[str]:
         problems.append("no discovered device matches the configured address")
     if report.get("acquisition") and not report["acquisition"]["ok"]:
         problems.append("the minimal acquisition failed")
+    if report.get("lockin") and not report["lockin"]["ok"]:
+        problems.append("the minimal lock-in acquisition failed")
     # --dump-nodes 也是被请求的操作：它失败同样要反映在退出码里，
     # 否则一次失败的导出会让总结说"没有阻塞项"。
     if report.get("nodes") and report["nodes"].get("written") is None:
@@ -410,6 +518,12 @@ def main(argv=None) -> int:
                              "camera)")
     parser.add_argument("--acquire", action="store_true",
                         help="run one minimal burst through core.heliotis")
+    parser.add_argument("--lockin", action="store_true",
+                        help="run minimal lock-in bursts through the separate "
+                             "lock-in profile (stage 3 hardware check)")
+    parser.add_argument("--lockin-cycles", type=int, default=1, metavar="N",
+                        help="connect/acquire/close cycles for --lockin "
+                             "(default: 1)")
     parser.add_argument("--freeze", action="store_true",
                         help="include `pip freeze` output (can be long)")
     args = parser.parse_args(argv)
@@ -432,6 +546,10 @@ def main(argv=None) -> int:
 
     if args.acquire:
         report["acquisition"] = minimal_acquisition(args.ip)
+
+    if args.lockin:
+        report["lockin"] = minimal_lockin_acquisition(args.ip,
+                                                       args.lockin_cycles)
 
     if args.freeze:
         report["pip_freeze"] = pip_freeze()

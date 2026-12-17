@@ -258,6 +258,219 @@ def legacy_intensity_blocks(blocks: np.ndarray,
 
 
 def intensity_image(blocks: np.ndarray,
-                    pixels: int = CROP_PIXELS) -> np.ndarray:
+                     pixels: int = CROP_PIXELS) -> np.ndarray:
     """Backwards-compatible name for :func:`legacy_intensity_blocks`."""
     return legacy_intensity_blocks(blocks, pixels)
+
+
+# ----------------------------------------------------------------------
+# Lock-in (stage 3, milestone 1). Defaults and ranges are from the legacy
+# ``Heliotis_C4_lockin`` driver. The lock-in profile has not yet been
+# validated on camera hardware; the payload layout assumption is recorded in
+# every packet and reported by ``tools/heliotis_check.py --lockin``.
+# ----------------------------------------------------------------------
+LOCKIN_DEFAULT_REF_FREQUENCY = 10_000
+LOCKIN_MIN_SENSITIVITY = 0.0
+LOCKIN_MAX_SENSITIVITY = 1.0
+LOCKIN_DEFAULT_SENSITIVITY = 0.5
+LOCKIN_MIN_TIME_CONSTANT = 1
+LOCKIN_MAX_TIME_CONSTANT = 200
+LOCKIN_DEFAULT_TIME_CONSTANT = 10
+LOCKIN_MIN_BURST_FRAMES = 4
+LOCKIN_MAX_BURST_FRAMES = 900
+LOCKIN_DEFAULT_BURST_FRAMES = 20
+COUPLING_OPTIONS = ("DC", "AC")
+DEFAULT_COUPLING = "DC"
+REFERENCE_SOURCE_TYPES = ("Internal", "External")
+REFERENCE_FREQUENCY_SCALERS = ("Off", "DivideBy4")
+MEASUREMENT_INITIATION_MODES = ("Internal", "External")
+
+
+@dataclass(frozen=True)
+class LockInConfig:
+    """One lock-in acquisition configuration.
+
+    The demodulation reference (``reference_source_*``) and the recording-start
+    trigger (``measurement_*``) are separate controls; do not merge them. The
+    old driver also documents a hardware limit for an external
+    ``RecordingStart`` signal: below 1 kHz. That is unrelated to the lock-in
+    reference frequency and cannot be checked from a configuration value, so
+    the diagnostic tool reports the readbacks instead.
+
+    ``crop_pixels`` is the single row crop applied once to both I and Q after
+    the leading-frame discard. Frozen: use ``.replace(...)``.
+    """
+
+    ref_frequency_hz: int = LOCKIN_DEFAULT_REF_FREQUENCY
+    sensitivity: float = LOCKIN_DEFAULT_SENSITIVITY
+    time_constant_periods: int = LOCKIN_DEFAULT_TIME_CONSTANT
+    coupling: str = DEFAULT_COUPLING
+    burst_frames: int = LOCKIN_DEFAULT_BURST_FRAMES
+    reference_source_type: str = "Internal"
+    reference_source_signal: str | None = None
+    reference_frequency_scaler: str = "Off"
+    expected_frequency_deviation: float = 1.0
+    measurement_initiation_mode: str = "Internal"
+    measurement_trigger_source: str | None = None
+    crop_pixels: int = CROP_PIXELS
+    ip_address: str = DEFAULT_IP
+
+    def __post_init__(self) -> None:
+        for name in ("ref_frequency_hz", "time_constant_periods",
+                     "burst_frames", "crop_pixels"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise CameraError(f"{name} must be an integer, got {value!r}.")
+        for name, value in (
+                ("sensitivity", self.sensitivity),
+                ("expected_frequency_deviation",
+                 self.expected_frequency_deviation)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise CameraError(f"{name} must be a number, got {value!r}.")
+            if not math.isfinite(float(value)):
+                raise CameraError(f"{name} must be finite, got {value!r}.")
+        if not (MIN_REF_FREQUENCY <= self.ref_frequency_hz
+                <= MAX_REF_FREQUENCY):
+            raise CameraError(
+                f"Reference frequency {self.ref_frequency_hz} Hz is outside "
+                f"{MIN_REF_FREQUENCY}-{MAX_REF_FREQUENCY} Hz.")
+        if not (LOCKIN_MIN_SENSITIVITY <= self.sensitivity
+                <= LOCKIN_MAX_SENSITIVITY):
+            raise CameraError(
+                f"Sensitivity {self.sensitivity} is outside "
+                f"{LOCKIN_MIN_SENSITIVITY}-{LOCKIN_MAX_SENSITIVITY}.")
+        if not (LOCKIN_MIN_TIME_CONSTANT <= self.time_constant_periods
+                <= LOCKIN_MAX_TIME_CONSTANT):
+            raise CameraError(
+                f"Time constant {self.time_constant_periods} periods is "
+                f"outside {LOCKIN_MIN_TIME_CONSTANT}-"
+                f"{LOCKIN_MAX_TIME_CONSTANT}.")
+        if not (LOCKIN_MIN_BURST_FRAMES <= self.burst_frames
+                <= LOCKIN_MAX_BURST_FRAMES):
+            raise CameraError(
+                f"Burst frames {self.burst_frames} is outside "
+                f"{LOCKIN_MIN_BURST_FRAMES}-{LOCKIN_MAX_BURST_FRAMES}.")
+        if self.coupling not in COUPLING_OPTIONS:
+            raise CameraError(
+                f"Coupling {self.coupling!r} must be one of "
+                f"{COUPLING_OPTIONS}.")
+        if self.reference_source_type not in REFERENCE_SOURCE_TYPES:
+            raise CameraError(
+                f"reference_source_type {self.reference_source_type!r} must "
+                f"be one of {REFERENCE_SOURCE_TYPES}.")
+        if self.reference_source_type == "External" and \
+                not self.reference_source_signal:
+            raise CameraError(
+                "reference_source_signal is required when "
+                "reference_source_type is External (for example 'FI2' or "
+                "'FI3', whichever pin the external reference is wired to).")
+        if self.reference_frequency_scaler not in \
+                REFERENCE_FREQUENCY_SCALERS:
+            raise CameraError(
+                f"reference_frequency_scaler "
+                f"{self.reference_frequency_scaler!r} must be one of "
+                f"{REFERENCE_FREQUENCY_SCALERS}.")
+        if self.measurement_initiation_mode not in \
+                MEASUREMENT_INITIATION_MODES:
+            raise CameraError(
+                f"measurement_initiation_mode "
+                f"{self.measurement_initiation_mode!r} must be one of "
+                f"{MEASUREMENT_INITIATION_MODES}.")
+        if self.measurement_initiation_mode == "External" and \
+                not self.measurement_trigger_source:
+            raise CameraError(
+                "measurement_trigger_source is required when "
+                "measurement_initiation_mode is External (for example 'FI2' "
+                "or 'FI3'). The external RecordingStart signal must be below "
+                "1 kHz; that is separate from the lock-in reference "
+                "frequency.")
+        if self.crop_pixels < 0:
+            raise CameraError(
+                f"crop_pixels must be zero or positive, got "
+                f"{self.crop_pixels}.")
+        if self.expected_frequency_deviation < 0:
+            raise CameraError(
+                "expected_frequency_deviation must be zero or positive.")
+
+    def describe(self) -> str:
+        return (
+            f"{self.ref_frequency_hz} Hz, sensitivity "
+            f"{self.sensitivity}, time constant "
+            f"{self.time_constant_periods} periods, coupling "
+            f"{self.coupling}, {self.burst_frames} burst frames, "
+            f"reference {self.reference_source_type}, trigger "
+            f"{self.measurement_initiation_mode}")
+
+
+@dataclass(frozen=True)
+class LockInPacket:
+    """One complete lock-in burst: the full I and Q stacks.
+
+    ``iq`` is an owned float64 array with shape ``(2, frames, rows, cols)``:
+    block 0 is I, block 1 is Q. ``shape`` is one channel's
+    ``(frames, rows, cols)`` after the explicit leading-frame discard and the
+    single crop applied to both channels. Every remaining frame is kept; the
+    final frame is not silently used as "the" result.
+
+    Values are raw decoded lock-in words in arbitrary units. No offset,
+    phase/sign/gain calibration is applied. ``readback`` holds what the camera
+    reported while configuring (actual reference frequency, frame rate,
+    firmware, leading frames discarded).
+    """
+
+    mode: str
+    config: LockInConfig
+    session_revision: int
+    burst_id: int
+    shape: tuple[int, int, int]
+    iq: np.ndarray
+    host_time_s: float
+    raw_planes: int = 0
+    leading_frames_discarded: int = 0
+    frame_ids: tuple[int, ...] | None = None
+    uncorrected: bool = True
+    readback: dict = field(default_factory=dict)
+    notes: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.iq, np.ndarray) or self.iq.dtype != np.float64:
+            raise CameraError(
+                f"iq must be a float64 ndarray, got "
+                f"{type(self.iq).__name__}/"
+                f"{getattr(self.iq, 'dtype', 'n/a')}.")
+        if self.iq.ndim != 4 or self.iq.shape[0] != 2:
+            raise CameraError(
+                f"iq must have shape (2, frames, rows, cols), got "
+                f"{self.iq.shape}.")
+        if self.iq.shape[1:] != tuple(self.shape):
+            raise CameraError(
+                f"iq shape {self.iq.shape} does not match the declared "
+                f"{(2, *self.shape)}.")
+        if not np.all(np.isfinite(self.iq)):
+            raise CameraError("iq contains non-finite values.")
+
+    @property
+    def i_stack(self) -> np.ndarray:
+        return self.iq[0]
+
+    @property
+    def q_stack(self) -> np.ndarray:
+        return self.iq[1]
+
+    @property
+    def n_frames(self) -> int:
+        return int(self.shape[0])
+
+    def superseded_by(self, other: "LockInPacket") -> bool:
+        """True if ``other`` is newer in the same session."""
+        return (other.session_revision > self.session_revision
+                or (other.session_revision == self.session_revision
+                    and other.burst_id > self.burst_id))
+
+    def summary(self) -> str:
+        finite = self.iq[np.isfinite(self.iq)]
+        return (
+            f"{self.mode} burst {self.burst_id} "
+            f"I/Q {self.iq.shape[0]}x{self.shape[0]} frames "
+            f"{self.shape[1]}x{self.shape[2]} "
+            f"[{finite.min():.4g}, {finite.max():.4g}] a.u.")

@@ -18,10 +18,15 @@ DEFAULT_WIDTH = 80
 
 
 class FakeNode:
-    """One GenICam node: only ``.value`` matters here."""
+    """One GenICam node: ``.value`` and, for commands, ``.execute()``."""
 
     def __init__(self, value=None) -> None:
         self.value = value
+        self.execute_count = 0
+
+    def execute(self) -> None:
+        """Command nodes (e.g. TriggerSoftware) record executions."""
+        self.execute_count += 1
 
 
 class FakeNodeMap:

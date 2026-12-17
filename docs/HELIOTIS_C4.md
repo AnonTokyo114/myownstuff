@@ -2,7 +2,7 @@
 
 这份文档记录**已实现到哪一步**、**怎么在没有相机的情况下跑**、以及**接真机前必须先做的事**。
 
-当前状态：**Stage 0（环境基线）、Stage 1（后端）和 Stage 2（独立 intensity 预览窗口）已完成**。Stage 2 窗口尚未在实验室真机上验收。Stage 3（lock-in）起还没做。
+当前状态：**Stage 0/1/2 已完成**。Stage 2 的 intensity 窗口已通过初次真机检查（2026-12-16 报告；**实验室 checkout 的 commit SHA 未记录**，不要把它归到某个 release）。Stage 3 lock-in 的**后端 Milestone 1**（`LockInConfig` + 独立策略 + 模拟器 + 诊断脚本）已加入；lock-in UI、真机 I/Q 采集和光学标定还没做。
 
 ## 目录
 
@@ -12,7 +12,8 @@ core/heliotis/
     models.py     配置、时序计划、采集包
     timing.py     曝光/频率算术（纯函数）
     intensity.py  intensity 模式的寄存器序列
-    session.py    SDK 拥有者：连接、配置、采集、停止、关闭
+    lockin.py     lock-in 模式的寄存器序列（Stage 3）
+    session.py    SDK 拥有者：连接、配置、采集、停止、关闭（两种 profile）
     fake.py       假 Harvester / 假相机（测试与模拟器用）
     sim.py        不需要 SDK 的会话
 requirements-heliotis.txt   只在相机电脑上装
@@ -124,9 +125,10 @@ python -m devicegui.camera_app
   （范围 = 中心 ± 半宽 / contrast；1× 等于原范围）。
 - **ROI**：在图像上左键拖一个矩形 → 显示行/列范围、像素数、mean/std/min/max a.u.；
   **Clear ROI** 清除。ROI 坐标跟着图像像素走，换帧后统计自动更新。
-- **Pop out**：在相机窗口之外再开一个独立图像窗口，跟随同一帧和同一套显示设置。
+- **Pop out（单一活动显示）**：弹出的窗口是**同一个图像视图的宿主**（只有一个 FigureCanvas）。弹出时图像移动到 popout，主窗口显示 “Display is in the popout window.” 和 **Return to window**；关闭 popout 或点 Return 会把图像立即移回主窗口。转移不停止采集、不重连、不重置 burst；配色、范围/对比度、ROI 和当前视图范围保持不变；ROI 在哪个窗口都能拖；**PNG** 导出使用当前活动视图，**NPY** 始终存未修改的 packet。关闭主窗口会关闭 popout 并走异步相机清理；只关 popout 不碰相机。
 - **Save image…（PNG）** 和 **Save data…（NPY，有符号 float64 原数组）**。
 - 所有显示操作**只改 matplotlib 的 vmin/vmax/cmap**，不改 packet 数据。
+- 日志每条带本地 `[HH:MM:SS]` 时间戳，写入时生成一次；重绘历史不会改旧条目的时间。200 条上限不变，**不逐帧记日志**。这是 PC 上收到/显示消息的时间，**不是传感器时间戳**，不能用于 lock-in 相位或帧间时序。
 
 ### 线程模型
 
@@ -156,14 +158,89 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 - **单次采集通过**：502×542 float64，范围 −21…+6 a.u.，温度 27.25
 - **10 轮连接/关闭** × 3 种曝光（14000→10000→14000 µs）= **30 次采集**，全部 502×542 float64，每轮正常关闭
 
-**这些是后端的结果，不是 STAGE 2 窗口的**。窗口本身还没在实验室跑过。
+**这些是后端的结果，不是 STAGE 2 窗口的**。窗口的初次真机检查见下一节。
+
+### Stage 2 GUI 真机检查（2026-12-16 报告，本地时间未提供）
+
+用户报告通过初次检查：Hardware 模式连接、实时 intensity 预览（截图 502×542 float64，burst id 490/122/1437）、Apply 曝光 14000→10000 µs、配色 Gray/Inferno、Pop out、Stop→Start、Disconnect→Reconnect→Start preview、PNG 导出、NPY 导出、预览中关窗→重开连接并预览；连续预览运行了一段时间，没有用户观察到的错误。
+
+- 上传的 `heliotis-intensity.npy` 独立检查：`(502, 542)`、float64、2,176,800 字节、全部有限，min −26 / max +10 a.u.、mean −0.4156584、总体 std 1.6439825、SHA-256 `a9e70c5aa62b5346a7eb900f02769a19ae460f7212361f7be724932457989d86`。NPY 只含数组，不含采集元数据。
+- **证据限制**：实验室实际运行的 commit SHA 未记录；没有原始截图文件；没有量化 FPS/内存/运行时长；ROI 拖动、手动锁定范围/对比度、显示前后 NPY 成对比较在该次硬件会话中**没有明确确认**（这些有离线测试）；曝光时间是命令被接受且预览继续，不是独立计量；没有测试其他参考频率/burst 长度、lock-in 或光学相位/增益标定。
+- **真机检查之后才实现的改动**：popout 单视图/Return 和时间戳日志。它们只有离线测试，需要在下次硬件回归里确认。
+- 后续补测：上述未明确确认的 GUI 项、paired stopped-frame NPY 对比、带记录的连续运行时长/内存、popout/return + ROI + 范围/对比度 + 两种导出、以及关窗/重开回归。
 
 ### 还没做的
 
-- **Stage 3 lock-in**：振幅/相位、I/Q 显示、burst 保存
+- **Stage 3 lock-in 的 UI**（振幅/相位、I/Q 显示、burst 保存）和**真机 I/Q 采集验证**
 - **offset 校准**、时间曲线
 - **相机接入 Experiment**
 - **相位/增益校准** —— 捕获是静态的、无源 ID，I/Q 的绝对物理标签没确认
+- 上面列出的**那次硬件会话未明确确认的 GUI 项**（ROI、手动范围/对比度、paired NPY）
+
+## Stage 3：lock-in 后端（Milestone 1）
+
+**只实现了后端 + 模拟器 + 诊断入口**；没有 lock-in UI，也没有在真机上跑过。
+Hardware/Simulated 和 acquisition mode 是分开的：`CameraSession.connect()` 接收
+`IntensityConfig`（默认）或 `LockInConfig` 来选择模式；一个连接内不能切换模式，
+要关闭后重连（UI 以后也必须先停采集、释放旧 profile 再重初始化）。
+
+### `LockInConfig`
+
+字段来自旧 lock-in 驱动的默认值/范围：
+
+- 采集：`ref_frequency_hz`（305–135000，默认 10000）、`sensitivity`（0–1，默认 0.5）、
+  `time_constant_periods`（1–200，默认 10）、`coupling`（`DC`/`AC`，默认 `DC`）、
+  `burst_frames`（4–900，默认 20）
+- 解调参考：`reference_source_type`（`Internal`/`External`）、
+  `reference_source_signal`（External 时必填，如 `FI2`/`FI3`）、
+  `reference_frequency_scaler`（`Off`/`DivideBy4`）、
+  `expected_frequency_deviation`（%，默认 1.0）
+- 记录触发（与参考频率分开）：`measurement_initiation_mode`（`Internal`/`External`）、
+  `measurement_trigger_source`（External 时必填）。外部 `RecordingStart` 必须 **< 1 kHz**，
+  和 lock-in 参考频率无关；配置值本身测不了这个，诊断脚本报告节点 readback。
+- `crop_pixels`（默认 5）、`ip_address`
+
+### 节点序列与采集
+
+`LockInStrategy`（`core/heliotis/lockin.py`）按旧驱动写：`TransferQueueMaxBlockCount=2`；
+`RecordingStart` 关、`FrameStart` 开 + `Software`；`DeviceOperationMode=LockInCam`；
+`Scan3dExtractionMethod=rawIQ`；只启用 Intensity 分量；CSR0 selector 100 = 1
+（LowLevelMode）；`LockInTargetReferenceFrequency` / `LockInSensitivity` /
+`LockInTargetTimeConstantNPeriods` / `LockInCoupling`、`AcquisitionBurstFrameCount`；
+参考源字段；`RecordingStart` 触发字段。节点写入是严格的（缺节点会报错，不静默 fallback）。
+配置后读回 `LockInActualReferenceFrequency`、`FrameRate`、`DeviceFirmwareVersion`。
+
+- 每个 burst 自己 `start → TriggerSelector=FrameStart → TriggerSoftware.execute → fetch → stop`。
+- 解码沿用 `decode_rawiq_blocks`（2 个通道块 × `burst_frames` 个逻辑帧，仍是
+  `raw % 32768 // 4`）。**这是旧驱动的假设，还没有在真机 lock-in 配置下确认**；
+  intensity 的静态 fixture 不能证明它。
+- 前导帧丢弃：`DeviceFirmwareVersion <= 1.9.2` → 2 帧，否则 0；版本缺失/解析失败 → 0
+  （旧驱动行为）。记录在 packet 的 `leading_frames_discarded` 和 readback。
+- 丢弃后 `crop_pixels` 行对 I、Q **各裁一次**（同一几何）。结果是有自己的数据的
+  float64 `(2, 帧, Height−2*crop, Width)`；所有剩下的帧都保留，不只最后一帧。
+- 采集包 `LockInPacket`：`shape=(frames, rows, cols)`、`iq=(2, frames, rows, cols)`、
+  `i_stack`/`q_stack`、`readback`、`session_revision`、`burst_id`、`notes`。
+  未做 offset/相位/符号/增益校准，单位 a.u.。
+
+### 诊断（第一次真机检查用）
+
+```powershell
+py tools\heliotis_check.py --lockin --lockin-cycles 3 --json heliotis-lockin.json
+```
+
+报告应用的配置、节点 readback（包括 `LockInActualReferenceFrequency`、`FrameRate`、
+固件、`AcquisitionBurstFrameCount`）、raw 平面数、逻辑帧数、I/Q 形状与 ranges，
+并支持重复 connect/acquire/close。尚未在实验室运行；使用默认 `LockInConfig`
+（10000 Hz、20 帧、crop 5 行）。第一次硬件结果要单独记录，不能把软件/模拟器的成功
+当作硬件通过。
+
+### Milestone 2/3 还没做
+
+- UI 的 Intensity / Lock-in 模式选择（先停采集并释放旧 profile）
+- I/Q、振幅、相位视图；offset/符号约定；有效帧定义；burst 摘要含义（平均后 I/Q 的
+  振幅 vs 每帧振幅的平均）；相位单位/低信号掩码；NPZ+JSON 导出
+- 光学验证（调制输入、相对相位/幅度变化、低信号/背景）。软件采集成功、相对相位响应、
+  绝对标定要分开记录。
 
 ## 没有相机怎么跑
 
@@ -178,6 +255,15 @@ with SimulatedSession() as session:          # 64x80 的假传感器
 
 `SimulatedSession` 和 `CameraSession` 的公开接口完全一样，界面不需要分支。
 
+```python
+from core.heliotis import LockInConfig, SimulatedSession
+
+with SimulatedSession(height=16, width=20) as session:
+    session.connect(LockInConfig(burst_frames=6, crop_pixels=2))
+    packet = session.acquire_once()
+    print(packet.iq.shape)      # (2, 6, 12, 20) = (2, frames, rows, cols)
+```
+
 ## 后端 API
 
 ```python
@@ -189,6 +275,15 @@ session.stop()                               # 幂等
 session.close()                              # 释放句柄
 
 session.status()                             # 缓存快照，界面读这个
+```
+
+Lock-in 用同一个会话类，但用另一种配置来选择 profile：
+
+```python
+session = CameraSession()
+session.connect(LockInConfig(...))           # 选择 lock-in 策略；→ IDLE
+packet = session.acquire_once()              # LockInPacket（完整 I/Q 栈）
+# 切换 intensity <-> lock-in 必须先 close()，再 connect(另一种配置)
 ```
 
 状态：`disconnected / connecting / idle / acquiring / stopping / error`。
@@ -205,6 +300,20 @@ packet.burst_id             # 本次会话内递增
 packet.image                # float64，已裁剪，单位 a.u.
 packet.host_time_s          # 主机的 time.time()，不是硬件时间戳
 packet.superseded_by(other) # 旧的包该不该丢
+```
+
+Lock-in 的 `LockInPacket`：
+
+```python
+packet.mode                     # "lockin"
+packet.config                   # 冻结的 LockInConfig
+packet.shape                    # (frames, rows, cols)，单通道
+packet.iq                       # float64 (2, frames, rows, cols)，block 0 = I，block 1 = Q
+packet.i_stack, packet.q_stack  # iq[0], iq[1]
+packet.raw_planes               # 2 * burst_frames
+packet.leading_frames_discarded # 固件 <= 1.9.2 时为 2，否则 0
+packet.readback                 # 配置时读回的频率/帧率/固件等
+packet.superseded_by(other)
 ```
 
 `superseded_by()` 是给慢界面用的：回调回来时比较一下，比当前更新的包就丢弃，而不是拿旧数据覆盖新图。
@@ -309,8 +418,8 @@ python tools\heliotis_check.py --dump-nodes nodes.txt
 - `acquire_once()` 返回的 `image.shape` 应为 **`(Height−10, Width)`**：raw 平面是
   `(Height, Width)`，强度图上下各裁 5 行（512×542 → 502×542）。包自报的
   `(Height, Width)` 仍会被校验。
-- **仍待验证**：Stage 2 窗口在真机上的连接 / 曝光 / Stop / Close；其他参考频率、
-  逻辑 burst 长度、长时间连续运行；I/Q 的绝对相位、符号与增益标定。
+- **已验证（2026-12-16，Stage 2 GUI 初次检查）**：Hardware 连接、实时预览、Apply、配色、popout、Stop/Start、断开/重连、PNG/NPY 导出、预览中关窗重开；证据限制见 Stage 2 节。
+- **仍待验证**：popout 单视图/Return 与时间戳日志的下一次真机回归；其他参考频率、逻辑 burst 长度、长时间连续运行；那次会话未明确确认的 ROI/锁定范围/对比度/paired NPY；lock-in 的 payload 布局、重复 I/Q 采集与光学相位/符号/增益标定。
 
 ## 接下来要做的
 
@@ -318,18 +427,20 @@ python tools\heliotis_check.py --dump-nodes nodes.txt
 |---|---|---|
 | **0** | 记录实验室电脑的解释器、Harvesters/GenICam 版本、固件、Camera 身份/IP、CTI 路径 | 已完成（2026-12-15） |
 | **1** | 后端（`core/heliotis`）：解码、会话、模拟器 | 已完成，真机通过 |
-| **2** | Camera 窗口：连接 UI、模拟器、intensity 预览、显示 / ROI / 导出 | 已实现，**GUI 待真机验收** |
-| 3 | lock-in：I/Q 包、振幅、burst 保存 | 真实 payload 布局已确认 |
+| **2** | Camera 窗口：连接 UI、模拟器、intensity 预览、显示 / ROI / 导出；popout 单视图 + 时间戳日志 | 初次真机检查通过；**popout/return、时间戳待下一次真机回归** |
+| **3** | lock-in：I/Q 包、振幅、burst 保存 | Milestone 1 后端/模拟器/诊断已加入，**未真机验证**；UI/振幅相位/导出待 Milestone 2 |
 | 4 | 时间曲线、参考/LED 控制、offset 校准 | — |
 
 ## 明确没做的
 
-- **lock-in 模式**（Stage 3）
+- **lock-in UI、振幅/相位、burst 保存**（Stage 3 Milestone 2）
+- **lock-in 硬件的 payload 布局/帧数/位表示验证** —— 代码按旧驱动的 2 通道块 ×
+  `burst_frames` 假设写，`--lockin` 诊断还没在真机跑过
 - **时间曲线、参考/LED 控制、offset 校准**（Stage 4 剩余）
 - **把相机暴露给 Experiment**（Later）
-- **Stage 2 GUI 的真机验收** —— 窗口已实现，但只在模拟器上测过；
-  `CameraSession` 后端已按 `harvesters` 的公开 API 实现在真机上通过。
 - **绝对相位 / 符号 / 增益标定** —— I/Q 标签沿用旧解析器的约定，没做光学标定。
 - **更高参考频率、其他逻辑 burst 长度、长时间连续运行**的真机验证。
+- **单视图 popout/return 与时间戳日志的真机回归**（初次真机检查时还是双画布镜像 + 无时间戳）
+- **那次硬件会话未明确确认的 GUI 项**（ROI、手动锁定范围/对比度、paired NPY 比较）
 
 `CameraSession` 的构造函数接受 `harvester_factory`，测试用它注入 `FakeHarvester`；真机上用默认值，也就是惰性导入的那个。

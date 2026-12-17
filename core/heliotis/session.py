@@ -18,11 +18,14 @@ import time
 from enum import Enum
 
 from core.heliotis.intensity import IntensityStrategy
+from core.heliotis.lockin import LockInStrategy
 from core.heliotis.models import (
     AcquisitionPacket,
     CameraError,
     CameraStateError,
     IntensityConfig,
+    LockInConfig,
+    LockInPacket,
     intensity_image,
 )
 from core.heliotis.timing import timing_plan
@@ -137,8 +140,8 @@ class CameraSession:
 
         self._harvester = None
         self._camera = None
-        self._strategy: IntensityStrategy | None = None
-        self._config: IntensityConfig | None = None
+        self._strategy: IntensityStrategy | LockInStrategy | None = None
+        self._config: IntensityConfig | LockInConfig | None = None
         self._state = SessionState.DISCONNECTED
         self._session_revision = 0
         self._burst_id = 0
@@ -151,8 +154,16 @@ class CameraSession:
         return self._state
 
     @property
-    def config(self) -> IntensityConfig | None:
+    def config(self) -> IntensityConfig | LockInConfig | None:
         return self._config
+
+    @property
+    def mode(self) -> str | None:
+        """``"intensity"``, ``"lockin"``, or None while disconnected."""
+        if self._config is None:
+            return None
+        return "lockin" if isinstance(self._config, LockInConfig) \
+            else "intensity"
 
     @property
     def session_revision(self) -> int:
@@ -162,18 +173,48 @@ class CameraSession:
     def last_error(self) -> str | None:
         return self._last_error
 
+    def _config_snapshot(self) -> dict | None:
+        config = self._config
+        if config is None:
+            return None
+        if isinstance(config, LockInConfig):
+            return {
+                "mode": "lockin",
+                "ref_frequency_hz": config.ref_frequency_hz,
+                "sensitivity": config.sensitivity,
+                "time_constant_periods": config.time_constant_periods,
+                "coupling": config.coupling,
+                "burst_frames": config.burst_frames,
+                "reference_source_type": config.reference_source_type,
+                "reference_source_signal": config.reference_source_signal,
+                "reference_frequency_scaler":
+                    config.reference_frequency_scaler,
+                "expected_frequency_deviation":
+                    config.expected_frequency_deviation,
+                "measurement_initiation_mode":
+                    config.measurement_initiation_mode,
+                "measurement_trigger_source":
+                    config.measurement_trigger_source,
+                "crop_pixels": config.crop_pixels,
+                "ip_address": config.ip_address,
+            }
+        return {
+            "mode": "intensity",
+            "ref_frequency_hz": config.ref_frequency_hz,
+            "exposure_us": config.exposure_us,
+            "n_periods": config.n_periods,
+            "n_frames": config.n_frames,
+            "frame_duration_us": config.frame_duration_us,
+            "max_exposure_us": config.max_exposure_us,
+            "ip_address": config.ip_address,
+        }
+
     def status(self) -> dict:
         """A cached snapshot — the UI must read this, not the node map."""
         return {
             "state": self._state.value,
-            "config": None if self._config is None else {
-                "ref_frequency_hz": self._config.ref_frequency_hz,
-                "exposure_us": self._config.exposure_us,
-                "n_periods": self._config.n_periods,
-                "n_frames": self._config.n_frames,
-                "frame_duration_us": self._config.frame_duration_us,
-                "max_exposure_us": self._config.max_exposure_us,
-            },
+            "mode": self.mode,
+            "config": self._config_snapshot(),
             "session_revision": self._session_revision,
             "burst_id": self._burst_id,
             "last_error": self._last_error,
@@ -186,8 +227,13 @@ class CameraSession:
                 f"expected one of {[s.value for s in allowed]}.")
 
     # ---- connect -----------------------------------------------------
-    def connect(self, config: IntensityConfig | None = None) -> None:
-        """Open the camera and put it in intensity mode."""
+    def connect(self, config: IntensityConfig | LockInConfig | None = None
+                ) -> None:
+        """Open the camera in the acquisition mode selected by ``config``.
+
+        Passing ``IntensityConfig`` (the default) keeps the validated intensity
+        profile. Passing ``LockInConfig`` selects the separate lock-in strategy.
+        """
         if self._state is not SessionState.DISCONNECTED:
             raise CameraStateError(
                 f"Already {self._state.value}; disconnect first.")
@@ -214,7 +260,7 @@ class CameraSession:
             self._state = SessionState.IDLE
             return
 
-    def _open(self, config: IntensityConfig) -> None:
+    def _open(self, config: IntensityConfig | LockInConfig) -> None:
         cti_file = os.environ.get(CTI_ENV_VAR)
         if not cti_file:
             raise CameraError(
@@ -251,34 +297,74 @@ class CameraSession:
 
         camera = harvester.create(selected)
         self._camera = camera
-        self._strategy = IntensityStrategy(camera.remote_device.node_map)
-        # 把配置里的 periods/frames 真正写进去 —— 不传的话会用模块常量
-        self._strategy.initial_setup(config.n_periods, config.n_frames)
-        self._strategy.apply_timing(config.ref_frequency_hz,
-                                    config.exposure_us, config.n_periods)
+        node_map = camera.remote_device.node_map
+        if isinstance(config, LockInConfig):
+            lockin = LockInStrategy(node_map)
+            lockin.initial_setup()
+            lockin.configure(config)
+            self._strategy = lockin
+        else:
+            intensity = IntensityStrategy(node_map)
+            # 把配置里的 periods/frames 真正写进去 —— 不传的话会用模块常量
+            intensity.initial_setup(config.n_periods, config.n_frames)
+            intensity.apply_timing(config.ref_frequency_hz,
+                                   config.exposure_us, config.n_periods)
+            self._strategy = intensity
 
     # ---- configure ---------------------------------------------------
-    def configure(self, config: IntensityConfig):
-        """Apply new timing. Allowed while idle.
+    def configure(self, config: IntensityConfig | LockInConfig):
+        """Apply new settings. Allowed while idle.
+
+        The acquisition mode is fixed for the lifetime of a connection:
+        switching intensity <-> lock-in requires ``close()`` and a reconnect
+        (the UI must stop and release the old profile first).
 
         A failure part-way through the register writes leaves the camera in an
-        unknown state: the frequency may already have changed while the later
-        writes did not. The session therefore goes to ERROR rather than
+        unknown state: the session therefore goes to ERROR rather than
         pretending the previous configuration still describes the hardware.
         """
         self._require((SessionState.IDLE,))
         if self._strategy is None:
             raise CameraStateError("Not connected.")
+        mode_mismatch = (
+            isinstance(config, LockInConfig)
+            != isinstance(self._strategy, LockInStrategy))
+        if mode_mismatch:
+            raise CameraStateError(
+                "Changing acquisition mode (intensity <-> lock-in) requires "
+                "close() and a reconnect; it cannot be done on a live "
+                "session.")
+        if isinstance(config, LockInConfig):
+            assert isinstance(self._strategy, LockInStrategy)
+            try:
+                self._quiesce()
+                self._strategy.configure(config)
+            except Exception as exc:                 # noqa: BLE001
+                self._state = SessionState.ERROR
+                self._last_error = (
+                    f"Lock-in configuration write failed part-way through: "
+                    f"{exc}. The camera may hold a mix of old and new "
+                    f"values; reconnect before acquiring.")
+                raise
+            self._config = config
+            # A configuration change starts a new revision: packets captured
+            # with the old one are stale by definition.
+            self._session_revision += 1
+            self._burst_id = 0
+            return None
+
+        assert isinstance(self._strategy, IntensityStrategy)
+        strategy = self._strategy
         try:
             # **先停采集并清空缓冲**。producer 的 FIFO 里可能还留着旧
             # 配置下抓的帧；不停不清的话，下一个包会把它们当成新配置
             # 的数据，还带着新 revision。
             self._quiesce()
             # 帧参数也要写：只改 config 不动节点，会让硬件和记录分叉。
-            self._strategy.set_frame_shape(config.n_periods, config.n_frames)
-            plan = self._strategy.apply_timing(config.ref_frequency_hz,
-                                               config.exposure_us,
-                                               config.n_periods)
+            strategy.set_frame_shape(config.n_periods, config.n_frames)
+            plan = strategy.apply_timing(config.ref_frequency_hz,
+                                         config.exposure_us,
+                                         config.n_periods)
         except Exception as exc:                     # noqa: BLE001
             self._state = SessionState.ERROR
             self._last_error = (
@@ -321,17 +407,23 @@ class CameraSession:
                     f"reconfiguring: {exc}. The configuration was not "
                     f"changed.") from exc
 
-    def plan_for(self, config: IntensityConfig):
+    def plan_for(self, config: IntensityConfig | LockInConfig):
         """The timing plan without touching the camera (for the UI).
 
         Must use the same period count the hardware will use, or the preview
-        shows 283 µs while the actual dead time is 14 569 µs.
+        shows 283 µs while the actual dead time is 14 569 µs. Lock-in has no
+        exposure timing plan; this is intensity-only.
         """
+        if isinstance(config, LockInConfig) or \
+                isinstance(self._strategy, LockInStrategy):
+            raise CameraStateError(
+                "plan_for() is intensity-only; lock-in has no exposure timing "
+                "plan.")
         return timing_plan(config.ref_frequency_hz, config.exposure_us,
                            config.n_periods)
 
     # ---- acquire -----------------------------------------------------
-    def acquire_once(self) -> AcquisitionPacket:
+    def acquire_once(self) -> AcquisitionPacket | LockInPacket:
         """One burst. The caller stops by not calling it again."""
         self._require((SessionState.IDLE,))
         if self._camera is None or self._strategy is None:
@@ -341,43 +433,80 @@ class CameraSession:
         self._state = SessionState.ACQUIRING
         started = time.time()
         try:
-            # **不要靠模拟器的 `.started` 属性**：真实 Harvesters 的相机
-            # 没有它，getattr 的默认值 True 会让 start() 永远被跳过，于是
-            # 采集一次都没有真正开始。start() 在 SDK 上是幂等的。
-            self._camera.start()
-            blocks = self._strategy.acquire_burst(
-                self._camera, self._config.n_frames, self._fetch_timeout_s)
-            # 解码后的**逻辑**帧数必须等于配置。原始平面数是 2 倍，
-            # 不再是判断依据。
-            if blocks.shape[1] != self._config.n_frames:
-                raise CameraError(
-                    f"decoded {blocks.shape[1]} logical frames but the "
-                    f"configuration says {self._config.n_frames}. The camera "
-                    f"and the applied settings disagree; reconnect.")
-            image = intensity_image(blocks)
-            self._burst_id += 1
-            packet = AcquisitionPacket(
-                mode="intensity",
-                config=self._config,
-                session_revision=self._session_revision,
-                burst_id=self._burst_id,
-                shape=(int(image.shape[0]), int(image.shape[1])),
-                image=image,
-                host_time_s=started,
-                frame_ids=None,
-                notes=(
-                    f"rawIQ: {2 * self._config.n_frames} planes "
-                    f"(2 channels x {self._config.n_frames} frames); "
-                    f"intensity = block 0, frames 1 - -2",
-                    "raw; no offset calibration applied",
-                ),
-            )
+            if isinstance(self._config, LockInConfig):
+                packet = self._acquire_lockin(started)
+            else:
+                packet = self._acquire_intensity(started)
         except Exception as exc:                         # noqa: BLE001
             self._state = SessionState.IDLE
             self._last_error = str(exc)
             raise
         self._state = SessionState.IDLE
         return packet
+
+    def _acquire_intensity(self, started: float) -> AcquisitionPacket:
+        assert isinstance(self._config, IntensityConfig)
+        assert isinstance(self._strategy, IntensityStrategy)
+        # **不要靠模拟器的 `.started` 属性**：真实 Harvesters 的相机
+        # 没有它，getattr 的默认值 True 会让 start() 永远被跳过，于是
+        # 采集一次都没有真正开始。start() 在 SDK 上是幂等的。
+        self._camera.start()
+        blocks = self._strategy.acquire_burst(
+            self._camera, self._config.n_frames, self._fetch_timeout_s)
+        # 解码后的**逻辑**帧数必须等于配置。原始平面数是 2 倍，
+        # 不再是判断依据。
+        if blocks.shape[1] != self._config.n_frames:
+            raise CameraError(
+                f"decoded {blocks.shape[1]} logical frames but the "
+                f"configuration says {self._config.n_frames}. The camera "
+                f"and the applied settings disagree; reconnect.")
+        image = intensity_image(blocks)
+        self._burst_id += 1
+        return AcquisitionPacket(
+            mode="intensity",
+            config=self._config,
+            session_revision=self._session_revision,
+            burst_id=self._burst_id,
+            shape=(int(image.shape[0]), int(image.shape[1])),
+            image=image,
+            host_time_s=started,
+            frame_ids=None,
+            notes=(
+                f"rawIQ: {2 * self._config.n_frames} planes "
+                f"(2 channels x {self._config.n_frames} frames); "
+                f"intensity = block 0, frames 1 - -2",
+                "raw; no offset calibration applied",
+            ),
+        )
+
+    def _acquire_lockin(self, started: float) -> LockInPacket:
+        assert isinstance(self._config, LockInConfig)
+        assert isinstance(self._strategy, LockInStrategy)
+        burst = self._strategy.acquire_burst(
+            self._camera, self._config, self._fetch_timeout_s)
+        self._burst_id += 1
+        return LockInPacket(
+            mode="lockin",
+            config=self._config,
+            session_revision=self._session_revision,
+            burst_id=self._burst_id,
+            shape=(int(burst.iq.shape[1]), int(burst.iq.shape[2]),
+                   int(burst.iq.shape[3])),
+            iq=burst.iq,
+            host_time_s=started,
+            raw_planes=int(burst.raw_planes),
+            leading_frames_discarded=int(burst.leading_frames_discarded),
+            readback=dict(burst.readback),
+            notes=(
+                f"rawIQ: {burst.raw_planes} planes (2 channels x "
+                f"{self._config.burst_frames} frames); leading frames "
+                f"discarded: {burst.leading_frames_discarded}; crop "
+                f"{self._config.crop_pixels} rows once on both I and Q",
+                "raw lock-in words; no offset/phase/gain calibration applied",
+                "lock-in payload layout assumes the legacy 2 x burst_frames "
+                "blocked layout; hardware validation pending",
+            ),
+        )
 
     # ---- stop / close ------------------------------------------------
     def stop(self) -> None:
