@@ -511,6 +511,93 @@ class LockInSessionTests(unittest.TestCase):
         self.assertEqual(session.config.ref_frequency_hz, 9000)
 
 
+class StartCleanupTests(unittest.TestCase):
+    """camera.start() failures must still stop the stream; if stop fails, block."""
+
+    def setUp(self):
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def _session(self):
+        session = CameraSession(
+            lambda: FakeHarvester(height=16, width=20),
+            connect_retries=1)
+        self.addCleanup(session.close)
+        return session
+
+    def test_lockin_start_failure_still_stops_the_stream(self):
+        session = self._session()
+        session.connect(LockInConfig(burst_frames=6, crop_pixels=2))
+        camera = session._camera
+        camera.fail_start = "AcquisitionStart command failed"
+        with self.assertRaises(RuntimeError) as ctx:
+            session.acquire_once()
+        self.assertIn("AcquisitionStart command failed", str(ctx.exception))
+        self.assertEqual(camera.stop_count, 1,
+                         "stop must run even when start() raises")
+        self.assertFalse(camera.is_acquiring(),
+                         "the stream must be stopped after the failed start")
+        self.assertEqual(session.state, SessionState.IDLE)
+        self.assertTrue(session.last_error)
+        packet = session.acquire_once()
+        self.assertEqual(packet.burst_id, 1)
+
+    def test_lockin_start_and_stop_failure_blocks_acquisition(self):
+        session = self._session()
+        session.connect(LockInConfig(burst_frames=6, crop_pixels=2))
+        camera = session._camera
+        camera.fail_start = "AcquisitionStart command failed"
+        camera.fail_stop = "stop failed during cleanup"
+        with self.assertRaises(CameraError) as ctx:
+            session.acquire_once()
+        message = str(ctx.exception)
+        self.assertIn("AcquisitionStart command failed", message)
+        self.assertIn("stop failed during cleanup", message)
+        self.assertEqual(camera.stop_count, 1)
+        self.assertTrue(camera.is_acquiring())
+        self.assertEqual(session.state, SessionState.ERROR)
+        with self.assertRaises(CameraStateError):
+            session.acquire_once()
+        session.stop()
+        self.assertEqual(session.state, SessionState.IDLE)
+        self.assertIsNone(session.last_error)
+        packet = session.acquire_once()
+        self.assertEqual(packet.burst_id, 1)
+
+    def test_intensity_start_failure_still_stops_and_blocks_on_stop_failure(self):
+        session = self._session()
+        session.connect(IntensityConfig())
+        camera = session._camera
+        camera.fail_start = "AcquisitionStart command failed"
+        with self.assertRaises(RuntimeError):
+            session.acquire_once()
+        self.assertEqual(camera.stop_count, 1)
+        self.assertFalse(camera.is_acquiring())
+        self.assertEqual(session.state, SessionState.IDLE)
+
+        camera.fail_start = "AcquisitionStart command failed"
+        camera.fail_stop = "stop failed during cleanup"
+        with self.assertRaises(CameraError) as ctx:
+            session.acquire_once()
+        message = str(ctx.exception)
+        self.assertIn("AcquisitionStart command failed", message)
+        self.assertIn("stop failed during cleanup", message)
+        self.assertEqual(session.state, SessionState.ERROR)
+        with self.assertRaises(CameraStateError):
+            session.acquire_once()
+        session.stop()
+        self.assertEqual(session.state, SessionState.IDLE)
+        packet = session.acquire_once()
+        self.assertEqual(packet.mode, "intensity")
+
+
 class LockInPacketTests(unittest.TestCase):
     def _packet(self, iq=None):
         if iq is None:

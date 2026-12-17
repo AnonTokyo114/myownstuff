@@ -241,9 +241,12 @@ class LockInStrategy:
         the camera and stops it explicitly). This method owns that cycle.
         """
         node = self._node
-        camera.start()
         primary_error: BaseException | None = None
         try:
+            # start() itself can fail after the data stream has started (the
+            # SDK starts the stream and then runs AcquisitionStart). Keep it
+            # inside the protected region so stop() is still attempted.
+            camera.start()
             node.TriggerSelector.value = "FrameStart"
             try:
                 live = node.AcquisitionBurstFrameCount.value
@@ -285,7 +288,7 @@ class LockInStrategy:
                         f"again.") from stop_exc
                 raise CameraStopError(
                     f"Lock-in acquisition failed ({primary_error}); "
-                    f"camera.stop() also failed after the burst: {stop_exc}. "
+                    f"camera.stop() also failed during cleanup: {stop_exc}. "
                     f"The camera may still be acquiring; call stop() or "
                     f"close() and reconnect before acquiring again."
                 ) from primary_error

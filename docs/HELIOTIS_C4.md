@@ -224,6 +224,10 @@ Hardware/Simulated 和 acquisition mode 是分开的：`CameraSession.connect()`
 - **stop 失败**：burst 已经取到但 `camera.stop()` 失败时抛 `CameraStopError`；会话进入
   `error`、记录 `last_error`，并**阻止继续采集**，直到一次成功的 `stop()`（或 `close()`
   后重连）。取帧本身失败且 stop 也失败时，错误里同时包含两者；不会再报成成功/idle。
+- **start 中途失败**：`camera.start()` 也在清理保护内（SDK 可能已启动数据流）；例如
+  Harvesters 1.4.2 先开数据流再执行 AcquisitionStart，命令失败时仍会调用 `camera.stop()`。
+  如果 stop 也失败，同样抛 `CameraStopError` 并阻止继续采集。intensity 路径的 start 失败
+  也做了同样处理。
 
 ### 诊断（第一次真机检查用）
 

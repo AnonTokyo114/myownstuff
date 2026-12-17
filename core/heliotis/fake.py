@@ -107,6 +107,9 @@ class FakeCamera:
         self.flat_components = False
         #: Set to raise on the next fetch, to exercise the error paths.
         self.fail_next_fetch: str | None = None
+        #: Set to raise from start() *after* the stream has started, like
+        #: the SDK starting the stream and then failing a command.
+        self.fail_start: str | None = None
         #: Set to raise from stop(), to exercise the cleanup path.
         self.fail_stop: str | None = None
         #: Set to raise from drain(), to exercise the cleanup path.
@@ -134,9 +137,13 @@ class FakeCamera:
     def start(self) -> None:
         if self.destroyed:
             raise RuntimeError("camera destroyed")
+        self.start_count += 1
         self.started = True
         self._acquiring = True
-        self.start_count += 1
+        if self.fail_start is not None:
+            message = self.fail_start
+            self.fail_start = None
+            raise RuntimeError(message)
 
     def is_acquiring(self) -> bool:
         return self._acquiring

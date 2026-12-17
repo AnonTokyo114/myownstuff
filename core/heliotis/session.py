@@ -148,7 +148,7 @@ class CameraSession:
         self._burst_id = 0
         self._last_error: str | None = None
         self._running = False
-        #: A lock-in burst could not be stopped; the camera may still be
+        #: An acquisition burst could not be stopped; the camera may still be
         #: acquiring. Further acquisition is blocked until stop() succeeds.
         self._acquisition_stop_failed = False
 
@@ -433,7 +433,7 @@ class CameraSession:
         self._require((SessionState.IDLE,))
         if self._acquisition_stop_failed:
             raise CameraStateError(
-                "A previous lock-in burst could not be stopped; the camera "
+                "A previous acquisition could not be stopped; the camera "
                 "may still be acquiring. Call stop() (or close() and "
                 "reconnect) before acquiring again.")
         if self._camera is None or self._strategy is None:
@@ -464,7 +464,22 @@ class CameraSession:
         # **不要靠模拟器的 `.started` 属性**：真实 Harvesters 的相机
         # 没有它，getattr 的默认值 True 会让 start() 永远被跳过，于是
         # 采集一次都没有真正开始。start() 在 SDK 上是幂等的。
-        self._camera.start()
+        try:
+            self._camera.start()
+        except Exception as start_exc:               # noqa: BLE001
+            # start() can fail after the SDK has already started the stream.
+            # Always attempt stop() before giving up; if that also fails the
+            # camera may still be acquiring and acquisition stays blocked.
+            try:
+                self._camera.stop()
+            except Exception as stop_exc:            # noqa: BLE001
+                raise CameraStopError(
+                    f"Intensity acquisition failed to start ({start_exc}); "
+                    f"camera.stop() also failed during cleanup: {stop_exc}. "
+                    f"The camera may still be acquiring; call stop() or "
+                    f"close() and reconnect before acquiring again."
+                ) from start_exc
+            raise
         blocks = self._strategy.acquire_burst(
             self._camera, self._config.n_frames, self._fetch_timeout_s)
         # 解码后的**逻辑**帧数必须等于配置。原始平面数是 2 倍，
