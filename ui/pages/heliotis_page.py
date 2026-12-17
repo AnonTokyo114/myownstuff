@@ -14,11 +14,13 @@ Stage-2 scope plus the display controls:
 * Display controls (all display-only; the packet array is never modified):
   colour map, colour bar with numeric scale, automatic or manual/locked range,
   a contrast multiplier alongside frequency/exposure, ROI statistics, and a
-  pop-out image window. Negative differences are meaningful and kept.
+  single image view that moves between the main window and a pop-out host.
+  Negative differences are meaningful and kept.
 """
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from pathlib import Path
 
@@ -54,88 +56,16 @@ from core.heliotis.models import (
 )
 from core.heliotis.session import CTI_ENV_VAR
 from ui.heliotis_worker import PREVIEW_QUEUE_LIMIT, HeliotisWorker
+from ui.widgets.intensity_view import (
+    COLORMAPS,
+    IntensityView,
+    display_range,
+    roi_bounds,
+    roi_stats,
+)
 
 #: Bounded log/status history.
 LOG_LIMIT = 200
-
-#: (label, matplotlib colour map name). The lab's legacy widget had a fixed set;
-#: these are the matplotlib equivalents that look reasonable for signed data.
-COLORMAPS = (
-    ("Viridis", "viridis"),
-    ("Gray", "gray"),
-    ("Magma", "magma"),
-    ("Inferno", "inferno"),
-    ("Plasma", "plasma"),
-    ("Turbo", "turbo"),
-    ("Hot", "hot"),
-    ("Coolwarm", "coolwarm"),
-)
-
-
-def display_range(image, *, manual_min=None, manual_max=None,
-                  contrast: float = 1.0) -> tuple[float, float]:
-    """Colour-scale limits for an image.
-
-    ``manual_min``/``manual_max`` given → locked range; otherwise the frame's
-    own min/max. ``contrast`` narrows the span around its centre (>1 = more
-    contrast). Pure function: the image is not modified and the caller passes
-    the result straight to ``imshow(vmin=..., vmax=...)``.
-    """
-    if manual_min is not None and manual_max is not None:
-        lo, hi = float(manual_min), float(manual_max)
-    else:
-        lo, hi = float(np.min(image)), float(np.max(image))
-    if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
-        hi = lo + 1.0
-    contrast_value = float(contrast)
-    if not np.isfinite(contrast_value) or contrast_value <= 0:
-        contrast_value = 1.0
-    centre = (lo + hi) / 2.0
-    half = (hi - lo) / 2.0 / contrast_value
-    return centre - half, centre + half
-
-
-def roi_bounds(payload_shape, x0: float, y0: float, x1: float, y1: float):
-    """Clamp a drag rectangle to pixel indices ``(r0, r1, c0, c1)`` inclusive.
-
-    The returned tuple is ordered and clipped to the image; ``None`` when the
-    selection is a click rather than a drag. Coordinates are matplotlib data
-    coordinates: x = column, y = row.
-    """
-    rows, cols = payload_shape
-    if rows <= 0 or cols <= 0:
-        return None
-    c0 = int(round(min(x0, x1)))
-    c1 = int(round(max(x0, x1)))
-    r0 = int(round(min(y0, y1)))
-    r1 = int(round(max(y0, y1)))
-    r0 = max(0, min(rows - 1, r0))
-    r1 = max(0, min(rows - 1, r1))
-    c0 = max(0, min(cols - 1, c0))
-    c1 = max(0, min(cols - 1, c1))
-    if r1 <= r0 or c1 <= c0:
-        return None
-    return r0, r1, c0, c1
-
-
-def roi_stats(image, roi) -> dict | None:
-    """Mean/std/min/max of the ROI, computed from the packet data."""
-    if roi is None:
-        return None
-    r0, r1, c0, c1 = roi
-    block = np.asarray(image, dtype=np.float64)[r0:r1 + 1, c0:c1 + 1]
-    if block.size == 0:
-        return None
-    return {
-        "rows": (r0, r1),
-        "cols": (c0, c1),
-        "mean": float(block.mean()),
-        "std": float(block.std()),
-        "min": float(block.min()),
-        "max": float(block.max()),
-        "pixels": int(block.size),
-    }
-
 
 class HeliotisPage(QWidget):
     """Heliotis C4 intensity preview window."""
@@ -160,9 +90,7 @@ class HeliotisPage(QWidget):
         self._packets: deque = deque(maxlen=PREVIEW_QUEUE_LIMIT)
         self._logs: deque[str] = deque(maxlen=LOG_LIMIT)
         self._last_packet = None
-        self._main_ax = None
         self._roi = None                 # (r0, r1, c0, c1) inclusive
-        self._drag_start = None
         self._popout = None
 
         self._worker = HeliotisWorker()
@@ -396,12 +324,29 @@ class HeliotisPage(QWidget):
         self.status_label.setWordWrap(True)
         right.addWidget(self.status_label)
 
-        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-        from matplotlib.figure import Figure
-        self.figure = Figure(figsize=(6.0, 4.0), layout="constrained")
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setMinimumHeight(300)
-        right.addWidget(self.canvas, stretch=1)
+        # One shared view. It is reparented between this host and the popout
+        # host; the page never renders into two figures.
+        self._view = IntensityView()
+        self.figure = self._view.figure
+        self.canvas = self._view.canvas
+
+        self._view_host = QWidget()
+        self._main_view_layout = QVBoxLayout(self._view_host)
+        self._main_view_layout.setContentsMargins(0, 0, 0, 0)
+        self._main_view_layout.addWidget(self._view, stretch=1)
+        right.addWidget(self._view_host, stretch=1)
+
+        # Shown in the image area while the shared view lives in the popout.
+        self._view_placeholder = QWidget()
+        placeholder_layout = QVBoxLayout(self._view_placeholder)
+        placeholder_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        placeholder = QLabel("Display is in the popout window.")
+        placeholder.setObjectName("pageSubtitle")
+        placeholder_layout.addWidget(placeholder)
+        self.return_view_btn = QPushButton("Return to window")
+        self.return_view_btn.clicked.connect(self._dock_view)
+        placeholder_layout.addWidget(self.return_view_btn)
+        self._view_placeholder.hide()
         self._render_empty("Not connected")
 
         self.log_view = QPlainTextEdit()
@@ -433,8 +378,7 @@ class HeliotisPage(QWidget):
         self.popout_btn.clicked.connect(self._do_popout)
         self.save_png_btn.clicked.connect(self._do_save_png)
         self.save_npy_btn.clicked.connect(self._do_save_npy)
-        self.canvas.mpl_connect("button_press_event", self._on_plot_press)
-        self.canvas.mpl_connect("button_release_event", self._on_plot_release)
+        self._view.roi_selected.connect(self._on_roi_selected)
 
     # ------------------------------------------------------------------
     # Display state
@@ -451,31 +395,6 @@ class HeliotisPage(QWidget):
                 contrast=self.contrast_spin.value())
         return display_range(image, contrast=self.contrast_spin.value())
 
-    def _draw_intensity(self, figure, packet, *, cmap, vmin, vmax, roi=None):
-        """Draw the image, its colour bar and the ROI rectangle into a figure."""
-        from matplotlib.patches import Rectangle
-
-        figure.clear()
-        ax = figure.add_subplot(111)
-        # aspect="equal": a pixel is square. With "auto" a 502x542 image
-        # was stretched to fill the canvas, turning circles into ellipses.
-        image = ax.imshow(packet.image, cmap=cmap, vmin=vmin, vmax=vmax,
-                          aspect="equal", origin="upper",
-                          interpolation="nearest")
-        bar = figure.colorbar(image, ax=ax)
-        bar.set_label("counts (a.u.)")
-        ax.set_title(
-            f"{packet.mode}  burst {packet.burst_id}  "
-            f"{packet.shape[0]}×{packet.shape[1]}  a.u.")
-        ax.set_xlabel("column")
-        ax.set_ylabel("row")
-        if roi is not None:
-            r0, r1, c0, c1 = roi
-            ax.add_patch(Rectangle(
-                (c0 - 0.5, r0 - 0.5), c1 - c0 + 1, r1 - r0 + 1,
-                fill=False, edgecolor="white", linewidth=1.4))
-        return ax
-
     def _clear_frame(self, message: str) -> None:
         """Drop the cached frame so display changes cannot resurrect it.
 
@@ -486,30 +405,17 @@ class HeliotisPage(QWidget):
         self._roi = None
         self._update_roi_label()
         self._render_empty(message)
-        if self._popout is not None:
-            self._popout.show_empty(message)
 
     def _render_empty(self, message: str) -> None:
-        self.figure.clear()
-        ax = self.figure.add_subplot(111)
-        ax.text(0.5, 0.5, message, ha="center", va="center",
-                transform=ax.transAxes, color="#5b6470")
-        ax.set_xticks([])
-        ax.set_yticks([])
-        self._main_ax = None
-        self.canvas.draw_idle()
+        self._view.render_empty(message)
 
     def _render_packet(self, packet) -> None:
         self._last_packet = packet
         cmap = self._current_cmap()
         vmin, vmax = self._effective_range(packet.image)
-        self._main_ax = self._draw_intensity(
-            self.figure, packet, cmap=cmap, vmin=vmin, vmax=vmax,
-            roi=self._roi)
-        self.canvas.draw_idle()
+        self._view.render(packet, cmap=cmap, vmin=vmin, vmax=vmax,
+                         roi=self._roi)
         self._update_roi_label()
-        if self._popout is not None:
-            self._popout.render(packet, cmap, vmin, vmax, self._roi)
 
     def _refresh_display(self) -> None:
         """Re-render the last packet after a display-setting change."""
@@ -579,27 +485,10 @@ class HeliotisPage(QWidget):
             f"min {stats['min']:.4g} · max {stats['max']:.4g} a.u.")
 
     # ------------------------------------------------------------------
-    # ROI mouse handling
+    # ROI (mouse handling lives in IntensityView)
     # ------------------------------------------------------------------
-    def _on_plot_press(self, event) -> None:
-        if getattr(event, "inaxes", None) is None or event.button != 1:
-            return
-        if event.inaxes is not self._main_ax or event.xdata is None:
-            return
-        self._drag_start = (float(event.xdata), float(event.ydata))
-
-    def _on_plot_release(self, event) -> None:
-        start = self._drag_start
-        self._drag_start = None
-        if start is None or self._last_packet is None:
-            return
-        if getattr(event, "xdata", None) is None:
-            return
-        if event.inaxes is not self._main_ax:
-            return
-        roi = roi_bounds(self._last_packet.shape, start[0], start[1],
-                         float(event.xdata), float(event.ydata))
-        if roi is None:
+    def _on_roi_selected(self, roi) -> None:
+        if self._last_packet is None or roi is None:
             return
         self._roi = roi
         self._update_roi_label()
@@ -609,12 +498,65 @@ class HeliotisPage(QWidget):
     # Popout / export
     # ------------------------------------------------------------------
     def _do_popout(self) -> None:
-        if self._popout is None:
-            self._popout = _IntensityPopout(self)
-        self._popout.show()
-        self._popout.raise_()
-        self._popout.activateWindow()
-        self._refresh_display()
+        if self._closing:
+            return
+        if self._popout is not None:
+            self._popout.show()
+            self._popout.raise_()
+            self._popout.activateWindow()
+            return
+        popout = _IntensityPopout(self)
+        self._popout = popout
+        self._move_view_to_popout(popout)
+        popout.show()
+        popout.raise_()
+        popout.activateWindow()
+
+    def _dock_view(self) -> None:
+        """Return the shared view to the main window (popout close / button)."""
+        if self._closing or self._popout is None:
+            return
+        popout, self._popout = self._popout, None
+        self._move_view_to_main()
+        popout._allow_close = True
+        popout.close()
+        popout.deleteLater()
+
+    def _move_view_to_main(self) -> None:
+        if self._main_view_layout.indexOf(self._view) == -1:
+            self._main_view_layout.removeWidget(self._view_placeholder)
+            self._view_placeholder.hide()
+            self._view.setParent(self._view_host)
+            self._main_view_layout.addWidget(self._view, stretch=1)
+        self._view.show()
+
+    def _move_view_to_popout(self, popout) -> None:
+        if self._main_view_layout.indexOf(self._view) != -1:
+            self._main_view_layout.removeWidget(self._view)
+        popout.host_view(self._view)
+        if self._main_view_layout.indexOf(self._view_placeholder) == -1:
+            self._main_view_layout.addWidget(self._view_placeholder, stretch=1)
+        self._view_placeholder.show()
+
+    def _close_popout_for_teardown(self) -> None:
+        """Close the popout without docking back into a closing window.
+
+        Detach the shared view to the page first, so destroying the host
+        cannot destroy the one canvas.
+        """
+        popout, self._popout = self._popout, None
+        if popout is None:
+            return
+        if popout._layout.indexOf(self._view) != -1:
+            popout._layout.removeWidget(self._view)
+        self._view.setParent(self)
+        self._view.hide()
+        popout._allow_close = True
+        try:
+            popout.close()
+        except Exception:                            # noqa: BLE001
+            pass
+        popout.deleteLater()
 
     def _do_save_png(self) -> None:
         if self._last_packet is None:
@@ -626,7 +568,7 @@ class HeliotisPage(QWidget):
         if not path:
             return
         try:
-            self.figure.savefig(path, dpi=150)
+            self._view.save_png(path, dpi=150)
         except Exception as exc:                     # noqa: BLE001
             self._append_log(f"Save image failed: {exc}")
             return
@@ -650,7 +592,13 @@ class HeliotisPage(QWidget):
 
     # ------------------------------------------------------------------
     def _append_log(self, text: str) -> None:
-        self._logs.append(text)
+        # Match the other device GUIs (ui/widgets/log_pane.py): a local-PC
+        # [HH:MM:SS] prefix assigned once when the line is appended. Storing
+        # the formatted string means repainting the history never gives old
+        # entries new timestamps. This is receipt/display time, not a sensor
+        # timestamp.
+        stamp = time.strftime("%H:%M:%S")
+        self._logs.append(f"[{stamp}] {text}")
         self.log_view.setPlainText("\n".join(self._logs))
         self.log_view.verticalScrollBar().setValue(
             self.log_view.verticalScrollBar().maximum())
@@ -858,12 +806,7 @@ class HeliotisPage(QWidget):
         worker, self._worker = self._worker, None
         if worker is not None:
             worker.shutdown()
-        popout, self._popout = self._popout, None
-        if popout is not None:
-            try:
-                popout.close()
-            except Exception:                        # noqa: BLE001
-                pass
+        self._close_popout_for_teardown()
 
     def cleanup(self) -> None:
         """Called by the launcher on window close."""
@@ -878,6 +821,7 @@ class HeliotisPage(QWidget):
             if not self._closing:
                 self._closing = True
                 self._update_controls()
+                self._close_popout_for_teardown()
                 self._close_requested.emit(self._generation)
                 QTimer.singleShot(30000, self._on_close_timeout)
             event.ignore()
@@ -903,50 +847,43 @@ class HeliotisPage(QWidget):
 
 
 class _IntensityPopout(QWidget):
-    """A second window showing the same live image.
+    """Lightweight host for the shared :class:`IntensityView`.
 
-    The legacy camera widget had "Pop Out" for watching the stream on another
-    monitor. This shows the page's current display settings (colour map, range,
-    contrast and ROI) and updates from the same packets.
+    It owns no figure or canvas: the page moves the single view into this
+    window and back. Closing this window only returns the view; it never
+    touches the camera session.
     """
 
     def __init__(self, page: HeliotisPage) -> None:
         super().__init__(None)
         self._page = page
+        self._allow_close = False
         self.setWindowTitle("Heliotis C4 — intensity (popout)")
         self.setMinimumSize(700, 560)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(10, 10, 10, 10)
+        self._layout.setSpacing(8)
+        row = QHBoxLayout()
+        self.dock_btn = QPushButton("Return to window")
+        self.dock_btn.clicked.connect(self._on_dock_clicked)
+        row.addStretch(1)
+        row.addWidget(self.dock_btn)
+        self._layout.addLayout(row)
 
-        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-        from matplotlib.figure import Figure
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
-        self.figure = Figure(figsize=(7.0, 5.0), layout="constrained")
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        layout.addWidget(self.canvas, stretch=1)
-        self.status_label = QLabel("No frame yet")
-        self.status_label.setObjectName("pageSubtitle")
-        layout.addWidget(self.status_label)
+    def host_view(self, view) -> None:
+        self._layout.insertWidget(0, view, stretch=1)
 
-    def show_empty(self, message: str) -> None:
-        self.figure.clear()
-        ax = self.figure.add_subplot(111)
-        ax.text(0.5, 0.5, message, ha="center", va="center",
-                transform=ax.transAxes, color="#5b6470")
-        ax.set_xticks([])
-        ax.set_yticks([])
-        self.canvas.draw_idle()
-        self.status_label.setText(message)
-
-    def render(self, packet, cmap, vmin, vmax, roi=None) -> None:
-        self._page._draw_intensity(
-            self.figure, packet, cmap=cmap, vmin=vmin, vmax=vmax, roi=roi)
-        self.canvas.draw_idle()
-        self.status_label.setText(
-            f"burst {packet.burst_id}  {packet.shape[0]}×{packet.shape[1]}  "
-            f"[{vmin:.4g} … {vmax:.4g}] a.u.")
+    def _on_dock_clicked(self) -> None:
+        self._page._dock_view()
 
     def closeEvent(self, event) -> None:            # noqa: N802
-        if self._page is not None and self._page._popout is self:
-            self._page._popout = None
+        page = self._page
+        if not self._allow_close and page is not None and page._popout is self:
+            if page._closing:
+                # Teardown: do not dock back into a closing window.
+                self._allow_close = True
+            else:
+                event.ignore()
+                page._dock_view()
+                return
         super().closeEvent(event)

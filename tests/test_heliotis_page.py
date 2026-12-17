@@ -489,15 +489,18 @@ class DisplayFeatureTests(unittest.TestCase):
                          "No uncommitted changes",
                          "contrast 是显示参数，不算未提交的采集配置")
 
-    def test_popout_window_shows_the_same_frame(self):
+    def test_popout_hosts_the_shared_view(self):
         page = self.frame()
         page._do_popout()
         self.assertIsNotNone(page._popout)
-        self.assertGreaterEqual(len(page._popout.figure.axes), 2)
-        self.assertIsNotNone(page._popout.figure.axes[0].images)
-        # closing it clears the reference
+        self.assertIs(page._view.parent(), page._popout)
+        self.assertIs(page.figure, page._view.figure)
+        self.assertGreaterEqual(len(page.figure.axes), 2)
+        self.assertIsNotNone(page.figure.axes[0].images)
+        # closing it returns the view and clears the reference
         page._popout.close()
         self.assertIsNone(page._popout)
+        self.assertIs(page._view.parent(), page._view_host)
 
     def test_popout_is_closed_with_the_page(self):
         page = self.frame()
@@ -599,8 +602,8 @@ class Stage2LayoutTests(unittest.TestCase):
         # matplotlib normalises 'equal' to the ratio 1.0
         self.assertEqual(float(page.figure.axes[0].get_aspect()), 1.0)
         page._do_popout()
-        self.assertEqual(float(page._popout.figure.axes[0].get_aspect()),
-                         1.0)
+        self.assertIs(page._view.parent(), page._popout)
+        self.assertEqual(float(page.figure.axes[0].get_aspect()), 1.0)
 
     # 3 -----------------------------------------------------------------
     def test_controls_are_scrollable_and_the_window_is_compact(self):
@@ -822,6 +825,364 @@ class Stage2ConnectingUITests(unittest.TestCase):
         self.assertTrue(self.wait(lambda: not page._connected))
         self.assertTrue(self.wait(lambda: page.mode_box.isEnabled()))
         self.assertTrue(page.ip_edit.isEnabled())
+
+
+class TimestampLogTests(unittest.TestCase):
+    """Each new camera log entry gets a [HH:MM:SS] local timestamp once."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make(self):
+        from ui.pages.heliotis_page import HeliotisPage
+        page = HeliotisPage()
+        self.addCleanup(page.cleanup)
+        return page
+
+    def test_new_entries_are_timestamped_once(self):
+        from unittest.mock import patch
+        page = self.make()
+        with patch("ui.pages.heliotis_page.time.strftime",
+                   side_effect=["10:00:00", "10:00:01"]):
+            page._append_log("first")
+            page._append_log("second")
+        self.assertEqual(list(page._logs),
+                         ["[10:00:00] first", "[10:00:01] second"])
+        # Repainting the history must not re-stamp older entries.
+        self.assertEqual(page.log_view.toPlainText().splitlines(),
+                         ["[10:00:00] first", "[10:00:01] second"])
+
+    def test_all_entries_have_a_time_prefix(self):
+        import re
+        page = self.make()
+        page._append_log("no connection")
+        pattern = re.compile(r"^\[\d\d:\d\d:\d\d\] ")
+        for line in page.log_view.toPlainText().splitlines():
+            self.assertRegex(line, pattern)
+
+    def test_worker_messages_are_timestamped_and_still_bounded(self):
+        import re
+        page = self.make()
+        page._do_connect()
+        deadline = __import__("time").monotonic() + 8
+        while __import__("time").monotonic() < deadline and not page._connected:
+            self.app.processEvents()
+            __import__("time").sleep(0.005)
+        lines = page.log_view.toPlainText().splitlines()
+        self.assertTrue(any("Connected in simulated mode." in ln
+                            for ln in lines))
+        for line in lines:
+            self.assertRegex(line, r"^\[\d\d:\d\d:\d\d\] ")
+        for index in range(500):
+            page._append_log(f"line {index}")
+        self.assertLessEqual(len(page._logs), 200)
+        self.assertEqual(len(page.log_view.toPlainText().splitlines()), 200)
+
+
+class SingleActiveDisplayTests(unittest.TestCase):
+    """The one shared image view moves between main window and popout host."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make(self):
+        from ui.pages.heliotis_page import HeliotisPage
+        page = HeliotisPage()
+        self.addCleanup(page.cleanup)
+        return page
+
+    def wait(self, predicate, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.005)
+        return predicate()
+
+    def frame(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_start()
+        self.assertTrue(self.wait(lambda: len(page._packets) > 0))
+        page._do_stop()
+        self.assertTrue(self.wait(lambda: page._last_packet is not None))
+        return page
+
+    def _canvas_count(self, page):
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        total = len(page.findChildren(FigureCanvasQTAgg))
+        if page._popout is not None:
+            total += len(page._popout.findChildren(FigureCanvasQTAgg))
+        return total
+
+    # 1 -----------------------------------------------------------------
+    def test_repeated_popout_and_dock_keep_one_view_and_one_canvas(self):
+        page = self.frame()
+        view = page._view
+        for _ in range(5):
+            page._do_popout()
+            self.assertEqual(self._canvas_count(page), 1)
+            self.assertIs(page._view, view)
+            self.assertIs(page._view.parent(), page._popout)
+            self.assertNotEqual(
+                page._main_view_layout.indexOf(page._view_placeholder), -1,
+                "弹出时主区域应显示占位提示")
+            page._dock_view()
+            self.app.processEvents()
+            self.assertIsNone(page._popout)
+            self.assertIs(page._view, view)
+            self.assertIs(page._view.parent(), page._view_host)
+            self.assertEqual(self._canvas_count(page), 1)
+        self.assertIs(page.figure, view.figure)
+
+    # 2 -----------------------------------------------------------------
+    def test_live_bursts_continue_and_no_worker_calls_during_transfer(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_start()
+        self.assertTrue(self.wait(lambda: len(page._packets) > 0))
+
+        worker = page._worker
+        generation = page._generation
+        calls = {"connect": [], "apply": [], "start": [], "stop": []}
+        page._connect_requested.connect(lambda *a: calls["connect"].append(a))
+        page._apply_requested.connect(lambda *a: calls["apply"].append(a))
+        page._start_requested.connect(lambda: calls["start"].append(1))
+        page._stop_requested.connect(lambda: calls["stop"].append(1))
+
+        for _ in range(3):
+            page._do_popout()
+            old = page._last_packet
+            self.assertTrue(self.wait(
+                lambda: page._last_packet is not None
+                and page._last_packet is not old, timeout=8),
+                "预览在弹出后停止了")
+            page._dock_view()
+            old = page._last_packet
+            self.assertTrue(self.wait(
+                lambda: page._last_packet is not None
+                and page._last_packet is not old, timeout=8),
+                "预览在收回后停止了")
+
+        self.assertEqual(calls, {"connect": [], "apply": [], "start": [],
+                                 "stop": []})
+        self.assertEqual(page._generation, generation)
+        self.assertIs(page._worker, worker)
+        self.assertLessEqual(len(page._packets), 2)
+        self.assertTrue(worker.gui_ready.is_set())
+        page._do_stop()
+
+    # 3 -----------------------------------------------------------------
+    def test_display_state_and_roi_survive_transfer(self):
+        page = self.frame()
+        page.cmap_box.setCurrentIndex(page.cmap_box.findData("magma"))
+        page.range_mode_box.setCurrentIndex(
+            page.range_mode_box.findData("manual"))
+        page.display_min_spin.setValue(-1.0)
+        page.display_max_spin.setValue(1.0)
+        page.contrast_spin.setValue(2.0)
+        page._roi = (1, 5, 2, 6)
+        page._update_roi_label()
+        page._refresh_display()
+        self.app.processEvents()
+
+        ax = page.figure.axes[0]
+        image = ax.images[0]
+        self.assertEqual(image.cmap.name, "magma")
+        self.assertAlmostEqual(image.get_clim()[0], -0.5)
+        self.assertAlmostEqual(image.get_clim()[1], 0.5)
+        self.assertEqual(len(ax.patches), 1)
+        ax.set_xlim(5, 35)
+        ax.set_ylim(10, 40)
+        limits = (tuple(ax.get_xlim()), tuple(ax.get_ylim()))
+
+        page._do_popout()
+        self.assertEqual(page.cmap_box.currentData(), "magma")
+        self.assertEqual(page.range_mode_box.currentData(), "manual")
+        self.assertAlmostEqual(page.contrast_spin.value(), 2.0)
+        self.assertEqual(page._roi, (1, 5, 2, 6))
+        self.assertIs(page.figure.axes[0].images[0], image,
+                      "切换显示位置时不应重新画图")
+        ax = page.figure.axes[0]
+        self.assertEqual((tuple(ax.get_xlim()), tuple(ax.get_ylim())),
+                         limits)
+        self.assertEqual(len(ax.patches), 1)
+        self.assertIn("rows 1–5", page.roi_label.text())
+
+        page._dock_view()
+        self.assertIs(page.figure.axes[0].images[0], image)
+        self.assertEqual(page._roi, (1, 5, 2, 6))
+        page._do_clear_roi()
+        self.assertIsNone(page._roi)
+        self.assertEqual(len(page.figure.axes[0].patches), 0)
+
+    # 4 -----------------------------------------------------------------
+    def test_roi_works_when_popped_out_and_after_docking(self):
+        page = self.frame()
+
+        class _Event:
+            def __init__(self, axes, x, y, button=1):
+                self.inaxes = axes
+                self.xdata = x
+                self.ydata = y
+                self.button = button
+
+        page._do_popout()
+        view = page._view
+        ax = page.figure.axes[0]
+        view._on_press(_Event(ax, 2.0, 3.0))
+        view._on_release(_Event(ax, 8.0, 9.0))
+        self.assertEqual(page._roi, (3, 9, 2, 8))
+        self.assertIn("rows 3–9", page.roi_label.text())
+        self.assertEqual(len(page.figure.axes[0].patches), 1)
+
+        page._dock_view()
+        self.assertEqual(len(page.figure.axes[0].patches), 1)
+        ax = page.figure.axes[0]
+        view._on_press(_Event(ax, 4.0, 4.0))
+        view._on_release(_Event(ax, 10.0, 10.0))
+        self.assertEqual(page._roi, (4, 10, 4, 10))
+        self.assertIn("rows 4–10", page.roi_label.text())
+
+        page._do_clear_roi()
+        self.assertIsNone(page._roi)
+        self.assertEqual(len(page.figure.axes[0].patches), 0)
+
+    # 5 -----------------------------------------------------------------
+    def test_npy_is_unchanged_and_png_export_reflects_active_view(self):
+        import tempfile
+        from unittest.mock import patch
+        import numpy as np
+
+        page = self.frame()
+        packet_array = page._last_packet.image.copy()
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            npy_one = folder / "one.npy"
+            npy_two = folder / "two.npy"
+
+            def save_npy(target):
+                with patch("ui.pages.heliotis_page.QFileDialog.getSaveFileName",
+                           return_value=(str(target), "")):
+                    page._do_save_npy()
+
+            save_npy(npy_one)
+            page.cmap_box.setCurrentIndex(page.cmap_box.findData("magma"))
+            page.range_mode_box.setCurrentIndex(
+                page.range_mode_box.findData("manual"))
+            page.display_min_spin.setValue(-1.0)
+            page.display_max_spin.setValue(1.0)
+            page.contrast_spin.setValue(2.0)
+            page._do_popout()
+            save_npy(npy_two)
+
+            self.assertTrue(np.array_equal(np.load(npy_one),
+                                           np.load(npy_two)),
+                            "显示操作/转移改变了 NPY 数据")
+            self.assertTrue(np.array_equal(packet_array,
+                                           np.load(npy_two)))
+
+            png_one = folder / "one.png"
+            png_two = folder / "two.png"
+            with patch("ui.pages.heliotis_page.QFileDialog.getSaveFileName",
+                       return_value=(str(png_one), "")):
+                page._do_save_png()
+            page.cmap_box.setCurrentIndex(page.cmap_box.findData("gray"))
+            self.app.processEvents()
+            with patch("ui.pages.heliotis_page.QFileDialog.getSaveFileName",
+                       return_value=(str(png_two), "")):
+                page._do_save_png()
+            self.assertTrue(png_one.exists() and png_one.stat().st_size > 0)
+            self.assertTrue(png_two.exists() and png_two.stat().st_size > 0)
+            self.assertNotEqual(png_one.read_bytes(), png_two.read_bytes(),
+                                "PNG 没有反映当前配色")
+            page._dock_view()
+
+    # 6 -----------------------------------------------------------------
+    def test_transfer_before_first_frame_stays_usable(self):
+        page = self.make()
+        self.assertIsNone(page._last_packet)
+        page._do_popout()
+        self.assertIsNotNone(page._popout)
+        self.assertIs(page._view.parent(), page._popout)
+        self.assertEqual(len(page.figure.axes[0].images), 0)
+        page._dock_view()
+        self.assertIsNone(page._popout)
+        self.assertIs(page._view.parent(), page._view_host)
+        self.assertEqual(len(page.figure.axes[0].images), 0)
+
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_popout()
+        self.assertEqual(len(page.figure.axes[0].images), 0)
+        page._dock_view()
+
+    # 7 -----------------------------------------------------------------
+    def test_disconnect_while_popped_out_clears_and_does_not_resurrect(self):
+        page = self.frame()
+        page._do_popout()
+        page._do_disconnect()
+        self.assertTrue(self.wait(lambda: not page._connected))
+        self.assertIsNone(page._last_packet)
+        self.assertEqual(len(page.figure.axes[0].images), 0)
+
+        page.cmap_box.setCurrentIndex(page.cmap_box.findData("magma"))
+        self.app.processEvents()
+        self.assertEqual(len(page.figure.axes[0].images), 0,
+                         "断开后改配色又画出了旧帧")
+
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        self.assertIsNone(page._last_packet)
+        self.assertEqual(len(page.figure.axes[0].images), 0,
+                         "重连后不应显示旧连接的帧")
+
+    # 8 -----------------------------------------------------------------
+    def test_popout_close_alone_does_not_stop_the_camera(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        page._do_start()
+        self.assertTrue(self.wait(lambda: len(page._packets) > 0))
+        page._do_popout()
+        popout = page._popout
+        popout.close()
+        self.app.processEvents()
+        self.assertIsNone(page._popout)
+        self.assertIsNotNone(page._worker)
+        self.assertTrue(page._connected)
+        self.assertTrue(page._previewing)
+        self.assertIs(page._view.parent(), page._view_host)
+        old = page._last_packet
+        self.assertTrue(self.wait(
+            lambda: page._last_packet is not None
+            and page._last_packet is not old, timeout=8))
+        page._do_stop()
+
+    # 9 -----------------------------------------------------------------
+    def test_closing_main_window_closes_popout_and_workers(self):
+        from PySide6.QtGui import QCloseEvent
+        page = self.frame()
+        page._do_popout()
+        popout = page._popout
+        self.assertIsNotNone(popout)
+
+        event = QCloseEvent()
+        page.closeEvent(event)
+        self.assertFalse(event.isAccepted())
+        self.assertTrue(page._closing)
+        self.assertIsNone(page._popout)
+        self.assertIs(page._view.parent(), page)
+        self.assertTrue(self.wait(lambda: page._worker is None, timeout=8))
+        self.assertFalse(popout.isVisible())
 
 
 if __name__ == "__main__":
