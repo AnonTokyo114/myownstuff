@@ -119,8 +119,9 @@ class IqPreparationTests(unittest.TestCase):
     def test_firmware_rule(self):
         cases = {
             None: 0, "": 0, "1.9.2": 2, "1.9.1": 2, "1.9": 2,
-            "1.9.2.1": 2, "1.9.3": 0, "2.0.0": 0, "v1.9.2": 2,
-            "abc": 0,
+            # 1.9.2.1 is NEWER than 1.9.2: the full version is compared.
+            "1.9.2.1": 0, "1.9.2.0": 2, "1.9.3": 0, "2.0.0": 0,
+            "v1.9.2": 2, "abc": 0,
         }
         for version, expected in cases.items():
             with self.subTest(version=version):
@@ -221,6 +222,9 @@ class LockInStrategyTests(unittest.TestCase):
         self.assertEqual(readback["firmware_version"], "1.9.2")
         self.assertEqual(readback["leading_frames_discarded"], 2)
         self.node.DeviceFirmwareVersion.value = "2.0.0"
+        readback = self.strategy.configure(LockInConfig(burst_frames=6))
+        self.assertEqual(readback["leading_frames_discarded"], 0)
+        self.node.DeviceFirmwareVersion.value = "1.9.2.1"
         readback = self.strategy.configure(LockInConfig(burst_frames=6))
         self.assertEqual(readback["leading_frames_discarded"], 0)
 
@@ -415,6 +419,68 @@ class LockInSessionTests(unittest.TestCase):
                       session.last_error)
         self.assertIsInstance(session.config, LockInConfig)
 
+    def test_stop_failure_is_reported_and_blocks_acquisition(self):
+        session = self._session()
+        session.connect(self._config())
+        camera = session._camera
+        camera.fail_stop = "stop failed after fetch"
+        with self.assertRaises(CameraError) as ctx:
+            session.acquire_once()
+        message = str(ctx.exception)
+        self.assertIn("stop failed after fetch", message)
+        self.assertIn("stop", message.lower())
+        self.assertEqual(session.state, SessionState.ERROR)
+        self.assertIsNotNone(session.last_error)
+        self.assertTrue(camera.is_acquiring(),
+                        "the fake camera is still acquiring after the "
+                        "failed stop")
+
+        starts = camera.start_count
+        with self.assertRaises(CameraStateError):
+            session.acquire_once()
+        self.assertEqual(camera.start_count, starts,
+                         "must not start another burst while cleanup is "
+                         "pending")
+
+        camera.fail_stop = "still cannot stop"
+        with self.assertRaises(RuntimeError):
+            session.stop()
+        self.assertEqual(session.state, SessionState.ERROR)
+        self.assertIn("still cannot stop", session.last_error)
+        with self.assertRaises(CameraStateError):
+            session.acquire_once()
+
+        session.stop()
+        self.assertEqual(session.state, SessionState.IDLE)
+        self.assertIsNone(session.last_error)
+        packet = session.acquire_once()
+        self.assertEqual(packet.burst_id, 1)
+
+    def test_fetch_failure_with_stop_failure_is_reported_and_blocked(self):
+        session = self._session()
+        session.connect(self._config())
+        camera = session._camera
+        camera.fail_next_fetch = "simulated read timeout"
+        camera.fail_stop = "stop failed after fetch error"
+        with self.assertRaises(CameraError) as ctx:
+            session.acquire_once()
+        message = str(ctx.exception)
+        self.assertIn("simulated read timeout", message)
+        self.assertIn("stop failed after fetch error", message)
+        self.assertEqual(session.state, SessionState.ERROR)
+        with self.assertRaises(CameraStateError):
+            session.acquire_once()
+
+    def test_four_component_firmware_keeps_every_frame(self):
+        session = self._session()
+        config = self._config(burst_frames=6)
+        session.connect(config)
+        session._camera.node_map.DeviceFirmwareVersion.value = "1.9.2.1"
+        session.configure(config)
+        packet = session.acquire_once()
+        self.assertEqual(packet.leading_frames_discarded, 0)
+        self.assertEqual(packet.shape[0], 6)
+
     def test_close_and_reconnect_cycles(self):
         session = self._session()
         for cycle in range(3):
@@ -504,6 +570,32 @@ class LockInDiagnosticToolTests(unittest.TestCase):
         self.assertEqual(packet["logical_frames"], 20)
         self.assertIn("Height", info["nodes"])
         self.assertEqual(info["nodes"]["DeviceOperationMode"], "LockInCam")
+
+    def test_cleanup_failure_fails_the_diagnostic(self):
+        CHECK = _load_check_tool()
+
+        class _LeakySession(SimulatedSession):
+            def __init__(self, connect_retries=1):
+                super().__init__(height=16, width=20)
+
+            @property
+            def _camera(self):
+                return self.camera
+
+            def close(self):
+                # CameraSession.close() records stop/destroy/reset failures
+                # in last_error instead of raising.
+                self._session._last_error = (
+                    "destroy() failed: simulated handle leak")
+
+        from unittest.mock import patch
+        with patch("core.heliotis.CameraSession", _LeakySession):
+            info = CHECK.minimal_lockin_acquisition("192.168.2.78", cycles=2)
+        self.assertFalse(info["ok"])
+        self.assertEqual(info["cycles_completed"], 0)
+        self.assertIn("destroy() failed", info["error"])
+        self.assertEqual(info["cleanup_error"],
+                         "destroy() failed: simulated handle leak")
 
     def test_lockin_failure_is_a_blocker_when_requested(self):
         CHECK = _load_check_tool()

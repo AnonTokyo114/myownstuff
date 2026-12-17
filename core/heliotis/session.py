@@ -23,6 +23,7 @@ from core.heliotis.models import (
     AcquisitionPacket,
     CameraError,
     CameraStateError,
+    CameraStopError,
     IntensityConfig,
     LockInConfig,
     LockInPacket,
@@ -147,6 +148,9 @@ class CameraSession:
         self._burst_id = 0
         self._last_error: str | None = None
         self._running = False
+        #: A lock-in burst could not be stopped; the camera may still be
+        #: acquiring. Further acquisition is blocked until stop() succeeds.
+        self._acquisition_stop_failed = False
 
     # ---- state -------------------------------------------------------
     @property
@@ -240,6 +244,7 @@ class CameraSession:
         config = config or IntensityConfig()
         self._state = SessionState.CONNECTING
         self._last_error = None
+        self._acquisition_stop_failed = False
         for attempt in range(1, self._connect_retries + 1):
             try:
                 self._open(config)
@@ -426,6 +431,11 @@ class CameraSession:
     def acquire_once(self) -> AcquisitionPacket | LockInPacket:
         """One burst. The caller stops by not calling it again."""
         self._require((SessionState.IDLE,))
+        if self._acquisition_stop_failed:
+            raise CameraStateError(
+                "A previous lock-in burst could not be stopped; the camera "
+                "may still be acquiring. Call stop() (or close() and "
+                "reconnect) before acquiring again.")
         if self._camera is None or self._strategy is None:
             raise CameraStateError("Not connected.")
         if self._config is None:
@@ -438,7 +448,11 @@ class CameraSession:
             else:
                 packet = self._acquire_intensity(started)
         except Exception as exc:                         # noqa: BLE001
-            self._state = SessionState.IDLE
+            if isinstance(exc, CameraStopError):
+                self._acquisition_stop_failed = True
+                self._state = SessionState.ERROR
+            else:
+                self._state = SessionState.IDLE
             self._last_error = str(exc)
             raise
         self._state = SessionState.IDLE
@@ -517,6 +531,21 @@ class CameraSession:
         # 之前无条件设 STOPPING，把"配置写了一半"这条信息抹掉了。
         if self._state is SessionState.ERROR:
             if self._camera is not None:
+                if self._acquisition_stop_failed:
+                    # Recovery from a burst whose stop failed: only a
+                    # successful stop clears the block.
+                    try:
+                        self._camera.stop()
+                    except Exception as exc:         # noqa: BLE001
+                        self._last_error = (
+                            f"stop() failed while clearing a burst whose stop "
+                            f"already failed: {exc}. The camera may still be "
+                            f"acquiring; close() and reconnect.")
+                        raise
+                    self._acquisition_stop_failed = False
+                    self._last_error = None
+                    self._state = SessionState.IDLE
+                    return
                 try:
                     self._camera.stop()
                 except Exception:                    # noqa: BLE001
@@ -553,6 +582,7 @@ class CameraSession:
             self._state = SessionState.DISCONNECTED
             self._config = None
             self._strategy = None
+            self._acquisition_stop_failed = False
 
     def _cleanup_handles(self) -> None:
         camera, self._camera = self._camera, None

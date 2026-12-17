@@ -215,12 +215,15 @@ Hardware/Simulated 和 acquisition mode 是分开的：`CameraSession.connect()`
   `raw % 32768 // 4`）。**这是旧驱动的假设，还没有在真机 lock-in 配置下确认**；
   intensity 的静态 fixture 不能证明它。
 - 前导帧丢弃：`DeviceFirmwareVersion <= 1.9.2` → 2 帧，否则 0；版本缺失/解析失败 → 0
-  （旧驱动行为）。记录在 packet 的 `leading_frames_discarded` 和 readback。
+  （旧驱动行为）。**比较完整版本**（例如 `1.9.2.1` 比 `1.9.2` 新，不丢帧），记录在 packet 的 `leading_frames_discarded` 和 readback。
 - 丢弃后 `crop_pixels` 行对 I、Q **各裁一次**（同一几何）。结果是有自己的数据的
   float64 `(2, 帧, Height−2*crop, Width)`；所有剩下的帧都保留，不只最后一帧。
 - 采集包 `LockInPacket`：`shape=(frames, rows, cols)`、`iq=(2, frames, rows, cols)`、
   `i_stack`/`q_stack`、`readback`、`session_revision`、`burst_id`、`notes`。
   未做 offset/相位/符号/增益校准，单位 a.u.。
+- **stop 失败**：burst 已经取到但 `camera.stop()` 失败时抛 `CameraStopError`；会话进入
+  `error`、记录 `last_error`，并**阻止继续采集**，直到一次成功的 `stop()`（或 `close()`
+  后重连）。取帧本身失败且 stop 也失败时，错误里同时包含两者；不会再报成成功/idle。
 
 ### 诊断（第一次真机检查用）
 
@@ -230,7 +233,9 @@ py tools\heliotis_check.py --lockin --lockin-cycles 3 --json heliotis-lockin.jso
 
 报告应用的配置、节点 readback（包括 `LockInActualReferenceFrequency`、`FrameRate`、
 固件、`AcquisitionBurstFrameCount`）、raw 平面数、逻辑帧数、I/Q 形状与 ranges，
-并支持重复 connect/acquire/close。尚未在实验室运行；使用默认 `LockInConfig`
+并支持重复 connect/acquire/close。`session.close()` 把 stop/destroy/producer reset 的失败
+记在 `last_error`（不抛异常），诊断会检查它；句柄释放失败不会判为 ok。
+尚未在实验室运行；使用默认 `LockInConfig`
 （10000 Hz、20 帧、crop 5 行）。第一次硬件结果要单独记录，不能把软件/模拟器的成功
 当作硬件通过。
 

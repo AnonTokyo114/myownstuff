@@ -362,10 +362,20 @@ def minimal_acquisition(ip_address: str) -> dict:
         info["error"] = f"{type(exc).__name__}: {exc}"
         traceback.print_exc()
     finally:
+        previous_error = session.last_error
         try:
             session.close()
-        except Exception:                            # noqa: BLE001
-            pass
+        except Exception as exc:                     # noqa: BLE001
+            info["ok"] = False
+            info["error"] = info["error"] or f"close failed: {exc}"
+            _miss("close", f"{type(exc).__name__}: {exc}")
+        else:
+            close_error = session.last_error
+            if close_error and close_error != previous_error:
+                info["ok"] = False
+                info["error"] = (info["error"]
+                                 or f"close failed: {close_error}")
+                _miss("close", close_error)
     return info
 
 
@@ -387,11 +397,12 @@ def minimal_lockin_acquisition(ip_address: str, cycles: int = 1) -> dict:
         "readback": None,
         "packet": None,
         "nodes": {},
+        "cleanup_error": None,
     }
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     try:
         from dataclasses import asdict
-        from core.heliotis import CameraSession, LockInConfig
+        from core.heliotis import CameraError, CameraSession, LockInConfig
     except Exception as exc:                         # noqa: BLE001
         _miss("backend", f"{type(exc).__name__}: {exc}")
         info["error"] = f"{type(exc).__name__}: {exc}"
@@ -458,8 +469,15 @@ def minimal_lockin_acquisition(ip_address: str, cycles: int = 1) -> dict:
                         _ok(name, value)
                     except Exception:                # noqa: BLE001
                         _miss(name, "not readable")
-            info["cycles_completed"] = cycle + 1
             session.close()
+            # session.close() records stop/destroy/producer-reset failures
+            # in last_error instead of raising; do not report a failed handle
+            # release as a successful cycle.
+            close_error = session.last_error
+            if close_error:
+                info["cleanup_error"] = close_error
+                raise CameraError(f"Session cleanup failed: {close_error}")
+            info["cycles_completed"] = cycle + 1
             _ok(f"close cycle {cycle + 1}", session.status()["state"])
         info["ok"] = True
     except Exception as exc:                         # noqa: BLE001

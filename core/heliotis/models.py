@@ -42,6 +42,14 @@ class CameraStateError(CameraError):
     """Operation not allowed in the current state."""
 
 
+class CameraStopError(CameraError):
+    """A burst was fetched but stopping acquisition failed.
+
+    The camera may still be acquiring; the session blocks further acquisition
+    until a successful stop() (or close/reconnect).
+    """
+
+
 # ----------------------------------------------------------------------
 @dataclass(frozen=True)
 class IntensityConfig:

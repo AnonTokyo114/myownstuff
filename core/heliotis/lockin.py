@@ -25,6 +25,7 @@ import numpy as np
 from core.heliotis.models import (
     CROP_PIXELS,
     CameraError,
+    CameraStopError,
     LockInConfig,
     decode_rawiq_blocks,
 )
@@ -38,6 +39,8 @@ def leading_frames_for_firmware(version) -> int:
     """Leading frames to discard for this firmware version.
 
     Legacy rule: ``firmware <= 1.9.2`` → 2 masked leading frames, newer → 0.
+    The **complete** version is compared: ``1.9.2.1`` is newer than 1.9.2 and
+    must not discard frames (truncating to three components got this wrong).
     An absent/unparseable version falls back to 0, as the legacy driver did.
     """
     if version is None:
@@ -45,12 +48,26 @@ def leading_frames_for_firmware(version) -> int:
     text = str(version).strip()
     if not text:
         return 0
-    parts = [int(part) for part in re.findall(r"\d+", text)[:3]]
+    try:
+        from packaging.version import parse as parse_version
+    except Exception:                                # noqa: BLE001
+        parse_version = None
+    if parse_version is not None:
+        try:
+            limit = parse_version("%d.%d.%d" % _FIRMWARE_WITH_EMPTY_LEADING)
+            return 2 if parse_version(text) <= limit else 0
+        except Exception:                            # noqa: BLE001
+            return 0
+    # Fallback without ``packaging``: compare every numeric component,
+    # padding only the shorter tuple (so 1.9.2.1 > 1.9.2 is preserved).
+    parts = [int(part) for part in re.findall(r"\d+", text)]
     if not parts:
         return 0
-    while len(parts) < 3:
-        parts.append(0)
-    return 2 if tuple(parts) <= _FIRMWARE_WITH_EMPTY_LEADING else 0
+    limit = _FIRMWARE_WITH_EMPTY_LEADING
+    length = max(len(parts), len(limit))
+    padded = tuple(parts + [0] * (length - len(parts)))
+    padded_limit = tuple(list(limit) + [0] * (length - len(limit)))
+    return 2 if padded <= padded_limit else 0
 
 
 def prepare_iq(blocks, *, leading_frames: int = 0,
@@ -225,6 +242,7 @@ class LockInStrategy:
         """
         node = self._node
         camera.start()
+        primary_error: BaseException | None = None
         try:
             node.TriggerSelector.value = "FrameStart"
             try:
@@ -252,8 +270,22 @@ class LockInStrategy:
                 leading_frames_discarded=self.leading_frames_discarded,
                 readback=dict(self.readback),
             )
+        except Exception as exc:                     # noqa: BLE001
+            primary_error = exc
+            raise
         finally:
             try:
                 camera.stop()
-            except Exception:                        # noqa: BLE001
-                pass
+            except Exception as stop_exc:            # noqa: BLE001
+                if primary_error is None:
+                    raise CameraStopError(
+                        f"Fetched a lock-in burst but camera.stop() failed: "
+                        f"{stop_exc}. The camera may still be acquiring; call "
+                        f"stop() or close() and reconnect before acquiring "
+                        f"again.") from stop_exc
+                raise CameraStopError(
+                    f"Lock-in acquisition failed ({primary_error}); "
+                    f"camera.stop() also failed after the burst: {stop_exc}. "
+                    f"The camera may still be acquiring; call stop() or "
+                    f"close() and reconnect before acquiring again."
+                ) from primary_error

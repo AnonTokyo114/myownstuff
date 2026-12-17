@@ -29,6 +29,7 @@ from core.heliotis.models import (
     LockInPacket,
     TimingPlan,
     CameraError,
+    CameraStopError,
 )
 from core.heliotis.session import CameraSession
 from core.heliotis.sim import SimulatedSession
@@ -41,6 +42,7 @@ __all__ = [
     "LockInStrategy",
     "TimingPlan",
     "CameraError",
+    "CameraStopError",
     "CameraSession",
     "SimulatedSession",
 ]
