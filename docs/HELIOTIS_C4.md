@@ -145,7 +145,7 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 - **预览队列有界**（2 个 packet），日志 200 行。
 - **关窗**：请求 worker 关闭 → **等它确认** → 再关窗。不是直接 quit()。30 秒超时**只提示仍在等待**，不会停线程（强停会跳过 session.close() 并泄漏句柄）；真正收到清理确认后才关窗。
 - 进入 Closing 后 **Connect/Disconnect/Start/Stop/Apply 及配置控件全部禁用**，新的连接请求被拒绝；关闭确认按 generation 严格匹配。
-- 连接进行中 **Mode 和 Camera 地址也会锁定**，连接结果回来之后才解锁，避免界面与实际连接不一致。
+- 连接进行中 **Connection、Acquisition 和 Camera 地址也会锁定**，连接结果回来之后才解锁，避免界面与实际连接不一致。
 
 ### 实验室验证结果（2026-12-15）
 
@@ -172,11 +172,11 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 
 ### 还没做的
 
-- **Stage 3 lock-in 的 UI**（振幅/相位、I/Q 显示、burst 保存）和**真机 I/Q 采集验证**
-- **offset 校准**、时间曲线
+- **lock-in GUI 与 offset 的真机验收**（功能已实现，见 Stage 3；只有模拟器/离线验证）
 - **相机接入 Experiment**
-- **相位/增益校准** —— 捕获是静态的、无源 ID，I/Q 的绝对物理标签没确认
-- 上面列出的**那次硬件会话未明确确认的 GUI 项**（ROI、手动范围/对比度、paired NPY）
+- **绝对相位 / 符号 / 增益 / 光功率标定** —— I/Q 标签沿用旧解析器的约定
+- 上面列出的**那次硬件会话未明确确认的 intensity GUI 项**（ROI、手动范围/对比度、paired NPY）
+- 长时间 intensity/lock-in 预览、量化内存/FPS、其他参考频率与 burst 长度的真机验证
 
 ## Stage 3：lock-in（Milestone 1 + 2）
 
