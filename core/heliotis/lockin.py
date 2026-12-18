@@ -28,6 +28,7 @@ from core.heliotis.models import (
     CameraStopError,
     LockInConfig,
     LockInOffsetMap,
+    LockInPacket,
     decode_rawiq_blocks,
 )
 
@@ -197,6 +198,32 @@ def offset_map_differences(offset_map: LockInOffsetMap, config,
         if acquired is not None and current is not None:
             compare(f"led_{key}", acquired, current, tolerance=1.0)
     return differences
+
+
+def offset_map_packet_differences(offset_map: LockInOffsetMap, packet,
+                                  *, camera_identity=None) -> dict:
+    """Compatibility of an offset map with a **specific acquisition packet**.
+
+    Evaluating against the session's current config is not enough: after an
+    applied setting change an older packet can still be cached/displayed while
+    the session map matches the new settings. This checks the packet's own
+    config/readback/geometry/identity so a new map can never be applied to
+    old data.
+    """
+    if not isinstance(packet, LockInPacket):
+        return {"mode": ("lockin", getattr(packet, "mode", None))}
+    config = packet.config
+    if not isinstance(config, LockInConfig):
+        return {"config": ("lockin", type(config).__name__)}
+    crop = int(config.crop_pixels)
+    rows, cols = int(packet.shape[1]), int(packet.shape[2])
+    raw_shape = (rows + 2 * crop if crop else rows, cols)
+    return offset_map_differences(
+        offset_map, config,
+        camera_identity=camera_identity,
+        raw_shape=raw_shape,
+        cropped_shape=(rows, cols),
+        readback=packet.readback)
 
 
 def select_lockin_frame(iq, channel: str, frame_index: int = -1) -> np.ndarray:

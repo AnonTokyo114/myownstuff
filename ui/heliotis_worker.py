@@ -259,6 +259,7 @@ class HeliotisWorker(QObject):
             return
         from core.heliotis.lockin import OffsetAccumulator
 
+        token = object()
         self._offset = {
             "generation": int(generation),
             "attempts": int(attempts),
@@ -267,6 +268,10 @@ class HeliotisWorker(QObject):
             "attempted": 0,
             "errors": [],
             "saved_modulation_mode": info.get("saved_modulation_mode"),
+            #: Identity of this calibration. Cancel/retry within the same
+            #: connection must not let a delayed callback from the old
+            #: calibration start sampling for the new one.
+            "token": token,
         }
         self.message.emit(
             f"Offset acquisition started ({attempts} attempts); internal "
@@ -275,7 +280,9 @@ class HeliotisWorker(QObject):
             int(generation), 0, int(attempts),
             f"Internal modulation Off; settling {OFFSET_SETTLE_MS} ms")
         self.status_changed.emit(self._generation, self._session.status())
-        QTimer.singleShot(OFFSET_SETTLE_MS, self._offset_capture_step)
+        QTimer.singleShot(
+            OFFSET_SETTLE_MS,
+            lambda token=token: self._offset_capture_step(token))
 
     @Slot(int, bool)
     def set_offset_correction_enabled(self, generation: int,
@@ -293,10 +300,11 @@ class HeliotisWorker(QObject):
             self.message.emit(f"Offset correction not changed: {exc}")
         self.status_changed.emit(self._generation, self._session.status())
 
-    def _offset_capture_step(self) -> None:
+    def _offset_capture_step(self, token) -> None:
         """Acquire exactly one calibration burst, then re-arm."""
         state = self._offset
-        if state is None or self._session is None or self._closing:
+        if (state is None or state.get("token") is not token
+                or self._session is None or self._closing):
             return
         session = self._session
         accumulator = state["accumulator"]
@@ -321,7 +329,8 @@ class HeliotisWorker(QObject):
             if state["attempted"] >= state["attempts"]:
                 self._finish_offset()
             else:
-                QTimer.singleShot(0, self._offset_capture_step)
+                QTimer.singleShot(
+                    0, lambda token=token: self._offset_capture_step(token))
             return
         try:
             accumulator.add_sample(sample.i_frame, sample.q_frame)
@@ -338,7 +347,8 @@ class HeliotisWorker(QObject):
         if state["attempted"] >= state["attempts"]:
             self._finish_offset()
         else:
-            QTimer.singleShot(0, self._offset_capture_step)
+            QTimer.singleShot(
+                0, lambda token=token: self._offset_capture_step(token))
 
     def _finish_offset(self) -> None:
         state, self._offset = self._offset, None

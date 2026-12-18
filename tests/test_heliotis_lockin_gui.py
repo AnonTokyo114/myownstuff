@@ -219,7 +219,16 @@ class LockInGuiTests(unittest.TestCase):
         packet = self.synthetic_packet()
         raw_before = packet.iq.copy()
         page._on_packet(0, packet)
-        page._offset_map = self.offset_map()
+        from dataclasses import asdict
+        page._offset_map = LockInOffsetMap(
+            map_id="testmap",
+            offset_i=np.full((4, 5), 1.0),
+            offset_q=np.full((4, 5), 2.0),
+            created_at_s=1.0, attempted_captures=10,
+            successful_captures=10,
+            selected_frame_policy="last_retained_frame_per_capture",
+            camera_identity=None, applied_config=asdict(packet.config),
+            readback=dict(packet.readback), raw_shape=None)
         page._offset_status = {"effective": True, "enabled": True,
                                "compatible": True, "map_present": True,
                                "map": page._offset_map.metadata()}
@@ -284,6 +293,69 @@ class LockInGuiTests(unittest.TestCase):
         self.assertIs(page._view.parent(), page._view_host)
         self.assertIn("rows 0–1", page.roi_label.text())
 
+    def test_applied_setting_change_clears_cached_burst(self):
+        page = self.connect(self.make(), "lockin")
+        page._do_start()
+        self.assertTrue(self.wait(lambda: page._last_packet is not None))
+        page._do_stop()
+        self.assertTrue(self.wait(lambda: page._last_packet is not None))
+        page.lockin_freq_spin.setValue(12000)
+        page._do_apply()
+        self.assertTrue(self.wait(
+            lambda: page._applied is not None
+            and page._applied.ref_frequency_hz == 12000))
+        # The old 10000 Hz burst must not stay visible/exportable as if it
+        # belonged to the new settings.
+        self.assertIsNone(page._last_packet)
+        self.assertEqual(len(page.figure.axes[0].images), 0)
+        self.assertIn("cached burst cleared", page.log_view.toPlainText())
+
+    def test_packet_level_compatibility_blocks_correction_and_export(self):
+        import json as json_module
+        from dataclasses import asdict
+        page = self.make()
+        page._acq_mode = "lockin"
+        old_config = LockInConfig(ref_frequency_hz=10000,
+                                  burst_frames=4, crop_pixels=0)
+        iq = np.zeros((2, 4, 4, 5), dtype=np.float64)
+        iq[0] = 5.0
+        iq[1] = 7.0
+        packet = LockInPacket(
+            mode="lockin", config=old_config, session_revision=1,
+            burst_id=9, shape=(4, 4, 5), iq=iq, host_time_s=1.0,
+            readback={})
+        map_config = LockInConfig(ref_frequency_hz=12000,
+                                  burst_frames=4, crop_pixels=0)
+        page._offset_map = LockInOffsetMap(
+            map_id="newmap",
+            offset_i=np.ones((4, 5), dtype=np.float64),
+            offset_q=np.ones((4, 5), dtype=np.float64),
+            created_at_s=1.0, attempted_captures=10,
+            successful_captures=10,
+            selected_frame_policy="last_retained_frame_per_capture",
+            camera_identity=None, applied_config=asdict(map_config),
+            readback={}, raw_shape=None)
+        page._offset_status = {
+            "map_present": True, "compatible": True, "enabled": True,
+            "effective": True, "differences": {},
+            "map": page._offset_map.metadata()}
+        page._on_packet(0, packet)
+        self.assertIn("I raw", page.figure.axes[0].get_title())
+        self.assertIn("incompatible", page.figure.axes[0].get_title())
+        np.testing.assert_array_equal(page._last_display_image, iq[0, -1])
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "old.npz"
+            with patch("ui.pages.heliotis_page.QFileDialog.getSaveFileName",
+                       return_value=(str(target), "")):
+                page._do_save_npy()
+            with np.load(target, allow_pickle=False) as data:
+                self.assertNotIn("i_corrected", data.files)
+                metadata = json_module.loads(str(data["metadata_json"]))
+            self.assertFalse(metadata["correction"]["effective"])
+            self.assertIn("ref_frequency_hz",
+                          metadata["correction"]["differences"])
+            self.assertEqual(metadata["offset_map"]["map_id"], "newmap")
+
     # ---- mode switching ----------------------------------------------
     def test_mode_switch_while_connected_releases_and_reconnects(self):
         page = self.connect(self.make(), "intensity")
@@ -315,6 +387,45 @@ class LockInGuiTests(unittest.TestCase):
             f"switch back failed: {page.status_label.text()}")
         self.assertIsInstance(page._applied, IntensityConfig)
         self.assertFalse(page._previewing)
+
+    def test_invalid_external_pin_cannot_desync_mode_switch(self):
+        page = self.connect(self.make(), "lockin")
+        page.lockin_ref_source_box.setCurrentIndex(
+            page.lockin_ref_source_box.findData("External"))
+        self.app.processEvents()
+        self.assertIn("Invalid configuration", page.lockin_pending_label.text())
+        self.assertEqual(page._connected_mode, "lockin")
+        self.assertTrue(page._connected)
+
+        page.acq_mode_box.setCurrentIndex(
+            page.acq_mode_box.findData("intensity"))
+        self.assertTrue(self.wait(
+            lambda: page._connected_mode == "intensity"
+            and not page._switching, timeout=12))
+        self.assertEqual(page._acq_mode, "intensity")
+
+        page.acq_mode_box.setCurrentIndex(
+            page.acq_mode_box.findData("lockin"))
+        for _ in range(3):
+            self.app.processEvents()
+        # The invalid target profile must not change the selector or the
+        # connected session; the selector returns to the actual mode.
+        self.assertEqual(page.acq_mode_box.currentData(), "intensity")
+        self.assertEqual(page._acq_mode, "intensity")
+        self.assertEqual(page._connected_mode, "intensity")
+        self.assertFalse(page._switching)
+        self.assertEqual(page._worker._session.mode, "intensity")
+        self.assertTrue(page.start_btn.isEnabled())
+        self.assertIn("Cannot switch acquisition mode",
+                      page.status_label.text())
+
+        page.lockin_ref_signal_edit.setText("FI2")
+        page.acq_mode_box.setCurrentIndex(
+            page.acq_mode_box.findData("lockin"))
+        self.assertTrue(self.wait(
+            lambda: page._connected_mode == "lockin"
+            and not page._switching, timeout=12))
+        self.assertEqual(page._worker._session.mode, "lockin")
 
     # ---- offset GUI flow ---------------------------------------------
     def test_acquire_offset_and_toggle_correction_in_gui(self):
@@ -355,6 +466,41 @@ class LockInGuiTests(unittest.TestCase):
         self.assertTrue(self.wait(
             lambda: "I raw" in page.figure.axes[0].get_title(), timeout=8))
         page._do_stop()
+
+    def test_cancel_then_immediate_restart_waits_full_settle(self):
+        page = self.connect(self.make(), "lockin")
+        nested = page._worker._session
+        original = nested.acquire_offset_sample
+        calls = []
+
+        def wrapped():
+            calls.append(time.monotonic())
+            return original()
+
+        nested.acquire_offset_sample = wrapped
+        try:
+            page._do_acquire_offset()
+            start = time.monotonic()
+            while time.monotonic() - start < 0.2:
+                self.app.processEvents()
+                time.sleep(0.005)
+            page._do_stop()
+            self.assertTrue(self.wait(lambda: not page._offset_acquiring,
+                                      timeout=6))
+            self.assertEqual(calls, [],
+                             "cancelled calibration must not sample")
+
+            restart = time.monotonic()
+            page._do_acquire_offset()
+            self.assertTrue(self.wait(lambda: not page._offset_acquiring,
+                                      timeout=30))
+        finally:
+            nested.acquire_offset_sample = original
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertGreaterEqual(
+            calls[0] - restart, 0.45,
+            "a delayed timer from the cancelled calibration started the new "
+            "calibration before its 0.5 s settle")
 
     def test_offset_zero_success_reports_failure_and_keeps_no_map(self):
         page = self.connect(self.make(), "lockin")

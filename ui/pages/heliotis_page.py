@@ -58,6 +58,7 @@ from core.heliotis.lockin import (
     apply_offset_correction,
     corrected_channel_frame,
     derive_amplitude_phase,
+    offset_map_packet_differences,
     select_lockin_frame,
 )
 from core.heliotis.models import (
@@ -132,6 +133,7 @@ class HeliotisPage(QWidget):
         self._camera_identity = None
         self._readback = None
         self._last_display_image = None
+        self._status_revision = None
         self._packets: deque = deque(maxlen=PREVIEW_QUEUE_LIMIT)
         self._logs: deque[str] = deque(maxlen=LOG_LIMIT)
         self._last_packet = None
@@ -731,8 +733,14 @@ class HeliotisPage(QWidget):
         index = int(self.lockin_frame_spin.value())
         if index < 0 or index >= frames:
             index = frames - 1
-        offset_map = (self._offset_map
-                      if self._offset_effective() else None)
+        active, differences = self._offset_for_packet(packet)
+        map_enabled = (
+            isinstance(self._offset_status, dict)
+            and bool(self._offset_status.get("enabled")))
+        mismatch = (
+            self._offset_map is not None and map_enabled
+            and bool(differences))
+        offset_map = self._offset_map if active else None
         corrected = offset_map is not None
         if channel in ("I", "Q"):
             if corrected:
@@ -742,6 +750,8 @@ class HeliotisPage(QWidget):
             else:
                 image = select_lockin_frame(packet.iq, channel, index)
                 desc = f"{channel} raw"
+                if mismatch:
+                    desc += " (offset map incompatible with this burst)"
             desc += " a.u. (uncalibrated)"
         else:
             if corrected:
@@ -763,16 +773,28 @@ class HeliotisPage(QWidget):
             else:
                 image = amplitude
                 desc = "amplitude hypot(I,Q), a.u., uncalibrated"
+            if mismatch:
+                desc += " (offset map incompatible; uncorrected)"
         title = (
             f"lockin burst {packet.burst_id} frame {index}/{frames - 1} "
             f"{packet.shape[1]}×{packet.shape[2]}  {desc}")
         return image, title
 
-    def _offset_effective(self) -> bool:
-        return bool(
-            self._offset_map is not None
-            and isinstance(self._offset_status, dict)
-            and self._offset_status.get("effective"))
+    def _offset_packet_differences(self, packet) -> dict:
+        if self._offset_map is None or not isinstance(packet, LockInPacket):
+            return {}
+        return offset_map_packet_differences(
+            self._offset_map, packet,
+            camera_identity=self._camera_identity)
+
+    def _offset_for_packet(self, packet) -> tuple[bool, dict]:
+        if self._offset_map is None:
+            return False, {}
+        differences = self._offset_packet_differences(packet)
+        enabled = (
+            isinstance(self._offset_status, dict)
+            and bool(self._offset_status.get("enabled")))
+        return bool(enabled and not differences), differences
 
     def _refresh_display(self) -> None:
         """Re-render the last packet after a display-setting change."""
@@ -973,9 +995,11 @@ class HeliotisPage(QWidget):
         try:
             offset = (self._offset_status
                       if isinstance(self._offset_status, dict) else {})
-            effective = bool(offset.get("effective")
-                             and self._offset_map is not None)
+            map_active, packet_differences = self._offset_for_packet(packet)
+            effective = bool(map_active and self._offset_map is not None)
             offset_map = self._offset_map if effective else None
+            map_metadata = (self._offset_map.metadata()
+                            if self._offset_map is not None else None)
             arrays = {"i_raw": packet.iq[0], "q_raw": packet.iq[1]}
             array_names = ["i_raw", "q_raw"]
             if offset_map is not None:
@@ -1020,13 +1044,16 @@ class HeliotisPage(QWidget):
                 "correction": {
                     "enabled": bool(offset.get("enabled")),
                     "effective": effective,
-                    "compatible": bool(offset.get("compatible")),
-                    "differences": dict(offset.get("differences") or {}),
+                    "compatible": bool(self._offset_map is not None
+                                       and not packet_differences),
+                    "differences": dict(packet_differences),
+                    "session_compatible": bool(offset.get("compatible")),
+                    "session_differences": dict(
+                        offset.get("differences") or {}),
                     "map_present": bool(offset.get("map_present")),
                     "map": offset.get("map"),
                 },
-                "offset_map": (offset_map.metadata()
-                               if offset_map is not None else None),
+                "offset_map": map_metadata,
                 "notes": list(packet.notes),
                 "derived_views": (
                     "not exported; compute hypot/atan2 with the "
@@ -1070,9 +1097,9 @@ class HeliotisPage(QWidget):
                 f"{CTI_ENV_VAR} is not set — hardware mode cannot open a "
                 f"producer. Simulated mode works without it.")
 
-    def _current_config(self) -> IntensityConfig | LockInConfig:
+    def _config_for_mode(self, mode: str) -> IntensityConfig | LockInConfig:
         address = self.ip_edit.text().strip()
-        if self._acq_mode == "lockin":
+        if mode == "lockin":
             ref_signal = self.lockin_ref_signal_edit.text().strip()
             trigger = self.lockin_trigger_source_edit.text().strip()
             return LockInConfig(
@@ -1107,12 +1134,22 @@ class HeliotisPage(QWidget):
             kwargs["ip_address"] = address
         return IntensityConfig(**kwargs)
 
+    def _current_config(self) -> IntensityConfig | LockInConfig:
+        return self._config_for_mode(self._acq_mode)
+
     def _refresh_pending(self) -> None:
+        try:
+            config = self._current_config()
+        except CameraError as exc:
+            label = (self.lockin_pending_label
+                     if self._acq_mode == "lockin"
+                     else self.pending_label)
+            label.setText(f"Invalid configuration: {exc}")
+            return
         if self._applied is None:
             self.pending_label.setText("No uncommitted changes")
             self.lockin_pending_label.setText("No uncommitted changes")
             return
-        config = self._current_config()
         if self._acq_mode == "intensity":
             if isinstance(self._applied, IntensityConfig):
                 changed = (
@@ -1246,18 +1283,44 @@ class HeliotisPage(QWidget):
                      + ", ".join(sorted(differences)))
         self.offset_status_label.setText(text)
 
+    def _set_acq_mode_combo(self, mode: str) -> None:
+        index = self.acq_mode_box.findData(mode)
+        self.acq_mode_box.blockSignals(True)
+        try:
+            if index >= 0:
+                self.acq_mode_box.setCurrentIndex(index)
+        finally:
+            self.acq_mode_box.blockSignals(False)
+
     def _on_acq_mode_changed(self, *_args) -> None:
         target = self.acq_mode_box.currentData() or "intensity"
         if target == self._acq_mode:
             return
+        connected_switch = (
+            self._connected and not self._closing and not self._switching
+            and not self._offset_acquiring and not self._connecting
+            and self._connected_mode is not None
+            and target != self._connected_mode)
+        if connected_switch:
+            try:
+                # Validate the target profile before committing the
+                # selector transition. Intermediate external-pin input is
+                # expected to be invalid; never throw out of a Qt slot.
+                self._config_for_mode(target)
+            except CameraError as exc:
+                current = self._connected_mode or self._acq_mode
+                self._set_acq_mode_combo(current)
+                message = (
+                    f"Cannot switch acquisition mode to {target}: {exc}")
+                self._append_log(message)
+                self.status_label.setText(message)
+                self._update_controls()
+                return
         self._acq_mode = target
         self._show_mode_panels()
         self._refresh_pending()
         self._update_controls()
-        if (self._connected and not self._closing and not self._switching
-                and not self._offset_acquiring and not self._connecting
-                and self._connected_mode is not None
-                and target != self._connected_mode):
+        if connected_switch:
             self._begin_mode_switch()
 
     def _begin_mode_switch(self) -> None:
@@ -1417,6 +1480,7 @@ class HeliotisPage(QWidget):
         self._offset_acquiring = False
         self._camera_identity = None
         self._readback = None
+        self._status_revision = None
         self._clear_frame("Connecting…")
         self._update_offset_ui()
         self._update_lockin_readback()
@@ -1525,6 +1589,21 @@ class HeliotisPage(QWidget):
                     ip_address=config.get("ip_address", DEFAULT_DEVICE_NAME),
                 )
             self._refresh_pending()
+
+        revision = status.get("session_revision")
+        if isinstance(revision, int):
+            if (self._status_revision is not None
+                    and revision != self._status_revision
+                    and self._connected
+                    and self._last_packet is not None):
+                self._packets.clear()
+                self._clear_frame(
+                    "Acquisition settings changed — previous burst "
+                    "cleared; start preview.")
+                self._append_log(
+                    "Acquisition settings changed; cached burst cleared "
+                    "so a new offset map cannot be applied to old data.")
+            self._status_revision = revision
 
         if "camera_identity" in status:
             self._camera_identity = status.get("camera_identity")

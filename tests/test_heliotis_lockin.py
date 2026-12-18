@@ -969,6 +969,70 @@ class OffsetCorrectionTests(unittest.TestCase):
                         "amplitude <= threshold must be masked")
         self.assertAlmostEqual(float(amplitude[0, 0]), 5.0)
 
+    def test_startup_rollback_failure_keeps_error_and_restore_obligation(self):
+        session = self._session()
+        self._connect(session)
+        node = session._camera.node_map
+        strategy = session._strategy
+        original = strategy.set_modulation_mode
+
+        def failing(mode):
+            if mode == "Off":
+                original("Off")            # the write reached the camera
+                raise RuntimeError("acknowledgement lost after Off")
+            raise RuntimeError("restore also failed")
+
+        strategy.set_modulation_mode = failing
+        try:
+            with self.assertRaises(CameraError) as ctx:
+                session.begin_offset_acquisition(10)
+        finally:
+            strategy.set_modulation_mode = original
+        message = str(ctx.exception)
+        self.assertIn("acknowledgement lost after Off", message)
+        self.assertIn("restore also failed", message)
+        self.assertEqual(session.state, SessionState.ERROR)
+        self.assertTrue(session._offset_restore_pending)
+        self.assertEqual(node.SignalGeneratorModulationMode.value, "Off")
+        self.assertTrue(session.status()["offset"]["restore_pending"])
+        with self.assertRaises(CameraStateError):
+            session.acquire_once()
+
+        session.abort_offset_acquisition()
+        self.assertEqual(node.SignalGeneratorModulationMode.value, "On")
+        self.assertEqual(session.state, SessionState.IDLE)
+        self.assertFalse(session._offset_restore_pending)
+        packet = session.acquire_once()
+        self.assertEqual(packet.burst_id, 1)
+
+    def test_packet_differences_reject_old_config_packet(self):
+        from dataclasses import asdict
+        from core.heliotis.lockin import offset_map_packet_differences
+        map_config = LockInConfig(ref_frequency_hz=12000,
+                                  burst_frames=4, crop_pixels=0)
+        old_config = LockInConfig(ref_frequency_hz=10000,
+                                  burst_frames=4, crop_pixels=0)
+        offset_map = LockInOffsetMap(
+            map_id="m", offset_i=np.zeros((4, 5), dtype=np.float64),
+            offset_q=np.zeros((4, 5), dtype=np.float64), created_at_s=1.0,
+            attempted_captures=10, successful_captures=10,
+            selected_frame_policy="last_retained_frame_per_capture",
+            camera_identity=None, applied_config=asdict(map_config),
+            readback={}, raw_shape=None)
+        iq = np.zeros((2, 4, 4, 5), dtype=np.float64)
+        old_packet = LockInPacket(
+            mode="lockin", config=old_config, session_revision=1,
+            burst_id=1, shape=(4, 4, 5), iq=iq, host_time_s=1.0,
+            readback={})
+        differences = offset_map_packet_differences(offset_map, old_packet)
+        self.assertIn("ref_frequency_hz", differences)
+        matching = LockInPacket(
+            mode="lockin", config=map_config, session_revision=1,
+            burst_id=2, shape=(4, 4, 5), iq=iq, host_time_s=1.0,
+            readback={})
+        self.assertEqual(
+            offset_map_packet_differences(offset_map, matching), {})
+
     def test_configure_is_refused_while_calibrating(self):
         session = self._session()
         self._connect(session)

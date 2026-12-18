@@ -555,18 +555,31 @@ class CameraSession:
             raise CameraError(
                 f"attempts must be a positive integer, got {attempts!r}.")
         old_mode = self._strategy.read_modulation_mode()
+        # Establish the restoration obligation BEFORE the first mutating
+        # write. A node write can take effect and still raise (lost
+        # acknowledgement); then the rollback is the only thing that knows
+        # the generator may be Off.
+        self._offset_saved_modulation = old_mode
+        self._offset_restore_pending = True
         try:
             self._strategy.set_modulation_mode("Off")
         except Exception as exc:                     # noqa: BLE001
             try:
                 self._strategy.set_modulation_mode(old_mode)
-            except Exception:                        # noqa: BLE001
-                pass
+            except Exception as rollback_exc:         # noqa: BLE001
+                self._state = SessionState.ERROR
+                self._last_error = (
+                    f"Offset acquisition could not switch "
+                    f"SignalGeneratorModulationMode Off: {exc}; restoring the "
+                    f"saved mode {old_mode!r} also failed: {rollback_exc}. "
+                    f"The generator may still be Off; call stop()/abort or "
+                    f"close() and reconnect before acquiring.")
+                raise CameraError(self._last_error) from exc
+            self._offset_restore_pending = False
+            self._offset_saved_modulation = None
             raise CameraError(
                 f"Could not switch SignalGeneratorModulationMode Off for "
                 f"offset acquisition: {exc}") from exc
-        self._offset_saved_modulation = old_mode
-        self._offset_restore_pending = True
         self._state = SessionState.CALIBRATING
         self._last_error = None
         self._offset_attempts = int(attempts)

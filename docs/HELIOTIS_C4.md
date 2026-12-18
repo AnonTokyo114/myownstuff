@@ -291,7 +291,10 @@ metadata（map id、sample counts、policy、settings、LED readbacks、created_
    **该 burst 最后保留的 I/Q frame pair**（early frames ignored，保持旧 `_acquire_burst_with_IQ`
    语义）；失败尝试如实计入 attempted；从不从已校正数据取样本；
 3. 只保留 per-pixel 的 streaming sums 和计数，不保留多个 83 MiB packet 队列；结束后在
-   所有路径恢复保存的 modulation mode；restore 失败进入 error 并阻止继续采集；
+   所有路径恢复保存的 modulation mode；restore 失败进入 error 并阻止继续采集。
+   **启动阶段**：保存旧 mode 并在第一次写节点前建立 restore 义务；若写 Off 已生效但报错、
+   回滚 On 也失败，两个错误都保留，进入 ERROR 并保持 restore_pending，阻止普通采集，
+   直到恢复/关闭重连；每个校准有独立 token，cancel 后立即重启时旧定时器不能提前采样。
 4. 若至少一次成功，除以**实际成功次数**得到 `offset_i` / `offset_q`（完整裁剪几何，例如
    532×512；不转置/缩放）；部分成功明确标为 partial 并记录 successful/attempted；
    0 次成功不安装 map、保留旧 map、报告失败；
@@ -300,8 +303,10 @@ metadata（map id、sample counts、policy、settings、LED readbacks、created_
    amplitude/phase；原始 packet 不变；只在自己的显示/派生/导出路径做一次校正，不重复减；
 6. 兼容性匹配 camera identity、firmware、raw/cropped geometry、crop、参考源/触发/频率、
    sensitivity、TC、coupling、burst frames 与 LED amplitude/offset（legacy tolerances：
-   1 Hz、0.01、1% LED）；已应用的配置变化使 map 变为 stale 并关闭 correction（旧 map
-   保留但状态显示 stale/differences）；仅显示变化（color map/contrast/range/ROI/popout）
+   1 Hz、0.01、1% LED）；**显示和导出还针对实际 packet 的 config/readback/几何/identity
+   再检查一次**——session 级 active 不等于该 packet 可用；已应用的配置变化使 map 变为
+   stale 并关闭 correction、清除旧缓存 burst（旧 map 保留但状态显示 stale/differences），
+   因此新 map 不会套到旧数据上；仅显示变化（color map/contrast/range/ROI/popout）
    不影响 map；reconnect/新会话不携带旧 map（需重新采集）；失败/取消保持旧 map 与真实
    状态，不显示“active”；
 7. 关闭窗口/Disconnect 在 offset 进行中会取消校准并恢复调制；取消后不会因延迟 timer 重启
