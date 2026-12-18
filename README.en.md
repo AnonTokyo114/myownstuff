@@ -564,3 +564,18 @@ The remaining longer Chinese guides are useful references, but portions need
 updating. Their language and the specific known mismatches are marked above.
 This English README is an entry point for handover, not a claim that every
 module already has a complete English reference manual.
+
+## License, AI assistance and third-party sources
+
+This repository does not yet include a `LICENSE` file, and the copyright holder,
+author details and final license have not been confirmed. MIT was suggested for
+broad reuse but has not been adopted; until the actual rights holder and any
+lab/upstream permissions are established, no additional license is granted, and
+AI tools are not named as copyright holders. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for identifiable sources and
+remaining limits.
+
+This project was developed with substantial assistance from AI coding tools.
+The maintainer directed the requirements, architectural choices, integration,
+and experimental validation. Lab-derived and third-party components retain
+their applicable copyright and license terms.

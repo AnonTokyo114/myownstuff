@@ -585,4 +585,14 @@ devicegui/base.py          登记到 DEVICE_APPS + create_device_window
 - 光线追迹是**二维子午**模型：不支持非球面、色散、衍射、偏心
 - 面型表编辑后需点 Re-trace（或切换视图）才生效
 - matplotlib 中文标签依赖系统里有中文字体（Microsoft YaHei / SimHei），找不到时自动退回英文
-- Device Interface 下只有 Stage Controller 已实现，其余 5 类仍是占位页
+- Device Interface 下 Camera、Stage Controller、DAQ、AFG3102 等已实现；Laser / Scope 仍是占位页（以 `devicegui/base.py` 的 `DEVICE_APPS` 为准）
+
+## 许可证、AI 协助与第三方来源
+
+本仓库目前**没有添加 `LICENSE` 文件，也未确定版权持有人、作者信息或最终许可证**。
+MIT 是考虑过的建议选项，但尚未采纳；在确认实际权利人和实验室/上游来源的许可前，
+本仓库不声明或授予额外许可，也不把 AI 工具列为版权持有人。来源与限制详见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+本项目大量使用 AI 编程工具辅助开发。需求、架构取舍、集成和实验验证由维护者组织完成。
+实验室移植代码及第三方组件仍遵循各自适用的版权和许可条款。
