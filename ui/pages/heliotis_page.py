@@ -1195,9 +1195,9 @@ class HeliotisPage(QWidget):
 
     def _update_lockin_external_fields(self) -> None:
         editable = (
-            self._connected and self._acq_mode == "lockin"
+            self._acq_mode == "lockin"
             and not self._offset_acquiring and not self._closing
-            and not self._switching)
+            and not self._switching and not self._connecting)
         ref_external = (
             self.lockin_ref_source_box.currentData() == "External")
         trigger_external = (
@@ -1427,7 +1427,11 @@ class HeliotisPage(QWidget):
         connected = self._connected
         connecting = self._connecting
         lockin = self._acq_mode == "lockin"
-        editing = connected and not self._offset_acquiring
+        # Draft configuration is editable whenever the page is not locked.
+        # Apply itself still requires a connected session: disconnect, fix an
+        # invalid External pin, then Connect with the corrected draft.
+        draft_editable = not connecting and not self._offset_acquiring
+        apply_enabled = connected and not self._offset_acquiring
         # 连接尚未有结果时也不能再发起一次 Connect。
         self.connect_btn.setEnabled(not connected and not connecting)
         self.disconnect_btn.setEnabled(connected)
@@ -1435,8 +1439,8 @@ class HeliotisPage(QWidget):
                                  and not self._offset_acquiring)
         self.stop_btn.setEnabled(
             connected and (self._previewing or self._offset_acquiring))
-        self.apply_btn.setEnabled(editing and not lockin)
-        self.lockin_apply_btn.setEnabled(editing and lockin)
+        self.apply_btn.setEnabled(apply_enabled and not lockin)
+        self.lockin_apply_btn.setEnabled(apply_enabled and lockin)
         self.mode_box.setEnabled(not connected and not connecting
                                  and not self._offset_acquiring)
         # Acquisition mode may be changed while connected: the page stops
@@ -1446,10 +1450,10 @@ class HeliotisPage(QWidget):
         self.ip_edit.setEnabled(not connected and not connecting
                                 and not self._offset_acquiring)
         for widget in (self.freq_spin, self.exposure_spin):
-            widget.setEnabled(editing and not lockin)
+            widget.setEnabled(draft_editable and not lockin)
         for widget in lockin_fields:
-            widget.setEnabled(editing and lockin)
-        self.acquire_offset_btn.setEnabled(editing and lockin)
+            widget.setEnabled(draft_editable and lockin)
+        self.acquire_offset_btn.setEnabled(apply_enabled and lockin)
         self.cancel_offset_btn.setEnabled(
             connected and self._offset_acquiring)
         self._update_lockin_external_fields()

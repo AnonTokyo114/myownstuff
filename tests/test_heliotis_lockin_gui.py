@@ -419,13 +419,50 @@ class LockInGuiTests(unittest.TestCase):
         self.assertIn("Cannot switch acquisition mode",
                       page.status_label.text())
 
-        page.lockin_ref_signal_edit.setText("FI2")
+        # The rejected Lock-in panel is hidden, so its invalid field cannot
+        # be repaired while connected. A normal user disconnects, selects
+        # Lock-in (draft editing is allowed while disconnected), fixes the
+        # fields, then connects.
+        page._do_disconnect()
+        self.assertTrue(self.wait(lambda: not page._connected))
         page.acq_mode_box.setCurrentIndex(
             page.acq_mode_box.findData("lockin"))
-        self.assertTrue(self.wait(
-            lambda: page._connected_mode == "lockin"
-            and not page._switching, timeout=12))
+        self.app.processEvents()
+        self.assertEqual(page._acq_mode, "lockin")
+        self.assertFalse(page._connected)
+        self.assertTrue(page.lockin_freq_spin.isEnabled())
+        self.assertTrue(page.lockin_ref_source_box.isEnabled())
+        self.assertTrue(page.lockin_ref_signal_edit.isEnabled())
+        self.assertTrue(page.lockin_ref_signal_edit.isVisibleTo(page))
+        self.assertFalse(page.lockin_apply_btn.isEnabled(),
+                         "Apply must still require a connected session")
+        self.assertTrue(page.connect_btn.isEnabled())
+
+        page.lockin_trigger_mode_box.setCurrentIndex(
+            page.lockin_trigger_mode_box.findData("External"))
+        self.app.processEvents()
+        self.assertTrue(page.lockin_trigger_source_edit.isEnabled())
+        self.assertTrue(page.lockin_trigger_source_edit.isVisibleTo(page))
+        page.lockin_ref_signal_edit.setText("FI2")
+        page.lockin_trigger_source_edit.setText("TRIG")
+        self.app.processEvents()
+        self.assertNotIn("Invalid configuration",
+                         page.lockin_pending_label.text())
+
+        page._do_connect()
+        self.assertTrue(page._connecting)
+        self.assertFalse(page.lockin_ref_source_box.isEnabled(),
+                         "settings lock while connecting")
+        self.assertFalse(page.lockin_ref_signal_edit.isEnabled())
+        self.assertTrue(self.wait(lambda: page._connected, timeout=12))
+        self.assertEqual(page._connected_mode, "lockin")
         self.assertEqual(page._worker._session.mode, "lockin")
+        self.assertTrue(page.lockin_apply_btn.isEnabled())
+        applied = page._applied
+        self.assertEqual(applied.reference_source_type, "External")
+        self.assertEqual(applied.reference_source_signal, "FI2")
+        self.assertEqual(applied.measurement_initiation_mode, "External")
+        self.assertEqual(applied.measurement_trigger_source, "TRIG")
 
     # ---- offset GUI flow ---------------------------------------------
     def test_acquire_offset_and_toggle_correction_in_gui(self):

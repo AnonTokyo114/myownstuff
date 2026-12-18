@@ -260,7 +260,9 @@ reference source/pin/scaler/deviation、RecordingStart mode/pin 都有独立控�
 必填（`LockInConfig` 校验）。界面明确标注 External reference/trigger 尚未真机验证、外部
 RecordingStart < 1 kHz；readback 显示实际参考频率、帧率、burst frames、leading discard、
 固件（缺失时只显示已有项）。默认值就是已通过真机初检的 10000 Hz / 0.5 / 10 periods / DC /
-20 frames / Internal+Internal。
+20 frames / Internal+Internal。配置字段是**草稿**：断开时也可编辑所选 profile（含 Ref
+source/pin 和 Trigger mode/pin），**Apply 仍要求已连接**；连接/切换/校准/关窗期间锁定。
+因此无效的 External pin 不会造成死路：断开 → 选 Lock-in → 填 pin 或改回 Internal → Connect。
 
 **单一活动视图与派生视图**：仍是一个 `IntensityView`（一张 FigureCanvas）在 main/popout
 间移动。Lock-in 视图选择 I / Q / Amplitude / Phase 和**选中的 latest retained frame**
