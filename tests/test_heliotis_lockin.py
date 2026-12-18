@@ -24,14 +24,22 @@ from core.heliotis import (  # noqa: E402
     CameraSession,
     IntensityConfig,
     LockInConfig,
+    LockInOffsetMap,
     LockInPacket,
     SimulatedSession,
 )
 from core.heliotis.fake import FakeHarvester  # noqa: E402
 from core.heliotis.lockin import (  # noqa: E402
     LockInStrategy,
+    OffsetAccumulator,
+    apply_offset_correction,
+    corrected_channel_frame,
+    derive_amplitude_phase,
     leading_frames_for_firmware,
+    offset_map_differences,
     prepare_iq,
+    select_lockin_frame,
+    select_offset_frame_pair,
 )
 from core.heliotis.models import CameraStateError  # noqa: E402
 from core.heliotis.session import CTI_ENV_VAR, SessionState  # noqa: E402
@@ -696,6 +704,315 @@ class LockInDiagnosticToolTests(unittest.TestCase):
         }
         problems = CHECK.warnings_summary(report)
         self.assertIn("the minimal lock-in acquisition failed", problems)
+
+
+class OffsetCorrectionTests(unittest.TestCase):
+    """The legacy offset estimator and its hardened integration."""
+
+    def setUp(self):
+        self._previous = os.environ.get(CTI_ENV_VAR)
+        os.environ.setdefault(CTI_ENV_VAR, "<test>")
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        if self._previous is None:
+            os.environ.pop(CTI_ENV_VAR, None)
+        else:
+            os.environ[CTI_ENV_VAR] = self._previous
+
+    def _session(self, height=8, width=10):
+        session = CameraSession(
+            lambda: FakeHarvester(height=height, width=width),
+            connect_retries=1)
+        self.addCleanup(session.close)
+        return session
+
+    def _connect(self, session):
+        config = LockInConfig(burst_frames=4, crop_pixels=0)
+        session.connect(config)
+        return config
+
+    def _fake_burst(self, session, i_last, q_last, rows=8, cols=10,
+                    frames=4):
+        from core.heliotis.lockin import LockInBurst
+        iq = np.zeros((2, frames, rows, cols), dtype=np.float64)
+        iq[0, :-1] = 999.0
+        iq[1, :-1] = -777.0
+        iq[0, -1] = i_last
+        iq[1, -1] = q_last
+        session._strategy.acquire_burst = (
+            lambda camera, config, timeout: LockInBurst(
+                iq=iq.copy(), raw_planes=2 * frames,
+                leading_frames_discarded=0,
+                readback=dict(session._strategy.readback)))
+        return iq
+
+    def _acquire_map(self, session, i_last=5.0, q_last=7.0,
+                     attempted=1):
+        self._fake_burst(session, i_last, q_last)
+        session.begin_offset_acquisition(10)
+        sample = session.acquire_offset_sample()
+        accumulator = OffsetAccumulator()
+        accumulator.add_sample(sample.i_frame, sample.q_frame)
+        sums_i, sums_q, success, _ = accumulator.totals()
+        return session.finish_offset_acquisition(
+            sums_i, sums_q, success, attempted)
+
+    def test_legacy_estimator_uses_last_frame_of_each_capture(self):
+        iq = np.zeros((2, 4, 2, 3), dtype=np.float64)
+        iq[0, :-1] = 999.0
+        iq[1, :-1] = -777.0
+        iq[0, -1] = 5.0
+        iq[1, -1] = 7.0
+        i_frame, q_frame = select_offset_frame_pair(iq)
+        np.testing.assert_array_equal(i_frame, np.full((2, 3), 5.0))
+        np.testing.assert_array_equal(q_frame, np.full((2, 3), 7.0))
+        self.assertFalse(np.shares_memory(i_frame, iq))
+
+        accumulator = OffsetAccumulator()
+        accumulator.add_sample(i_frame, q_frame)
+        accumulator.add_sample(np.full((2, 3), 15.0),
+                              np.full((2, 3), 17.0))
+        sums_i, sums_q, success, attempted = accumulator.totals()
+        np.testing.assert_allclose(sums_i / success, np.full((2, 3), 10.0))
+        np.testing.assert_allclose(sums_q / success, np.full((2, 3), 12.0))
+        self.assertEqual((success, attempted), (2, 2))
+        # The all-frame mean would be ~500, not 10.
+        self.assertLess(float((sums_i / success).max()), 100.0)
+
+    def test_session_offset_sample_returns_last_retained_frames(self):
+        session = self._session()
+        self._connect(session)
+        iq = self._fake_burst(session, 5.0, 7.0)
+        session.begin_offset_acquisition(10)
+        sample = session.acquire_offset_sample()
+        np.testing.assert_array_equal(sample.i_frame, np.full((8, 10), 5.0))
+        np.testing.assert_array_equal(sample.q_frame, np.full((8, 10), 7.0))
+        accumulator = OffsetAccumulator()
+        accumulator.add_sample(sample.i_frame, sample.q_frame)
+        sums_i, sums_q, success, attempted = accumulator.totals()
+        offset_map = session.finish_offset_acquisition(
+            sums_i, sums_q, success, attempted)
+        self.assertEqual(offset_map.shape, (8, 10))
+        np.testing.assert_allclose(offset_map.offset_i, 5.0)
+        np.testing.assert_allclose(offset_map.offset_q, 7.0)
+        self.assertEqual(offset_map.selected_frame_policy,
+                         "last_retained_frame_per_capture")
+        self.assertEqual(
+            session._camera.node_map.SignalGeneratorModulationMode.value,
+            "On")
+        self.assertEqual(session.state, SessionState.IDLE)
+
+    def test_partial_success_and_zero_success(self):
+        session = self._session()
+        self._connect(session)
+        first = self._acquire_map(session, 5.0, 7.0)
+        self.assertIsNotNone(first)
+        # zero successes: restore modulation, keep the previous map unchanged
+        session.begin_offset_acquisition(10)
+        failed = session.finish_offset_acquisition(None, None, 0, 3)
+        self.assertIsNone(failed)
+        self.assertIs(session._offset_map, first)
+        self.assertIn("0 of 3", session.last_error)
+        self.assertEqual(
+            session._camera.node_map.SignalGeneratorModulationMode.value, "On")
+        # partial success: map divides by the successful count, records counts
+        session.begin_offset_acquisition(10)
+        sample = session.acquire_offset_sample()
+        partial = session.finish_offset_acquisition(
+            sample.i_frame * 2, sample.q_frame * 2, 2, 10)
+        self.assertTrue(partial.partial)
+        self.assertEqual(partial.successful_captures, 2)
+        self.assertEqual(partial.attempted_captures, 10)
+        np.testing.assert_allclose(partial.offset_i, sample.i_frame)
+
+    def test_reacquire_uses_uncorrected_samples_even_when_enabled(self):
+        session = self._session()
+        self._connect(session)
+        first = self._acquire_map(session, 5.0, 7.0)
+        session.set_offset_correction_enabled(True)
+        self.assertTrue(session._offset_enabled)
+        # New raw burst has last frame 21/23; a corrected reacquire would
+        # only see 16/16 residuals. The new map must be the raw baseline.
+        self._fake_burst(session, 21.0, 23.0)
+        session.begin_offset_acquisition(10)
+        sample = session.acquire_offset_sample()
+        np.testing.assert_allclose(sample.i_frame, 21.0)
+        np.testing.assert_allclose(sample.q_frame, 23.0)
+        accumulator = OffsetAccumulator()
+        accumulator.add_sample(sample.i_frame, sample.q_frame)
+        sums_i, sums_q, success, attempted = accumulator.totals()
+        second = session.finish_offset_acquisition(
+            sums_i, sums_q, success, attempted)
+        self.assertIsNot(second, first)
+        np.testing.assert_allclose(second.offset_i, 21.0)
+        np.testing.assert_allclose(second.offset_q, 23.0)
+
+    def test_applied_change_makes_map_stale_and_blocks_enable(self):
+        session = self._session()
+        self._connect(session)
+        offset_map = self._acquire_map(session, 5.0, 7.0)
+        session.set_offset_correction_enabled(True)
+        self.assertTrue(session.status()["offset"]["effective"])
+        session.configure(LockInConfig(burst_frames=4, crop_pixels=0,
+                                       sensitivity=0.4))
+        status = session.status()["offset"]
+        self.assertFalse(status["compatible"])
+        self.assertFalse(status["enabled"])
+        self.assertFalse(status["effective"])
+        self.assertIn("sensitivity", status["differences"])
+        self.assertIs(session._offset_map, offset_map)
+        with self.assertRaises(CameraStateError):
+            session.set_offset_correction_enabled(True)
+
+    def test_geometry_and_firmware_led_mismatches_are_detected(self):
+        session = self._session()
+        config = self._connect(session)
+        offset_map = self._acquire_map(session, 5.0, 7.0)
+        readback = dict(session._strategy.readback)
+        differences = offset_map_differences(
+            offset_map, config,
+            camera_identity=session._camera_identity,
+            raw_shape=session._raw_shape,
+            cropped_shape=(9, 10), readback=readback)
+        self.assertIn("cropped_shape", differences)
+        changed = dict(readback)
+        changed["led_settings"] = dict(readback.get("led_settings") or {})
+        changed["led_settings"]["amplitude"] = 60.0
+        differences = offset_map_differences(
+            offset_map, config,
+            camera_identity=session._camera_identity,
+            raw_shape=session._raw_shape,
+            cropped_shape=offset_map.shape, readback=changed)
+        self.assertIn("led_amplitude", differences)
+
+    def test_restore_failure_enters_error_and_blocks_acquisition(self):
+        session = self._session()
+        self._connect(session)
+        session.begin_offset_acquisition(10)
+        original = session._strategy.set_modulation_mode
+
+        def failing(mode):
+            if mode == "On":
+                raise RuntimeError("restore node write failed")
+            return original(mode)
+
+        session._strategy.set_modulation_mode = failing
+        with self.assertRaises(CameraError) as ctx:
+            session.finish_offset_acquisition(None, None, 0, 0)
+        self.assertIn("restore", str(ctx.exception).lower())
+        self.assertEqual(session.state, SessionState.ERROR)
+        with self.assertRaises(CameraStateError):
+            session.acquire_once()
+        # Retrying the restore recovers to IDLE; no map was installed.
+        session._strategy.set_modulation_mode = original
+        session.abort_offset_acquisition()
+        self.assertEqual(session.state, SessionState.IDLE)
+        self.assertIsNone(session._offset_map)
+
+    def test_abort_and_close_restore_modulation(self):
+        session = self._session()
+        self._connect(session)
+        session.begin_offset_acquisition(10)
+        node = session._camera.node_map
+        self.assertEqual(node.SignalGeneratorModulationMode.value, "Off")
+        session.abort_offset_acquisition()
+        self.assertEqual(node.SignalGeneratorModulationMode.value, "On")
+        self.assertEqual(session.state, SessionState.IDLE)
+
+        session.begin_offset_acquisition(10)
+        self.assertEqual(node.SignalGeneratorModulationMode.value, "Off")
+        session.close()
+        self.assertEqual(node.SignalGeneratorModulationMode.value, "On")
+        self.assertEqual(session.state, SessionState.DISCONNECTED)
+
+    def test_reconnect_drops_the_map(self):
+        session = self._session()
+        self._connect(session)
+        self._acquire_map(session, 5.0, 7.0)
+        self.assertIsNotNone(session._offset_map)
+        session.close()
+        session.connect(LockInConfig(burst_frames=4, crop_pixels=0))
+        status = session.status()["offset"]
+        self.assertFalse(status["map_present"])
+        self.assertIsNone(session._offset_map)
+
+    def test_correction_math_and_phase_mask(self):
+        offset_i = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+        offset_q = np.array([[0.5, 1.5], [2.5, 3.5]], dtype=np.float64)
+        offset_map = LockInOffsetMap(
+            map_id="map", offset_i=offset_i, offset_q=offset_q,
+            created_at_s=1.0, attempted_captures=1, successful_captures=1,
+            selected_frame_policy="last_retained_frame_per_capture",
+            camera_identity="cam", applied_config={})
+        iq = np.zeros((2, 3, 2, 2), dtype=np.float64)
+        iq[0] = offset_i + 3.0
+        iq[1] = offset_q + 4.0
+        raw_before = iq.copy()
+        corrected = apply_offset_correction(iq, offset_map)
+        np.testing.assert_array_equal(iq, raw_before,
+                                      "raw I/Q must be unchanged")
+        np.testing.assert_allclose(corrected[0], 3.0)
+        np.testing.assert_allclose(corrected[1], 4.0)
+        np.testing.assert_allclose(
+            corrected_channel_frame(iq, offset_map, "I", 1), 3.0)
+        amplitude, phase = derive_amplitude_phase(
+            np.array([[3.0, 0.0]]), np.array([[4.0, 0.0]]))
+        np.testing.assert_allclose(amplitude, [[5.0, 0.0]])
+        self.assertAlmostEqual(float(phase[0, 0]), np.arctan2(4.0, 3.0))
+        self.assertTrue(np.isnan(phase[0, 1]),
+                        "exact zero amplitude must be masked by default")
+        amplitude, phase = derive_amplitude_phase(
+            np.array([[3.0, 0.0]]), np.array([[4.0, 0.0]]),
+            min_amplitude=5.0)
+        self.assertTrue(np.isnan(phase[0, 0]),
+                        "amplitude <= threshold must be masked")
+        self.assertAlmostEqual(float(amplitude[0, 0]), 5.0)
+
+    def test_configure_is_refused_while_calibrating(self):
+        session = self._session()
+        self._connect(session)
+        session.begin_offset_acquisition(10)
+        with self.assertRaises(CameraStateError):
+            session.configure(LockInConfig(burst_frames=4, crop_pixels=0,
+                                           sensitivity=0.4))
+        self.assertEqual(session.state, SessionState.CALIBRATING)
+        self.assertEqual(
+            session._camera.node_map.SignalGeneratorModulationMode.value,
+            "Off")
+        session.abort_offset_acquisition()
+        self.assertEqual(session.state, SessionState.IDLE)
+        self.assertEqual(
+            session._camera.node_map.SignalGeneratorModulationMode.value,
+            "On")
+
+    def test_repeated_bursts_on_one_connection_increment(self):
+        session = self._session(height=16, width=20)
+        session.connect(LockInConfig(burst_frames=4, crop_pixels=2))
+        first = session.acquire_once()
+        second = session.acquire_once()
+        self.assertEqual((first.burst_id, second.burst_id), (1, 2))
+        self.assertEqual(first.iq.shape, (2, 4, 12, 20))
+        self.assertTrue(first.superseded_by(second))
+        self.assertEqual(session.state, SessionState.IDLE)
+
+    def test_geometry_mismatch_is_refused(self):
+        offset_map = LockInOffsetMap(
+            map_id="map",
+            offset_i=np.zeros((2, 2), dtype=np.float64),
+            offset_q=np.zeros((2, 2), dtype=np.float64),
+            created_at_s=1.0, attempted_captures=1, successful_captures=1,
+            selected_frame_policy="last_retained_frame_per_capture",
+            camera_identity="cam", applied_config={})
+        iq = np.zeros((2, 2, 3, 3), dtype=np.float64)
+        with self.assertRaises(CameraError):
+            apply_offset_correction(iq, offset_map)
+        with self.assertRaises(CameraError):
+            corrected_channel_frame(iq, offset_map, "I")
+        with self.assertRaises(CameraError):
+            select_lockin_frame(iq, "I", 5)
+        with self.assertRaises(CameraError):
+            select_lockin_frame(iq, "X")
 
 
 if __name__ == "__main__":

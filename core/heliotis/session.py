@@ -15,10 +15,19 @@ from __future__ import annotations
 import os
 import re
 import time
+import uuid
+from dataclasses import asdict
 from enum import Enum
 
+import numpy as np
+
 from core.heliotis.intensity import IntensityStrategy
-from core.heliotis.lockin import LockInStrategy
+from core.heliotis.lockin import (
+    OFFSET_FRAME_POLICY,
+    LockInStrategy,
+    offset_map_differences,
+    select_offset_frame_pair,
+)
 from core.heliotis.models import (
     AcquisitionPacket,
     CameraError,
@@ -26,6 +35,8 @@ from core.heliotis.models import (
     CameraStopError,
     IntensityConfig,
     LockInConfig,
+    LockInOffsetMap,
+    LockInOffsetSample,
     LockInPacket,
     intensity_image,
 )
@@ -74,6 +85,7 @@ class SessionState(str, Enum):
     CONNECTING = "connecting"
     IDLE = "idle"
     ACQUIRING = "acquiring"
+    CALIBRATING = "calibrating"
     STOPPING = "stopping"
     ERROR = "error"
 
@@ -151,6 +163,12 @@ class CameraSession:
         #: An acquisition burst could not be stopped; the camera may still be
         #: acquiring. Further acquisition is blocked until stop() succeeds.
         self._acquisition_stop_failed = False
+        self._camera_identity: str | None = None
+        self._raw_shape: tuple[int, int] | None = None
+        self._offset_map: LockInOffsetMap | None = None
+        self._offset_enabled = False
+        self._offset_restore_pending = False
+        self._offset_saved_modulation: str | None = None
 
     # ---- state -------------------------------------------------------
     @property
@@ -219,10 +237,63 @@ class CameraSession:
             "state": self._state.value,
             "mode": self.mode,
             "config": self._config_snapshot(),
+            "camera_identity": self._camera_identity,
+            "readback": (
+                dict(self._strategy.readback)
+                if isinstance(self._strategy, LockInStrategy) else None),
+            "offset": self._offset_status(),
             "session_revision": self._session_revision,
             "burst_id": self._burst_id,
             "last_error": self._last_error,
         }
+
+    def _expected_lockin_shape(self) -> tuple[int, int]:
+        if self._raw_shape is None:
+            raise CameraStateError("The camera does not report a sensor shape.")
+        rows, cols = self._raw_shape
+        config = self._config
+        if isinstance(config, LockInConfig) and config.crop_pixels:
+            if rows <= 2 * config.crop_pixels:
+                raise CameraError(
+                    f"crop of {config.crop_pixels} rows would remove the "
+                    f"whole {rows}-row image.")
+            rows -= 2 * config.crop_pixels
+        return (int(rows), int(cols))
+
+    def _offset_differences(self, offset_map: LockInOffsetMap) -> dict:
+        if not isinstance(self._config, LockInConfig) or \
+                not isinstance(self._strategy, LockInStrategy):
+            return {"mode": ("lockin", self.mode)}
+        try:
+            cropped_shape = self._expected_lockin_shape()
+        except CameraError:
+            cropped_shape = None
+        return offset_map_differences(
+            offset_map, self._config,
+            camera_identity=self._camera_identity,
+            raw_shape=self._raw_shape,
+            cropped_shape=cropped_shape,
+            readback=self._strategy.readback)
+
+    def _offset_status(self) -> dict:
+        offset_map = self._offset_map
+        info = {
+            "map_present": offset_map is not None,
+            "enabled": bool(self._offset_enabled),
+            "effective": False,
+            "compatible": False,
+            "differences": {},
+            "restore_pending": bool(self._offset_restore_pending),
+            "map": None,
+        }
+        if offset_map is not None:
+            differences = self._offset_differences(offset_map)
+            compatible = not differences
+            info["compatible"] = compatible
+            info["differences"] = differences
+            info["map"] = offset_map.metadata()
+            info["effective"] = bool(compatible and self._offset_enabled)
+        return info
 
     def _require(self, allowed: tuple[SessionState, ...]) -> None:
         if self._state not in allowed:
@@ -245,6 +316,12 @@ class CameraSession:
         self._state = SessionState.CONNECTING
         self._last_error = None
         self._acquisition_stop_failed = False
+        self._camera_identity = None
+        self._raw_shape = None
+        self._offset_map = None
+        self._offset_enabled = False
+        self._offset_restore_pending = False
+        self._offset_saved_modulation = None
         for attempt in range(1, self._connect_retries + 1):
             try:
                 self._open(config)
@@ -302,11 +379,13 @@ class CameraSession:
 
         camera = harvester.create(selected)
         self._camera = camera
+        self._camera_identity = identities[selected]
         node_map = camera.remote_device.node_map
         if isinstance(config, LockInConfig):
             lockin = LockInStrategy(node_map)
             lockin.initial_setup()
             lockin.configure(config)
+            self._raw_shape = lockin.sensor_shape()
             self._strategy = lockin
         else:
             intensity = IntensityStrategy(node_map)
@@ -341,9 +420,12 @@ class CameraSession:
                 "session.")
         if isinstance(config, LockInConfig):
             assert isinstance(self._strategy, LockInStrategy)
+            # An applied acquisition change invalidates the active correction.
+            self._offset_enabled = False
             try:
                 self._quiesce()
                 self._strategy.configure(config)
+                self._raw_shape = self._strategy.sensor_shape()
             except Exception as exc:                 # noqa: BLE001
                 self._state = SessionState.ERROR
                 self._last_error = (
@@ -426,6 +508,224 @@ class CameraSession:
                 "plan.")
         return timing_plan(config.ref_frequency_hz, config.exposure_us,
                            config.n_periods)
+
+    # ---- lock-in offset acquisition / correction ---------------------
+    def set_offset_correction_enabled(self, enabled: bool) -> bool:
+        """Enable/disable correction using a compatible, fully acquired map."""
+        if not isinstance(self._config, LockInConfig):
+            raise CameraStateError(
+                "Offset correction is only available in the lock-in profile.")
+        if self._state is not SessionState.IDLE:
+            raise CameraStateError(
+                f"Cannot change offset correction while "
+                f"{self._state.value}.")
+        if enabled:
+            offset_map = self._offset_map
+            if offset_map is None:
+                raise CameraStateError(
+                    "No offset map has been acquired; correction cannot be "
+                    "enabled.")
+            differences = self._offset_differences(offset_map)
+            if differences:
+                detail = ", ".join(sorted(differences))
+                raise CameraStateError(
+                    f"Offset map is stale/incompatible ({detail}); acquire "
+                    f"a new map before enabling correction.")
+            self._offset_enabled = True
+        else:
+            self._offset_enabled = False
+        return self._offset_enabled
+
+    def begin_offset_acquisition(self, attempts: int = 10) -> dict:
+        """Temporarily switch internal modulation Off for calibration.
+
+        The modulation mode is saved and restored on the owner thread. The
+        worker pauses preview and calls this once, then per-burst
+        ``acquire_offset_sample()`` and finally ``finish_offset_acquisition()``
+        or ``abort_offset_acquisition()``. Ordinary configure/acquire calls are
+        refused while CALIBRATING.
+        """
+        self._require((SessionState.IDLE,))
+        if not isinstance(self._config, LockInConfig) or \
+                not isinstance(self._strategy, LockInStrategy):
+            raise CameraStateError(
+                "Offset acquisition requires a connected lock-in session.")
+        if isinstance(attempts, bool) or not isinstance(attempts, int) or \
+                attempts < 1:
+            raise CameraError(
+                f"attempts must be a positive integer, got {attempts!r}.")
+        old_mode = self._strategy.read_modulation_mode()
+        try:
+            self._strategy.set_modulation_mode("Off")
+        except Exception as exc:                     # noqa: BLE001
+            try:
+                self._strategy.set_modulation_mode(old_mode)
+            except Exception:                        # noqa: BLE001
+                pass
+            raise CameraError(
+                f"Could not switch SignalGeneratorModulationMode Off for "
+                f"offset acquisition: {exc}") from exc
+        self._offset_saved_modulation = old_mode
+        self._offset_restore_pending = True
+        self._state = SessionState.CALIBRATING
+        self._last_error = None
+        self._offset_attempts = int(attempts)
+        return {"attempts": int(attempts), "saved_modulation_mode": old_mode}
+
+    def acquire_offset_sample(self) -> LockInOffsetSample:
+        """One calibration burst; returns the **last retained** I/Q frame pair."""
+        self._require((SessionState.CALIBRATING,))
+        if self._camera is None or \
+                not isinstance(self._strategy, LockInStrategy) or \
+                not isinstance(self._config, LockInConfig):
+            raise CameraStateError("Not connected to a lock-in camera.")
+        try:
+            burst = self._strategy.acquire_burst(
+                self._camera, self._config, self._fetch_timeout_s)
+            i_frame, q_frame = select_offset_frame_pair(burst.iq)
+            return LockInOffsetSample(
+                i_frame=i_frame, q_frame=q_frame,
+                raw_planes=int(burst.raw_planes),
+                leading_frames_discarded=int(
+                    burst.leading_frames_discarded))
+        except CameraStopError as exc:
+            self._acquisition_stop_failed = True
+            self._state = SessionState.ERROR
+            self._last_error = str(exc)
+            raise
+        except Exception as exc:                     # noqa: BLE001
+            self._last_error = str(exc)
+            raise
+
+    def _restore_offset_modulation(self) -> None:
+        saved = self._offset_saved_modulation
+        try:
+            self._strategy.set_modulation_mode(saved)
+        except Exception as exc:                     # noqa: BLE001
+            self._state = SessionState.ERROR
+            self._last_error = (
+                f"Failed to restore SignalGeneratorModulationMode={saved!r} "
+                f"after offset acquisition: {exc}. The generator state may "
+                f"not be restored; close() and reconnect before acquiring.")
+            raise CameraError(self._last_error) from exc
+        self._offset_restore_pending = False
+        self._offset_saved_modulation = None
+        try:
+            self._strategy.refresh_led_readback()
+        except Exception:                            # noqa: BLE001
+            pass
+
+    def abort_offset_acquisition(self) -> None:
+        """Cancel calibration and restore the saved modulation mode."""
+        if not self._offset_restore_pending:
+            return
+        if self._strategy is None:
+            self._offset_restore_pending = False
+            self._offset_saved_modulation = None
+            return
+        self._restore_offset_modulation()
+        if self._state is SessionState.CALIBRATING or (
+                self._state is SessionState.ERROR
+                and not self._acquisition_stop_failed):
+            self._state = SessionState.IDLE
+            self._last_error = None
+
+    def finish_offset_acquisition(self, i_sum=None, q_sum=None,
+                                  successful_captures: int = 0,
+                                  attempted_captures: int = 0
+                                  ) -> LockInOffsetMap | None:
+        """Restore modulation, then install the averaged map atomically.
+
+        ``i_sum``/``q_sum`` are per-pixel sums over successful captures and
+        are divided by the actual successful count. A zero-success attempt
+        returns None and leaves the previous map untouched. If a stop failure
+        left the session in ERROR, modulation is restored but no map is
+        installed and the ERROR state is preserved.
+        """
+        if not self._offset_restore_pending:
+            raise CameraStateError("No offset acquisition is in progress.")
+        if self._state not in (SessionState.CALIBRATING, SessionState.ERROR):
+            raise CameraStateError(
+                f"Cannot finish offset acquisition while "
+                f"{self._state.value}.")
+        prior_state = self._state
+        self._restore_offset_modulation()
+        if prior_state is not SessionState.CALIBRATING:
+            # A prior stop failure keeps its ERROR state; do not install.
+            # (An ERROR that only came from an earlier restore failure is now
+            # recovered because the restore succeeded.)
+            if not self._acquisition_stop_failed:
+                self._state = SessionState.IDLE
+                self._last_error = None
+            return None
+        if isinstance(successful_captures, bool) or \
+                not isinstance(successful_captures, int) or \
+                successful_captures < 0:
+            self._state = SessionState.IDLE
+            self._last_error = "Invalid offset capture count."
+            raise CameraError(self._last_error)
+        if isinstance(attempted_captures, bool) or \
+                not isinstance(attempted_captures, int) or \
+                attempted_captures < successful_captures:
+            self._state = SessionState.IDLE
+            self._last_error = (
+                "attempted_captures must be >= successful_captures.")
+            raise CameraError(self._last_error)
+        if successful_captures == 0:
+            self._state = SessionState.IDLE
+            self._last_error = (
+                f"Offset acquisition failed: 0 of {attempted_captures} "
+                f"captures succeeded; the previous map is unchanged.")
+            return None
+        try:
+            expected = self._expected_lockin_shape()
+            for name, value in (("i_sum", i_sum), ("q_sum", q_sum)):
+                if not isinstance(value, np.ndarray) or value.ndim != 2 or \
+                        value.shape != expected:
+                    raise CameraError(
+                        f"{name} must be a 2-D array with shape {expected}, "
+                        f"got {getattr(value, 'shape', type(value).__name__)}.")
+                if not np.all(np.isfinite(value)):
+                    raise CameraError(f"{name} contains non-finite values.")
+            config = self._config
+            assert isinstance(config, LockInConfig)
+            assert isinstance(self._strategy, LockInStrategy)
+            offset_i = (np.asarray(i_sum, dtype=np.float64)
+                        / float(successful_captures)).copy()
+            offset_q = (np.asarray(q_sum, dtype=np.float64)
+                        / float(successful_captures)).copy()
+            offset_map = LockInOffsetMap(
+                map_id=uuid.uuid4().hex,
+                offset_i=offset_i,
+                offset_q=offset_q,
+                created_at_s=time.time(),
+                attempted_captures=int(attempted_captures),
+                successful_captures=int(successful_captures),
+                selected_frame_policy=OFFSET_FRAME_POLICY,
+                camera_identity=self._camera_identity,
+                applied_config=asdict(config),
+                readback=dict(self._strategy.readback),
+                raw_shape=self._raw_shape,
+                crop_pixels=int(config.crop_pixels),
+                led_settings=dict(
+                    self._strategy.readback.get("led_settings") or {}),
+                notes=(
+                    "per-pixel I/Q baseline; last retained frame from each "
+                    "successful capture; divided by actual successful count",
+                    "internal SignalGeneratorModulationMode was Off during "
+                    "capture and restored afterwards",
+                    "lock-in I/Q profile map only; not intensity/phase/gain "
+                    "calibration",
+                ),
+            )
+            self._offset_map = offset_map
+            self._state = SessionState.IDLE
+            self._last_error = None
+            return offset_map
+        except Exception as exc:                     # noqa: BLE001
+            self._state = SessionState.IDLE
+            self._last_error = str(exc)
+            raise
 
     # ---- acquire -----------------------------------------------------
     def acquire_once(self) -> AcquisitionPacket | LockInPacket:
@@ -542,6 +842,9 @@ class CameraSession:
         """Stop acquisition. Safe to call when already stopped."""
         if self._state is SessionState.DISCONNECTED:
             return
+        if self._offset_restore_pending:
+            # Cancelling a calibration must also restore the generator mode.
+            self.abort_offset_acquisition()
         # ERROR 不是"正在采集"，stop() 既没必要也**不该**改写它 ——
         # 之前无条件设 STOPPING，把"配置写了一半"这条信息抹掉了。
         if self._state is SessionState.ERROR:
@@ -589,6 +892,12 @@ class CameraSession:
         # 释放 —— 否则 close() 之后还留着一个打开的相机，而状态看起来
         # 已经断开。
         try:
+            if self._offset_restore_pending:
+                self.abort_offset_acquisition()
+        except Exception as exc:                     # noqa: BLE001
+            self._last_error = (
+                f"offset modulation restore failed during close: {exc}")
+        try:
             self.stop()
         except Exception as exc:                     # noqa: BLE001
             self._last_error = f"stop() failed during close: {exc}"
@@ -598,6 +907,12 @@ class CameraSession:
             self._config = None
             self._strategy = None
             self._acquisition_stop_failed = False
+            self._camera_identity = None
+            self._raw_shape = None
+            self._offset_map = None
+            self._offset_enabled = False
+            self._offset_restore_pending = False
+            self._offset_saved_modulation = None
 
     def _cleanup_handles(self) -> None:
         camera, self._camera = self._camera, None

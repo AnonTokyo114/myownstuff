@@ -44,6 +44,10 @@ class SimulatedSession:
         return self._session.config
 
     @property
+    def mode(self) -> str | None:
+        return self._session.mode
+
+    @property
     def session_revision(self) -> int:
         return self._session.session_revision
 
@@ -77,6 +81,25 @@ class SimulatedSession:
 
     def acquire_once(self):
         return self._session.acquire_once()
+
+    # ---- lock-in offset (same surface as CameraSession) ---------------
+    def set_offset_correction_enabled(self, enabled: bool) -> bool:
+        return self._session.set_offset_correction_enabled(enabled)
+
+    def begin_offset_acquisition(self, attempts: int = 10) -> dict:
+        return self._session.begin_offset_acquisition(attempts)
+
+    def acquire_offset_sample(self):
+        return self._session.acquire_offset_sample()
+
+    def finish_offset_acquisition(self, i_sum=None, q_sum=None,
+                                  successful_captures: int = 0,
+                                  attempted_captures: int = 0):
+        return self._session.finish_offset_acquisition(
+            i_sum, q_sum, successful_captures, attempted_captures)
+
+    def abort_offset_acquisition(self) -> None:
+        self._session.abort_offset_acquisition()
 
     def stop(self) -> None:
         self._session.stop()

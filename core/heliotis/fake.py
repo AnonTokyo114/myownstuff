@@ -95,6 +95,13 @@ class FakeCamera:
         # 帧数由**节点**决定，和真实相机一样。独立字段会让"配置 8 帧、
         # 只生成 4 帧"成为默认行为，而不是一次注入的故障。
         self.node_map.AcquisitionBurstFrameCount.value = max(4, n_frames)
+        # Internal signal-generator defaults, used by offset calibration
+        # (save/restore SignalGeneratorModulationMode) and its LED readback.
+        self.node_map.SignalGeneratorModulationMode.value = "On"
+        self.node_map.SignalGeneratorAmplitude.value = 50.0
+        self.node_map.SignalGeneratorOffset.value = 0.0
+        self.node_map.SignalGeneratorFrequency.value = 10000.0
+        self.node_map.LightControllerSource.value = "SignalGenerator"
         self.remote_device = FakeRemoteDevice(self.node_map)
         self._rng = np.random.default_rng(seed)
         self._height = height

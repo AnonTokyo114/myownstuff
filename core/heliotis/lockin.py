@@ -27,12 +27,29 @@ from core.heliotis.models import (
     CameraError,
     CameraStopError,
     LockInConfig,
+    LockInOffsetMap,
     decode_rawiq_blocks,
 )
 
 #: Firmware up to and including this version masks two leading frames in each
 #: burst (legacy driver rule; both Heliotis reference examples discard them).
 _FIRMWARE_WITH_EMPTY_LEADING = (1, 9, 2)
+
+#: The legacy offset estimator keeps only this selected frame pair per capture.
+OFFSET_FRAME_POLICY = "last_retained_frame_per_capture"
+
+#: Config fields that must match for an offset map to be reusable.
+OFFSET_MATCH_FIELDS = (
+    "time_constant_periods",
+    "coupling",
+    "burst_frames",
+    "reference_source_type",
+    "reference_source_signal",
+    "reference_frequency_scaler",
+    "measurement_initiation_mode",
+    "measurement_trigger_source",
+    "crop_pixels",
+)
 
 
 def leading_frames_for_firmware(version) -> int:
@@ -111,6 +128,221 @@ def prepare_iq(blocks, *, leading_frames: int = 0,
         i_stack = i_stack[:, crop_pixels:-crop_pixels, :]
         q_stack = q_stack[:, crop_pixels:-crop_pixels, :]
     return np.stack([i_stack, q_stack]).astype(np.float64, copy=True)
+
+
+# ----------------------------------------------------------------------
+# Offset estimation, correction and derived views (pure functions).
+# ----------------------------------------------------------------------
+def offset_map_differences(offset_map: LockInOffsetMap, config,
+                           *, camera_identity=None, raw_shape=None,
+                           cropped_shape=None, readback=None) -> dict:
+    """Fields where an offset map no longer matches the current lock-in state.
+
+    Returns an empty dict when the map is compatible. Tolerances follow the
+    legacy ``is_offset_map_stale``: 1 Hz reference frequency, 0.01 sensitivity,
+    1.0 LED amplitude/offset percent; time constant, coupling, burst geometry
+    and reference-source/trigger settings must match exactly.
+    """
+    differences: dict = {}
+    if not isinstance(config, LockInConfig):
+        differences["mode"] = ("lockin", None)
+        return differences
+    applied = dict(offset_map.applied_config or {})
+
+    def compare(name, acquired, current, *, tolerance=0.0):
+        if acquired is None or current is None:
+            if acquired != current:
+                differences[name] = (acquired, current)
+            return
+        if tolerance:
+            if abs(float(acquired) - float(current)) > tolerance:
+                differences[name] = (acquired, current)
+        elif acquired != current:
+            differences[name] = (acquired, current)
+
+    compare("ref_frequency_hz", applied.get("ref_frequency_hz"),
+            config.ref_frequency_hz, tolerance=1.0)
+    compare("sensitivity", applied.get("sensitivity"),
+            config.sensitivity, tolerance=0.01)
+    compare("expected_frequency_deviation",
+            applied.get("expected_frequency_deviation"),
+            config.expected_frequency_deviation, tolerance=1e-9)
+    for field in OFFSET_MATCH_FIELDS:
+        compare(field, applied.get(field), getattr(config, field))
+
+    if offset_map.camera_identity != camera_identity:
+        differences["camera_identity"] = (offset_map.camera_identity,
+                                          camera_identity)
+    if raw_shape is not None and offset_map.raw_shape is not None:
+        if tuple(offset_map.raw_shape) != tuple(raw_shape):
+            differences["raw_shape"] = (offset_map.raw_shape,
+                                        tuple(raw_shape))
+    if cropped_shape is not None:
+        if tuple(offset_map.shape) != tuple(cropped_shape):
+            differences["cropped_shape"] = (offset_map.shape,
+                                            tuple(cropped_shape))
+
+    map_readback = offset_map.readback or {}
+    current_readback = readback or {}
+    map_fw = map_readback.get("firmware_version")
+    current_fw = current_readback.get("firmware_version")
+    if map_fw is not None and current_fw is not None and \
+            str(map_fw) != str(current_fw):
+        differences["firmware_version"] = (map_fw, current_fw)
+    map_led = offset_map.led_settings or {}
+    current_led = current_readback.get("led_settings") or {}
+    for key in ("amplitude", "offset"):
+        acquired = map_led.get(key)
+        current = current_led.get(key)
+        if acquired is not None and current is not None:
+            compare(f"led_{key}", acquired, current, tolerance=1.0)
+    return differences
+
+
+def select_lockin_frame(iq, channel: str, frame_index: int = -1) -> np.ndarray:
+    """Return an owned copy of one raw I or Q frame (2-D, float64)."""
+    if channel not in ("I", "Q"):
+        raise CameraError(f"channel must be 'I' or 'Q', got {channel!r}.")
+    array = np.asarray(iq)
+    if array.ndim != 4 or array.shape[0] != 2:
+        raise CameraError(
+            f"expected I/Q stack (2, frames, rows, cols), got {array.shape}.")
+    index = 0 if channel == "I" else 1
+    try:
+        frame = array[index][frame_index]
+    except IndexError as exc:
+        raise CameraError(
+            f"frame index {frame_index} is outside the {array.shape[1]}-frame "
+            f"stack.") from exc
+    return np.array(frame, dtype=np.float64, copy=True)
+
+
+def apply_offset_correction(iq, offset_map: LockInOffsetMap) -> np.ndarray:
+    """Subtract a per-pixel offset map from every I/Q frame (owned copy).
+
+    The raw stack is never modified. Each 2-D map applies to its own channel
+    (``offset_i`` to I, ``offset_q`` to Q), identical on every retained frame.
+    """
+    array = np.asarray(iq)
+    if array.ndim != 4 or array.shape[0] != 2:
+        raise CameraError(
+            f"expected I/Q stack (2, frames, rows, cols), got {array.shape}.")
+    if tuple(offset_map.shape) != tuple(array.shape[2:]):
+        raise CameraError(
+            f"offset map shape {offset_map.shape} does not match the I/Q "
+            f"frame geometry {array.shape[2:]}. Do not resize or transpose a "
+            f"map from another profile; reacquire it.")
+    i_corrected = (array[0].astype(np.float64, copy=True)
+                   - offset_map.offset_i[np.newaxis, :, :])
+    q_corrected = (array[1].astype(np.float64, copy=True)
+                   - offset_map.offset_q[np.newaxis, :, :])
+    return np.stack([i_corrected, q_corrected])
+
+
+def corrected_channel_frame(iq, offset_map: LockInOffsetMap,
+                            channel: str, frame_index: int = -1) -> np.ndarray:
+    """One corrected I or Q frame, avoiding a full-stack corrected copy."""
+    frame = select_lockin_frame(iq, channel, frame_index)
+    offset = (offset_map.offset_i if channel == "I"
+              else offset_map.offset_q)
+    if frame.shape != offset.shape:
+        raise CameraError(
+            f"offset map shape {offset.shape} does not match the I/Q frame "
+            f"geometry {frame.shape}; reacquire the map.")
+    return frame - offset
+
+
+def derive_amplitude_phase(i_frame, q_frame, *,
+                           min_amplitude: float = 0.0
+                           ) -> tuple[np.ndarray, np.ndarray]:
+    """``hypot(I, Q)`` and ``atan2(Q, I)`` for one displayed frame.
+
+    Both outputs are float64. Amplitude is in uncalibrated a.u. Phase is in
+    radians in ``[-pi, pi]`` with the legacy ``atan2(Q, I)`` sign convention.
+    Phase is set to NaN where amplitude is at or below ``min_amplitude``
+    (default 0 masks only exact-zero amplitude); masked pixels are flagged by
+    NaN in this derived display/export array only — the raw packet is never
+    changed. Apply any offset correction before calling this function.
+    """
+    i = np.asarray(i_frame, dtype=np.float64)
+    q = np.asarray(q_frame, dtype=np.float64)
+    if i.shape != q.shape or i.ndim != 2:
+        raise CameraError(
+            f"I/Q frames must be 2-D with equal shape, got {i.shape} and "
+            f"{q.shape}.")
+    threshold = float(min_amplitude)
+    if not np.isfinite(threshold) or threshold < 0:
+        raise CameraError(
+            f"min_amplitude must be a finite non-negative number, got "
+            f"{min_amplitude!r}.")
+    amplitude = np.hypot(i, q)
+    phase = np.arctan2(q, i)
+    phase = np.where(amplitude > threshold, phase, np.nan)
+    return amplitude, phase
+
+
+def select_offset_frame_pair(iq) -> tuple[np.ndarray, np.ndarray]:
+    """The legacy per-capture offset sample: the last retained I/Q frame pair.
+
+    Returns owned float64 2-D copies. Earlier frames of the burst are ignored
+    by this estimator (they were already fetched, but only the final frame of
+    each channel is averaged across captures).
+    """
+    array = np.asarray(iq)
+    if array.ndim != 4 or array.shape[0] != 2 or array.shape[1] < 1:
+        raise CameraError(
+            f"expected I/Q stack (2, frames, rows, cols), got {array.shape}.")
+    i_frame = np.array(array[0, -1], dtype=np.float64, copy=True)
+    q_frame = np.array(array[1, -1], dtype=np.float64, copy=True)
+    if i_frame.shape != q_frame.shape:
+        raise CameraError(
+            f"I/Q frame shapes differ: {i_frame.shape} vs {q_frame.shape}.")
+    return i_frame, q_frame
+
+
+class OffsetAccumulator:
+    """Streaming sums for the legacy final-frame-per-capture offset estimator.
+
+    One sample is added per **successful burst-capture attempt** (the final
+    retained I/Q frame pair from that burst). The caller passes the totals to
+    the session, which divides by ``successful`` to obtain the per-pixel maps.
+    """
+
+    def __init__(self) -> None:
+        self._sum_i: np.ndarray | None = None
+        self._sum_q: np.ndarray | None = None
+        self.successful_captures = 0
+        self.attempted_captures = 0
+
+    def add_failure(self) -> None:
+        self.attempted_captures += 1
+
+    def add_sample(self, i_frame, q_frame) -> None:
+        i = np.asarray(i_frame, dtype=np.float64)
+        q = np.asarray(q_frame, dtype=np.float64)
+        if i.shape != q.shape or i.ndim != 2:
+            raise CameraError(
+                f"I/Q frames must be 2-D with equal shape, got {i.shape} and "
+                f"{q.shape}.")
+        if not (np.all(np.isfinite(i)) and np.all(np.isfinite(q))):
+            raise CameraError("offset sample contains non-finite values.")
+        if self._sum_i is None:
+            self._sum_i = np.zeros_like(i)
+            self._sum_q = np.zeros_like(q)
+        elif self._sum_i.shape != i.shape:
+            raise CameraError(
+                f"offset sample shape changed from {self._sum_i.shape} to "
+                f"{i.shape}.")
+        self._sum_i += i
+        self._sum_q += q
+        self.successful_captures += 1
+        self.attempted_captures += 1
+
+    def totals(self) -> tuple[np.ndarray | None, np.ndarray | None,
+                              int, int]:
+        return (None if self._sum_i is None else self._sum_i.copy(),
+                None if self._sum_q is None else self._sum_q.copy(),
+                self.successful_captures, self.attempted_captures)
 
 
 @dataclass(frozen=True)
@@ -223,9 +455,52 @@ class LockInStrategy:
             discard = int(config.burst_frames) - 1
         readback["leading_frames_discarded"] = int(discard)
         readback["crop_pixels"] = int(config.crop_pixels)
+        try:
+            readback["led_settings"] = self.read_led_status()
+        except Exception:                            # noqa: BLE001
+            readback["led_settings"] = {}
         self.leading_frames_discarded = int(discard)
         self.readback = readback
         return dict(readback)
+
+    # ------------------------------------------------------------------
+    def read_modulation_mode(self) -> str:
+        """Saved/restored around offset acquisition (owner thread only)."""
+        value = self._node.SignalGeneratorModulationMode.value
+        if not isinstance(value, str) or not value:
+            raise CameraError(
+                "The camera did not report SignalGeneratorModulationMode; "
+                "cannot safely save/restore it for offset acquisition.")
+        return value
+
+    def set_modulation_mode(self, mode: str) -> None:
+        if not isinstance(mode, str) or not mode:
+            raise CameraError(
+                f"Invalid SignalGeneratorModulationMode {mode!r}.")
+        self._node.SignalGeneratorModulationMode.value = mode
+
+    def read_led_status(self) -> dict:
+        """Light-controller/signal-generator readbacks used for map matching."""
+        node = self._node
+        status: dict = {}
+        try:
+            status["on"] = (
+                node.LightControllerSource.value == "SignalGenerator")
+        except Exception:                            # noqa: BLE001
+            status["on"] = None
+        for key, node_name in (
+                ("frequency", "SignalGeneratorFrequency"),
+                ("amplitude", "SignalGeneratorAmplitude"),
+                ("offset", "SignalGeneratorOffset"),
+                ("mode", "SignalGeneratorModulationMode")):
+            try:
+                status[key] = getattr(node, node_name).value
+            except Exception:                        # noqa: BLE001
+                status[key] = None
+        return status
+
+    def refresh_led_readback(self) -> None:
+        self.readback["led_settings"] = self.read_led_status()
 
     # ------------------------------------------------------------------
     def sensor_shape(self) -> tuple[int, int]:

@@ -482,3 +482,118 @@ class LockInPacket:
             f"I/Q {self.iq.shape[0]}x{self.shape[0]} frames "
             f"{self.shape[1]}x{self.shape[2]} "
             f"[{finite.min():.4g}, {finite.max():.4g}] a.u.")
+
+
+@dataclass(frozen=True)
+class LockInOffsetSample:
+    """The last retained I/Q frame pair from one offset-calibration capture."""
+
+    i_frame: np.ndarray
+    q_frame: np.ndarray
+    raw_planes: int = 0
+    leading_frames_discarded: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("i_frame", "q_frame"):
+            frame = getattr(self, name)
+            if not isinstance(frame, np.ndarray) or frame.dtype != np.float64:
+                raise CameraError(f"{name} must be a float64 ndarray.")
+            if frame.ndim != 2:
+                raise CameraError(f"{name} must be 2-D, got {frame.shape}.")
+            if not np.all(np.isfinite(frame)):
+                raise CameraError(f"{name} contains non-finite values.")
+        if self.i_frame.shape != self.q_frame.shape:
+            raise CameraError(
+                f"I/Q frame shapes differ: {self.i_frame.shape} vs "
+                f"{self.q_frame.shape}.")
+
+
+@dataclass(frozen=True)
+class LockInOffsetMap:
+    """Per-pixel I/Q baseline estimated from offset-calibration captures.
+
+    Default estimator (ported from the legacy lock-in driver): take the last
+    retained I/Q frame pair from each successful burst-capture attempt, sum
+    them per pixel separately for I and Q, and divide by the actual number of
+    successful captures. Partial success is recorded honestly via the two
+    capture counts.
+
+    The map is a lock-in profile map only: it is not an intensity reference,
+    not a phase/gain calibration, and never includes the camera's own
+    leading-frame/crop logic. The arrays are full-frame cropped I/Q maps in
+    arbitrary units.
+    """
+
+    map_id: str
+    offset_i: np.ndarray
+    offset_q: np.ndarray
+    created_at_s: float
+    attempted_captures: int
+    successful_captures: int
+    selected_frame_policy: str
+    camera_identity: str | None
+    applied_config: dict
+    readback: dict = field(default_factory=dict)
+    raw_shape: tuple[int, int] | None = None
+    crop_pixels: int = CROP_PIXELS
+    led_settings: dict = field(default_factory=dict)
+    notes: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.map_id, str) or not self.map_id:
+            raise CameraError("map_id must be a non-empty string.")
+        for name in ("offset_i", "offset_q"):
+            array = getattr(self, name)
+            if not isinstance(array, np.ndarray) or array.dtype != np.float64:
+                raise CameraError(f"{name} must be a float64 ndarray.")
+            if array.ndim != 2:
+                raise CameraError(f"{name} must be 2-D, got {array.shape}.")
+            if not np.all(np.isfinite(array)):
+                raise CameraError(f"{name} contains non-finite values.")
+        if self.offset_i.shape != self.offset_q.shape:
+            raise CameraError(
+                f"I/Q offset shapes differ: {self.offset_i.shape} vs "
+                f"{self.offset_q.shape}.")
+        if isinstance(self.successful_captures, bool) or \
+                not isinstance(self.successful_captures, int) or \
+                self.successful_captures < 1:
+            raise CameraError("successful_captures must be at least 1.")
+        if isinstance(self.attempted_captures, bool) or \
+                not isinstance(self.attempted_captures, int) or \
+                self.attempted_captures < self.successful_captures:
+            raise CameraError(
+                "attempted_captures must be an integer >= successful_captures.")
+        if not isinstance(self.selected_frame_policy, str) or \
+                not self.selected_frame_policy:
+            raise CameraError("selected_frame_policy must be a non-empty string.")
+        if self.raw_shape is not None:
+            object.__setattr__(self, "raw_shape",
+                               tuple(int(v) for v in self.raw_shape))
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (int(self.offset_i.shape[0]), int(self.offset_i.shape[1]))
+
+    @property
+    def partial(self) -> bool:
+        return self.successful_captures < self.attempted_captures
+
+    def metadata(self) -> dict:
+        """JSON-friendly description without the pixel arrays."""
+        return {
+            "map_id": self.map_id,
+            "created_at_s": self.created_at_s,
+            "attempted_captures": self.attempted_captures,
+            "successful_captures": self.successful_captures,
+            "partial": self.partial,
+            "selected_frame_policy": self.selected_frame_policy,
+            "camera_identity": self.camera_identity,
+            "applied_config": dict(self.applied_config),
+            "readback": dict(self.readback),
+            "raw_shape": (None if self.raw_shape is None
+                          else list(self.raw_shape)),
+            "cropped_shape": list(self.shape),
+            "crop_pixels": self.crop_pixels,
+            "led_settings": dict(self.led_settings),
+            "notes": list(self.notes),
+        }
