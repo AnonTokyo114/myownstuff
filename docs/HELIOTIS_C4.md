@@ -2,7 +2,7 @@
 
 这份文档记录**已实现到哪一步**、**怎么在没有相机的情况下跑**、以及**接真机前必须先做的事**。
 
-当前状态：**Stage 0/1/2 已完成**。Stage 2 的 intensity 窗口已通过初次真机检查（2026-12-16 报告；**实验室 checkout 的 commit SHA 未记录**，不要把它归到某个 release）。Stage 3 lock-in 的**后端 Milestone 1**（`LockInConfig` + 独立策略 + 模拟器 + 诊断脚本）已加入；lock-in UI、真机 I/Q 采集和光学标定还没做。
+当前状态：**Stage 0/1/2 已完成**；Stage 2 后续（时间戳、单一活动显示）用户回复“part 2 good”。lock-in 默认 profile 已通过第一次真机采集/重连检查（2026-12-17 报告；**实验室实际 checkout 的 commit SHA 未记录**，reviewed reference 为 `f18be30`）。**Stage 3 Milestone 2**：Intensity/Lock-in 选择、I/Q 与振幅/相位显示、NPZ+JSON 导出、offset 采集/校正已实现并通过模拟器/离线测试，**lock-in GUI 与 offset 尚未真机验证**，光学相位/增益标定仍未做。
 
 ## 目录
 
@@ -95,21 +95,22 @@ python -m devicegui.camera_app
 
 | 控件 | 说明 |
 |---|---|
-| **Mode** | **Simulated (no SDK)** 或 **Hardware (Harvesters)**。默认模拟；硬件失败会报错，**不会**静默退回模拟 |
+| **Connection** | **Simulated (no SDK)** 或 **Hardware (Harvesters)**。默认模拟；硬件失败会报错，**不会**静默退回模拟 |
+| **Acquisition** | **Intensity** 或 **Lock-in**。与 Connection 独立；连接中切换会先停预览、释放旧 profile、在 teardown 确认后按新配置重连 |
 | **Camera identity** | 默认 `192.168.2.78`，精确匹配 |
 | **GenTL producer** | 显示 `DIAPHUS_GENTL64_FILE` 当前值（没设会提示） |
 | **Connect / Disconnect** | 打开或释放相机 |
-| **Start preview / Stop** | 连续采集 burst |
-| **Reference frequency / Exposure** | 频率（305–135000 Hz）和曝光（µs） |
-| **Contrast** | 显示对比度（×）。紧挨频率/曝光放在设置区，但**只影响显示**、立即生效，不需要 Apply |
-| **Apply** | 把当前值写进设备；**已应用** 和 **未提交编辑** 分开显示 |
+| **Start preview / Stop** | 连续采集 burst；offset 采集期间 Stop 会取消校准并恢复调制 |
+| **Reference frequency / Exposure** | intensity：频率（305–135000 Hz）和曝光（µs） |
+| **Contrast** | 显示对比度（×），在 Display 区；**只影响显示**、立即生效，不需要 Apply |
+| **Apply** | 把当前值写进设备；**已应用** 和 **未提交编辑** 分开显示（Intensity 与 Lock-in 各有独立配置） |
 
-固定为实验室验证过的配置：**4 个逻辑帧 × 100 个周期**。
+Intensity 固定为实验室验证过的 **4 个逻辑帧 × 100 个周期**；Lock-in 使用自己的配置（默认 10000 Hz、0.5、10 periods、DC、20 帧、Internal/Internal）。
 
 ### 图像与显示设置
 
 - 显示的是**有符号的 float64** 差值（**保留负值**），单位 **a.u.**，不是功率。
-- 渲染用 packet 自己的几何：**真机 502 × 542**（512 行上下各裁 5），**模拟器 54 × 80**。
+- 渲染用 packet 自己的几何：intensity 真机 **502 × 542**（raw 512×542 上下各裁 5）、lock-in 真机 **532 × 512**（raw 542×512 上下各裁 5）；模拟器两种 profile 都是 54 × 80。不要跨 profile 强制转置或二次裁剪。
 - 画布保持**像素等比例**（aspect equal），圆不会被拉成椭圆；主窗口和 pop out 一致。
 - 左侧控制区在竖直滚动区里，右侧是状态/图像/日志 —— 窗口约 840 px 高即可，不会把图像挤出屏幕。
 - 控制区内容宽度缩到 420 px（标签缩短、按钮分行、producer 用只读单行框），默认 1120 px 窗口下不需要横向滚动。
@@ -126,7 +127,7 @@ python -m devicegui.camera_app
 - **ROI**：在图像上左键拖一个矩形 → 显示行/列范围、像素数、mean/std/min/max a.u.；
   **Clear ROI** 清除。ROI 坐标跟着图像像素走，换帧后统计自动更新。
 - **Pop out（单一活动显示）**：弹出的窗口是**同一个图像视图的宿主**（只有一个 FigureCanvas）。弹出时图像移动到 popout，主窗口显示 “Display is in the popout window.” 和 **Return to window**；关闭 popout 或点 Return 会把图像立即移回主窗口。转移不停止采集、不重连、不重置 burst；配色、范围/对比度、ROI 和当前视图范围保持不变；ROI 在哪个窗口都能拖；**PNG** 导出使用当前活动视图，**NPY** 始终存未修改的 packet。关闭主窗口会关闭 popout 并走异步相机清理；只关 popout 不碰相机。
-- **Save image…（PNG）** 和 **Save data…（NPY，有符号 float64 原数组）**。
+- **Save image…（PNG）** 保存当前活动视图；intensity 的 **Save data…** 存有符号 float64 NPY 原数组；lock-in 的 **Save burst…** 存完整 I/Q 的 NPZ + JSON（见 Stage 3）。
 - 所有显示操作**只改 matplotlib 的 vmin/vmax/cmap**，不改 packet 数据。
 - 日志每条带本地 `[HH:MM:SS]` 时间戳，写入时生成一次；重绘历史不会改旧条目的时间。200 条上限不变，**不逐帧记日志**。这是 PC 上收到/显示消息的时间，**不是传感器时间戳**，不能用于 lock-in 相位或帧间时序。
 
@@ -166,8 +167,8 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 
 - 上传的 `heliotis-intensity.npy` 独立检查：`(502, 542)`、float64、2,176,800 字节、全部有限，min −26 / max +10 a.u.、mean −0.4156584、总体 std 1.6439825、SHA-256 `a9e70c5aa62b5346a7eb900f02769a19ae460f7212361f7be724932457989d86`。NPY 只含数组，不含采集元数据。
 - **证据限制**：实验室实际运行的 commit SHA 未记录；没有原始截图文件；没有量化 FPS/内存/运行时长；ROI 拖动、手动锁定范围/对比度、显示前后 NPY 成对比较在该次硬件会话中**没有明确确认**（这些有离线测试）；曝光时间是命令被接受且预览继续，不是独立计量；没有测试其他参考频率/burst 长度、lock-in 或光学相位/增益标定。
-- **真机检查之后才实现的改动**：popout 单视图/Return 和时间戳日志。它们只有离线测试，需要在下次硬件回归里确认。
-- 后续补测：上述未明确确认的 GUI 项、paired stopped-frame NPY 对比、带记录的连续运行时长/内存、popout/return + ROI + 范围/对比度 + 两种导出、以及关窗/重开回归。
+- **2026-12-17 反馈**：用户对 Stage 2 后续检查（`[HH:MM:SS]` 时间戳、popout 单视图与返回、预览不停止、popout 内 ROI/配色）回复 **“part 2 good”**；没有新截图或逐控件遥测。lock-in 真机测试后用户重新打开 low-level intensity 模式并报告 **“it worked”**（初检，时长/重复次数未记录）。
+- 证据限制仍成立：实际 checkout SHA 未记录；ROI/锁定范围/对比度/paired NPY 的硬件对照、量化 FPS/内存/时长、其他参考频率与 burst 长度仍未验证。
 
 ### 还没做的
 
@@ -177,12 +178,31 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 - **相位/增益校准** —— 捕获是静态的、无源 ID，I/Q 的绝对物理标签没确认
 - 上面列出的**那次硬件会话未明确确认的 GUI 项**（ROI、手动范围/对比度、paired NPY）
 
-## Stage 3：lock-in 后端（Milestone 1）
+## Stage 3：lock-in（Milestone 1 + 2）
 
-**只实现了后端 + 模拟器 + 诊断入口**；没有 lock-in UI，也没有在真机上跑过。
-Hardware/Simulated 和 acquisition mode 是分开的：`CameraSession.connect()` 接收
-`IntensityConfig`（默认）或 `LockInConfig` 来选择模式；一个连接内不能切换模式，
-要关闭后重连（UI 以后也必须先停采集、释放旧 profile 再重初始化）。
+默认 lock-in profile 已通过第一次真机采集/重连检查；Milestone 2 的 GUI、I/Q 显示、导出、
+offset 采集/校正和未标定振幅/相位视图已实现并通过模拟器/离线测试，**尚未在真机上验证**。
+Hardware/Simulated 与 acquisition mode（Intensity / Lock-in）是两个独立选择。
+
+### 第一次真机结果（2026-12-17 报告）
+
+- 两次运行：**1 轮**和**3 轮** `connect → acquire 一个 burst → close`。两份原始 JSON 都
+  `ok=true`、`error=null`、`cleanup_error=null`，completed 分别为 1/1 和 3/3；合计
+  **4 次连接、4 个 burst**，每个连接只采一个 burst。之后用户重新打开 low-level intensity
+  并报告 `it worked`（初检）。
+- 默认配置：**10000 Hz** 请求与实际读回一致、sensitivity 0.5、time constant 10 periods、
+  DC coupling、20 logical frames、Internal reference、Internal RecordingStart、
+  FrameStart software trigger；firmware **1.12.0**；camera FrameRate 读回 1000 fps；
+  40 raw planes；leading frames discarded 0。
+- 原始几何 **542×512** → 裁剪后 I/Q **`(2, 20, 532, 512)` float64**；这与 intensity 的
+  502×542 不同，**不要强制转置/再次裁剪**；视图和导出总是用 packet 自己的几何。
+- JSON 的 `generated_at` 为 `2026-12-17T06:37:37` 与 `2026-12-17T06:40:23`（无时区后缀）。
+  实验室实际 checkout 的 commit SHA 未提供；reviewed reference 为 `f18be30`。原始 I/Q
+  数组未上传，只有形状/范围/设置摘要（例如 cycle 1 I 529..672、Q 538..683）。
+- **仍未验证**：同一连接连续多个 burst（诊断脚本每轮只采一个；离线 GUI/模块测试覆盖
+  多 burst 的计数器递增）、长时间 lock-in 预览、其他 reference frequency / time constant /
+  coupling / burst length、External reference 或 External RecordingStart、真实硬件故障恢复；
+  offset 采集/校正的真机结果；振幅/相位的光学响应与绝对标定；逐像素 I/Q 位级校验。
 
 ### `LockInConfig`
 
@@ -193,63 +213,105 @@ Hardware/Simulated 和 acquisition mode 是分开的：`CameraSession.connect()`
   `burst_frames`（4–900，默认 20）
 - 解调参考：`reference_source_type`（`Internal`/`External`）、
   `reference_source_signal`（External 时必填，如 `FI2`/`FI3`）、
-  `reference_frequency_scaler`（`Off`/`DivideBy4`）、
-  `expected_frequency_deviation`（%，默认 1.0）
+  `reference_frequency_scaler`（`Off`/`DivideBy4`）、`expected_frequency_deviation`（%）
 - 记录触发（与参考频率分开）：`measurement_initiation_mode`（`Internal`/`External`）、
-  `measurement_trigger_source`（External 时必填）。外部 `RecordingStart` 必须 **< 1 kHz**，
-  和 lock-in 参考频率无关；配置值本身测不了这个，诊断脚本报告节点 readback。
+  `measurement_trigger_source`（External 时必填）。外部 `RecordingStart` 硬件上限 **< 1 kHz**；
+  配置值本身测不了，GUI 和诊断都明确标注。
 - `crop_pixels`（默认 5）、`ip_address`
 
 ### 节点序列与采集
 
 `LockInStrategy`（`core/heliotis/lockin.py`）按旧驱动写：`TransferQueueMaxBlockCount=2`；
 `RecordingStart` 关、`FrameStart` 开 + `Software`；`DeviceOperationMode=LockInCam`；
-`Scan3dExtractionMethod=rawIQ`；只启用 Intensity 分量；CSR0 selector 100 = 1
-（LowLevelMode）；`LockInTargetReferenceFrequency` / `LockInSensitivity` /
+`Scan3dExtractionMethod=rawIQ`；只启用 Intensity 分量；CSR0 selector 100 = 1（LowLevelMode）；
+`LockInTargetReferenceFrequency` / `LockInSensitivity` /
 `LockInTargetTimeConstantNPeriods` / `LockInCoupling`、`AcquisitionBurstFrameCount`；
 参考源字段；`RecordingStart` 触发字段。节点写入是严格的（缺节点会报错，不静默 fallback）。
-配置后读回 `LockInActualReferenceFrequency`、`FrameRate`、`DeviceFirmwareVersion`。
+配置后读回 `LockInActualReferenceFrequency`、`FrameRate`、`DeviceFirmwareVersion`，并读取
+`LightControllerSource` / `SignalGenerator*` 作为 offset map 的匹配条件。
 
 - 每个 burst 自己 `start → TriggerSelector=FrameStart → TriggerSoftware.execute → fetch → stop`。
-- 解码沿用 `decode_rawiq_blocks`（2 个通道块 × `burst_frames` 个逻辑帧，仍是
-  `raw % 32768 // 4`）。**这是旧驱动的假设，还没有在真机 lock-in 配置下确认**；
-  intensity 的静态 fixture 不能证明它。
-- 前导帧丢弃：`DeviceFirmwareVersion <= 1.9.2` → 2 帧，否则 0；版本缺失/解析失败 → 0
-  （旧驱动行为）。**比较完整版本**（例如 `1.9.2.1` 比 `1.9.2` 新，不丢帧），记录在 packet 的 `leading_frames_discarded` 和 readback。
-- 丢弃后 `crop_pixels` 行对 I、Q **各裁一次**（同一几何）。结果是有自己的数据的
-  float64 `(2, 帧, Height−2*crop, Width)`；所有剩下的帧都保留，不只最后一帧。
-- 采集包 `LockInPacket`：`shape=(frames, rows, cols)`、`iq=(2, frames, rows, cols)`、
-  `i_stack`/`q_stack`、`readback`、`session_revision`、`burst_id`、`notes`。
-  未做 offset/相位/符号/增益校准，单位 a.u.。
-- **stop 失败**：burst 已经取到但 `camera.stop()` 失败时抛 `CameraStopError`；会话进入
-  `error`、记录 `last_error`，并**阻止继续采集**，直到一次成功的 `stop()`（或 `close()`
-  后重连）。取帧本身失败且 stop 也失败时，错误里同时包含两者；不会再报成成功/idle。
-- **start 中途失败**：`camera.start()` 也在清理保护内（SDK 可能已启动数据流）；例如
-  Harvesters 1.4.2 先开数据流再执行 AcquisitionStart，命令失败时仍会调用 `camera.stop()`。
-  如果 stop 也失败，同样抛 `CameraStopError` 并阻止继续采集。intensity 路径的 start 失败
-  也做了同样处理。
+- 解码沿用 `decode_rawiq_blocks`（2 个通道块 × `burst_frames` 个逻辑帧，`raw % 32768 // 4`）。
+  默认配置的 40 平面/形状已在真机通过；原始数组未上传，逐像素/位级验证仍缺。
+- 前导帧丢弃：`DeviceFirmwareVersion <= 1.9.2` → 2 帧，否则 0；版本缺失/解析失败 → 0；
+  **完整版本比较**（`1.9.2.1` 比 `1.9.2` 新，不丢帧）。记录在 packet 的
+  `leading_frames_discarded` 和 readback。
+- 丢弃后 `crop_pixels` 行对 I、Q **各裁一次**（同一几何）。float64
+  `(2, 帧, Height−2*crop, Width)`；保留所有剩余帧，不只最后一帧。
+- `LockInPacket`：`shape=(frames, rows, cols)`、`iq=(2, frames, rows, cols)`、`i_stack`/`q_stack`、
+  `readback`、`session_revision`、`burst_id`、`notes`。原始 packet 永远是未校正数据。
+- **stop/start 失败保护**：`camera.stop()` 失败（以及 `camera.start()` 中途失败后 stop 也失败）
+  抛 `CameraStopError`；会话进入 `error`、记录 `last_error`、**阻止继续采集**，直到成功的
+  `stop()` 或 `close()` 后重连。取帧失败与 stop 失败同时发生时两条消息都保留。
+- 诊断：`py tools\heliotis_check.py --lockin --lockin-cycles 3 --json heliotis-lockin.json`
+  报告设置、节点 readback、raw 平面/逻辑帧数、I/Q 形状与范围并支持重复 connect/close；
+  `session.close()` 的 stop/destroy/producer reset 失败记在 `last_error`，诊断会检查并把
+  清理失败判为失败。该脚本用于第一次真机检查，**不会修改仓库**。
 
-### 诊断（第一次真机检查用）
+### Milestone 2：GUI、视图、导出、offset 和振幅/相位
 
-```powershell
-py tools\heliotis_check.py --lockin --lockin-cycles 3 --json heliotis-lockin.json
-```
+**Acquisition 选择与模式切换**：Connection（Hardware/Simulated）与 Acquisition
+（Intensity/Lock-in）分开。连接中切换 Acquisition 会停预览、释放旧 profile、等待 worker
+的 disconnect/closed 确认，然后按新 profile 的独立配置重连（同一 worker 线程，不新建
+并发会话）。连接/切换/关窗期间沿用已有控件锁、generation 过滤和干净关窗流程。
 
-报告应用的配置、节点 readback（包括 `LockInActualReferenceFrequency`、`FrameRate`、
-固件、`AcquisitionBurstFrameCount`）、raw 平面数、逻辑帧数、I/Q 形状与 ranges，
-并支持重复 connect/acquire/close。`session.close()` 把 stop/destroy/producer reset 的失败
-记在 `last_error`（不抛异常），诊断会检查它；句柄释放失败不会判为 ok。
-尚未在实验室运行；使用默认 `LockInConfig`
-（10000 Hz、20 帧、crop 5 行）。第一次硬件结果要单独记录，不能把软件/模拟器的成功
-当作硬件通过。
+**Lock-in 设置与 readback**：频率、sensitivity、TC periods、coupling、burst frames、
+reference source/pin/scaler/deviation、RecordingStart mode/pin 都有独立控件；External 引脚
+必填（`LockInConfig` 校验）。界面明确标注 External reference/trigger 尚未真机验证、外部
+RecordingStart < 1 kHz；readback 显示实际参考频率、帧率、burst frames、leading discard、
+固件（缺失时只显示已有项）。默认值就是已通过真机初检的 10000 Hz / 0.5 / 10 periods / DC /
+20 frames / Internal+Internal。
 
-### Milestone 2/3 还没做
+**单一活动视图与派生视图**：仍是一个 `IntensityView`（一张 FigureCanvas）在 main/popout
+间移动。Lock-in 视图选择 I / Q / Amplitude / Phase 和**选中的 latest retained frame**
+（frame spin 在新 burst 时指向最后保留帧；完整栈保留用于导出）。I/Q 标题标明 `raw` 或
+`corrected`；所有视图按 packet 几何渲染（intensity 502×542、lock-in 532×512、模拟器
+54×80），保持方形像素、colorbar、范围/对比度/ROI/popout/清空规则。ROI 统计作用于当前
+显示帧；phase 的 NaN 掩码像素不计入统计并在标签里显示 masked 数量。Amplitude =
+`hypot(I,Q)`（未标定 a.u.）；phase = `atan2(Q,I)`（弧度，[-pi, pi]，沿用旧符号约定，
+未标定）；当 amplitude <= `Phase mask <=`（默认 0，只掩盖精确 0）时显示为 NaN。**不计算
+“整个 burst 的标量摘要”**：视图是所选帧；没有“平均 I/Q 的 amplitude”与“每帧 amplitude
+平均”的歧义。
 
-- UI 的 Intensity / Lock-in 模式选择（先停采集并释放旧 profile）
-- I/Q、振幅、相位视图；offset/符号约定；有效帧定义；burst 摘要含义（平均后 I/Q 的
-  振幅 vs 每帧振幅的平均）；相位单位/低信号掩码；NPZ+JSON 导出
-- 光学验证（调制输入、相对相位/幅度变化、低信号/背景）。软件采集成功、相对相位响应、
-  绝对标定要分开记录。
+**导出**：intensity 的 NPY/PNG 行为保持。lock-in 的 `Save burst…` 写 `.npz` + 同名 `.json`
+sidecar（并在 NPZ 内嵌 `metadata_json`，`allow_pickle=False` 可读）：`i_raw`、`q_raw` 永远为
+未校正完整栈 `(frames, rows, cols)`；仅当 offset correction 有效启用时另含 `i_corrected`、
+`q_corrected`、`offset_i`、`offset_q`。元数据包含 camera identity、applied config、
+readback（含 firmware）、requested/retained frames、raw planes、leading discard、crop、
+raw/cropped shape、burst/session revision、PC host timestamp 来源（明确不是传感器逐帧
+时间戳）、单位、通道顺序、correction enabled/effective/compatible/differences、offset map
+metadata（map id、sample counts、policy、settings、LED readbacks、created_at）以及 notes。
+`Save image…` 仍保存当前活动视图（所选通道/帧/ROI/colorbar）。
+
+**Offset（Acquire offset / Enable offset correction）**：移植旧驱动的默认估计量，不改数学：
+
+1. owner-thread 上保存 `SignalGeneratorModulationMode`，设为 `Off`，在 worker 事件循环里
+   等待 **0.5 s** 稳定（不阻塞 GUI；Stop/Close 可取消）；
+2. **逐次尝试 10 个 burst**（一次一个 burst 回到事件循环，可取消），每次成功取
+   **该 burst 最后保留的 I/Q frame pair**（early frames ignored，保持旧 `_acquire_burst_with_IQ`
+   语义）；失败尝试如实计入 attempted；从不从已校正数据取样本；
+3. 只保留 per-pixel 的 streaming sums 和计数，不保留多个 83 MiB packet 队列；结束后在
+   所有路径恢复保存的 modulation mode；restore 失败进入 error 并阻止继续采集；
+4. 若至少一次成功，除以**实际成功次数**得到 `offset_i` / `offset_q`（完整裁剪几何，例如
+   532×512；不转置/缩放）；部分成功明确标为 partial 并记录 successful/attempted；
+   0 次成功不安装 map、保留旧 map、报告失败；
+5. Enable 只在存在**兼容** map 时可用；启用后每个对应 channel 的**每一帧**减去该 channel
+   map（`I_corrected = I_raw - offset_i`，`Q_corrected = Q_raw - offset_q`）后才派生
+   amplitude/phase；原始 packet 不变；只在自己的显示/派生/导出路径做一次校正，不重复减；
+6. 兼容性匹配 camera identity、firmware、raw/cropped geometry、crop、参考源/触发/频率、
+   sensitivity、TC、coupling、burst frames 与 LED amplitude/offset（legacy tolerances：
+   1 Hz、0.01、1% LED）；已应用的配置变化使 map 变为 stale 并关闭 correction（旧 map
+   保留但状态显示 stale/differences）；仅显示变化（color map/contrast/range/ROI/popout）
+   不影响 map；reconnect/新会话不携带旧 map（需重新采集）；失败/取消保持旧 map 与真实
+   状态，不显示“active”；
+7. 关闭窗口/Disconnect 在 offset 进行中会取消校准并恢复调制；取消后不会因延迟 timer 重启
+   预览；预览仅在之前正在运行且用户没有 Stop/Close、且没有错误时恢复；配置校验在
+   CALIBRATING 状态会被拒绝（worker 也拒绝 Apply/Start preview）。
+
+**当前限制**：以上 offset/振幅/相位/GUI 路径都只有模拟器/离线测试；尚未做真机 offset
+map 采集/校正、真机 GUI 模式切换（同一连接多 burst/模式切换/关窗）、或光学幅度/相位
+验证。相位/符号/增益/光学功率仍未标定；offset 只去除 per-pixel 固定基线，不消除噪声偏差，
+也不等价于绝对相位或光功率校准。
 
 ## 没有相机怎么跑
 
@@ -428,7 +490,9 @@ python tools\heliotis_check.py --dump-nodes nodes.txt
   `(Height, Width)`，强度图上下各裁 5 行（512×542 → 502×542）。包自报的
   `(Height, Width)` 仍会被校验。
 - **已验证（2026-12-16，Stage 2 GUI 初次检查）**：Hardware 连接、实时预览、Apply、配色、popout、Stop/Start、断开/重连、PNG/NPY 导出、预览中关窗重开；证据限制见 Stage 2 节。
-- **仍待验证**：popout 单视图/Return 与时间戳日志的下一次真机回归；其他参考频率、逻辑 burst 长度、长时间连续运行；那次会话未明确确认的 ROI/锁定范围/对比度/paired NPY；lock-in 的 payload 布局、重复 I/Q 采集与光学相位/符号/增益标定。
+- **已验证（2026-12-17 报告，lock-in 默认 profile）**：1 轮 + 3 轮 connect→acquire→close（共 4 个 burst，每连接一个），10000 Hz / 0.5 / 10 periods / DC / 20 frames / Internal+Internal / firmware 1.12.0 / 1000 fps / raw 542×512 / 40 planes / I/Q (2,20,532,512)；随后 intensity 初检 reportedly OK。原始 I/Q 数组未上传；实验室 checkout SHA 未记录。
+- **用户报告**：2026-12-17 对 Stage 2 后续（时间戳、popout 单视图、ROI/配色）回复 “part 2 good”。
+- **仍待验证**：同一连接多次 burst 与长时间 lock-in 预览；lock-in GUI（模式切换、I/Q/振幅/相位显示、NPZ 导出、popout/ROI）；offset acquisition/correction 真机；其他参考频率/TC/coupling/burst 长度；External reference/trigger；光学幅度/相位/符号/增益标定；那次会话未明确确认的 ROI/锁定范围/对比度/paired NPY。
 
 ## 接下来要做的
 
@@ -436,20 +500,20 @@ python tools\heliotis_check.py --dump-nodes nodes.txt
 |---|---|---|
 | **0** | 记录实验室电脑的解释器、Harvesters/GenICam 版本、固件、Camera 身份/IP、CTI 路径 | 已完成（2026-12-15） |
 | **1** | 后端（`core/heliotis`）：解码、会话、模拟器 | 已完成，真机通过 |
-| **2** | Camera 窗口：连接 UI、模拟器、intensity 预览、显示 / ROI / 导出；popout 单视图 + 时间戳日志 | 初次真机检查通过；**popout/return、时间戳待下一次真机回归** |
-| **3** | lock-in：I/Q 包、振幅、burst 保存 | Milestone 1 后端/模拟器/诊断已加入，**未真机验证**；UI/振幅相位/导出待 Milestone 2 |
-| 4 | 时间曲线、参考/LED 控制、offset 校准 | — |
+| **2** | Camera 窗口：连接 UI、模拟器、intensity 预览、显示 / ROI / 导出；popout 单视图 + 时间戳日志 | 初次真机检查与用户后续反馈通过 |
+| **3** | lock-in：I/Q 包、offset 采集/校正、振幅/相位、burst 导出、GUI | Milestone 1 默认 profile 已真机初检；**Milestone 2 GUI/offset 待真机验证**；光学标定未做 |
+| 4 | 时间曲线、参考/LED 控制、其他分析 | — |
 
 ## 明确没做的
 
-- **lock-in UI、振幅/相位、burst 保存**（Stage 3 Milestone 2）
-- **lock-in 硬件的 payload 布局/帧数/位表示验证** —— 代码按旧驱动的 2 通道块 ×
-  `burst_frames` 假设写，`--lockin` 诊断还没在真机跑过
-- **时间曲线、参考/LED 控制、offset 校准**（Stage 4 剩余）
+- **lock-in GUI 的真机验收**（Intensity/Lock-in 切换、I/Q/振幅/相位视图、NPZ 导出、popout/ROI、关窗）
+- **offset 采集/校正的真机验收** —— 算法与模拟器测试已实现，尚未有真机 map/校正结果
+- **同一连接连续多个 lock-in burst、长时间预览、其他参考频率/TC/coupling/burst 长度**的真机验证
+- **External reference / External RecordingStart** 的真机验证（节点路径已实现，界面已标注未验证）
+- **逐像素 I/Q 位级校验** —— 2026-12-17 真机只上传了 JSON 摘要，无原始 I/Q 数组
+- **光学振幅/相位响应、绝对相位/符号/增益/光功率标定**
+- **时间曲线、参考/LED 控制、其他 Stage 4 分析**
 - **把相机暴露给 Experiment**（Later）
-- **绝对相位 / 符号 / 增益标定** —— I/Q 标签沿用旧解析器的约定，没做光学标定。
-- **更高参考频率、其他逻辑 burst 长度、长时间连续运行**的真机验证。
-- **单视图 popout/return 与时间戳日志的真机回归**（初次真机检查时还是双画布镜像 + 无时间戳）
-- **那次硬件会话未明确确认的 GUI 项**（ROI、手动锁定范围/对比度、paired NPY 比较）
+- **许可证/版权持有人/作者信息** —— 尚未确认（见 README / THIRD_PARTY_NOTICES）；未添加 LICENSE/CITATION.cff
 
 `CameraSession` 的构造函数接受 `harvester_factory`，测试用它注入 `FakeHarvester`；真机上用默认值，也就是惰性导入的那个。

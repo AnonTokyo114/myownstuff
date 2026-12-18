@@ -244,15 +244,14 @@ class Stage2FixTests(unittest.TestCase):
             lambda: page._worker is None or page._worker.gui_ready.is_set()))
 
     # 2 -----------------------------------------------------------------
-    def test_reconnect_uses_the_backend_default_not_stale_value(self):
-        """重连后后端回到默认 14000，界面不能还以为 10000。"""
+    def test_reconnect_applies_the_current_ui_config(self):
+        """连接现在会把界面选择的配置发给后端；重连后用界面值 10000。"""
         page = self.make()
         page._do_connect()
         self.assertTrue(self.wait(lambda: page._connected))
         page.exposure_spin.setValue(10000)
         page._do_apply()
         self.assertTrue(self.wait(lambda: page._applied.exposure_us == 10000))
-        self.wait(lambda: page._applied.exposure_us == 10000)
 
         page._do_disconnect()
         self.assertTrue(self.wait(lambda: not page._connected))
@@ -260,11 +259,10 @@ class Stage2FixTests(unittest.TestCase):
         self.assertTrue(self.wait(lambda: page._connected))
         self.assertTrue(self.wait(
             lambda: page._applied is not None
-            and page._applied.exposure_us == 14000),
-            "重连后应反映后端实际值 14000")
-        # spin box 仍停在 10000，后端是 14000 —— 所以确实未提交。
-        self.assertIn("Uncommitted", page.pending_label.text(),
-                      "界面应指出 spin box 与已应用值不一致")
+            and page._applied.exposure_us == 10000),
+            "重连后应反映按界面配置建立的实际连接")
+        self.assertEqual(page.pending_label.text(),
+                         "No uncommitted changes")
 
     # 3 -----------------------------------------------------------------
     def test_identity_is_editable_and_reaches_the_worker(self):
@@ -284,12 +282,14 @@ class Stage2FixTests(unittest.TestCase):
         page = self.make()
         seen = []
         page._connect_requested.connect(
-            lambda g, m, a: seen.append((g, m, a)))
+            lambda g, m, cfg: seen.append((g, m, cfg)))
         page.ip_edit.setText("192.168.2.99")
         page._do_connect()
         self.assertTrue(self.wait(lambda: len(seen) == 1))
-        self.assertEqual(seen[0][2], "192.168.2.99",
-                         "地址没有传进 connect_camera")
+        from core.heliotis import IntensityConfig
+        self.assertIsInstance(seen[0][2], IntensityConfig)
+        self.assertEqual(seen[0][2].ip_address, "192.168.2.99",
+                         "地址没有进 connect_camera 的配置")
         page._do_disconnect()
 
     # 4 -----------------------------------------------------------------

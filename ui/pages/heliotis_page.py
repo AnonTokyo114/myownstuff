@@ -20,7 +20,9 @@ Stage-2 scope plus the display controls:
 
 from __future__ import annotations
 
+import json
 import time
+from dataclasses import asdict
 from collections import deque
 from pathlib import Path
 
@@ -46,11 +48,33 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.heliotis import CameraError, IntensityConfig
+from core.heliotis import (
+    CameraError,
+    IntensityConfig,
+    LockInConfig,
+    LockInPacket,
+)
+from core.heliotis.lockin import (
+    apply_offset_correction,
+    corrected_channel_frame,
+    derive_amplitude_phase,
+    select_lockin_frame,
+)
 from core.heliotis.models import (
+    CROP_PIXELS,
     DEFAULT_DEVICE_NAME,
     DEFAULT_EXPOSURE_US,
     DEFAULT_REF_FREQUENCY,
+    LOCKIN_DEFAULT_BURST_FRAMES,
+    LOCKIN_DEFAULT_REF_FREQUENCY,
+    LOCKIN_DEFAULT_SENSITIVITY,
+    LOCKIN_DEFAULT_TIME_CONSTANT,
+    LOCKIN_MAX_BURST_FRAMES,
+    LOCKIN_MAX_SENSITIVITY,
+    LOCKIN_MAX_TIME_CONSTANT,
+    LOCKIN_MIN_BURST_FRAMES,
+    LOCKIN_MIN_SENSITIVITY,
+    LOCKIN_MIN_TIME_CONSTANT,
     N_FRAMES,
     N_PERIODS,
 )
@@ -67,17 +91,28 @@ from ui.widgets.intensity_view import (
 #: Bounded log/status history.
 LOG_LIMIT = 200
 
+#: Lock-in settings compared for the uncommitted-changes hint.
+LOCKIN_COMPARE_FIELDS = (
+    "ref_frequency_hz", "sensitivity", "time_constant_periods",
+    "coupling", "burst_frames", "reference_source_type",
+    "reference_source_signal", "reference_frequency_scaler",
+    "expected_frequency_deviation", "measurement_initiation_mode",
+    "measurement_trigger_source",
+)
+
 class HeliotisPage(QWidget):
     """Heliotis C4 intensity preview window."""
 
     #: Requests forwarded to the worker thread. A ``@Slot`` on the worker is
     #: not emittable from the GUI; these signals are the cross-thread bridge.
-    _connect_requested = Signal(int, str, str)
+    _connect_requested = Signal(int, str, object)
     _disconnect_requested = Signal(int)
     _start_requested = Signal()
     _stop_requested = Signal()
     _apply_requested = Signal(object)
     _close_requested = Signal(int)
+    _offset_requested = Signal(int, int)
+    _offset_enable_requested = Signal(int, bool)
 
     def __init__(self) -> None:
         super().__init__()
@@ -86,7 +121,17 @@ class HeliotisPage(QWidget):
         self._connecting = False
         self._previewing = False
         self._closing = False
-        self._applied: IntensityConfig | None = None
+        self._applied: IntensityConfig | LockInConfig | None = None
+        self._acq_mode = "intensity"
+        self._connected_mode: str | None = None
+        self._pending_acq_switch: str | None = None
+        self._switching = False
+        self._offset_map = None
+        self._offset_status: dict = {}
+        self._offset_acquiring = False
+        self._camera_identity = None
+        self._readback = None
+        self._last_display_image = None
         self._packets: deque = deque(maxlen=PREVIEW_QUEUE_LIMIT)
         self._logs: deque[str] = deque(maxlen=LOG_LIMIT)
         self._last_packet = None
@@ -101,6 +146,9 @@ class HeliotisPage(QWidget):
         self._worker.connect_failed.connect(self._on_connect_failed)
         self._worker.preview_stopped.connect(self._on_preview_stopped)
         self._worker.closed.connect(self._on_closed)
+        self._worker.offset_progress.connect(self._on_offset_progress)
+        self._worker.offset_map_ready.connect(self._on_offset_map_ready)
+        self._worker.offset_finished.connect(self._on_offset_finished)
 
         # Route GUI requests onto the worker's thread through queued signals.
         self._connect_requested.connect(self._worker.connect_camera)
@@ -109,8 +157,15 @@ class HeliotisPage(QWidget):
         self._stop_requested.connect(self._worker.stop_preview)
         self._apply_requested.connect(self._worker.apply_config)
         self._close_requested.connect(self._worker.close_camera)
+        self._offset_requested.connect(
+            self._worker.start_offset_acquisition)
+        self._offset_enable_requested.connect(
+            self._worker.set_offset_correction_enabled)
 
         self._build()
+        self._show_mode_panels()
+        self._update_lockin_external_fields()
+        self._update_offset_ui()
         self._update_controls()
         self._show_producer_state()
 
@@ -120,15 +175,14 @@ class HeliotisPage(QWidget):
         outer.setContentsMargins(18, 16, 18, 16)
         outer.setSpacing(10)
 
-        title = QLabel("Heliotis C4 — intensity")
+        title = QLabel("Heliotis C4 — camera")
         title.setStyleSheet("font-size: 18px; font-weight: 700;")
         outer.addWidget(title)
 
         subtitle = QLabel(
-            "RawIQ intensity mode. The image is the signed difference of "
-            "frames 1 and -2 in the first channel block, in arbitrary units. "
-            "Display settings (contrast, range, colour map) do not change the "
-            "data.")
+            "RawIQ intensity and lock-in profiles. Intensity shows the signed "
+            "difference of frames 1 and -2 in block 0; lock-in shows the I/Q "
+            "stack. Display settings never change packet data.")
         subtitle.setWordWrap(True)
         subtitle.setObjectName("pageSubtitle")
         outer.addWidget(subtitle)
@@ -162,7 +216,17 @@ class HeliotisPage(QWidget):
         self.mode_box.addItem("Simulated (no SDK)", "simulated")
         self.mode_box.addItem("Hardware (Harvesters)", "hardware")
         self.mode_box.setMaximumWidth(230)
-        form.addRow("Mode", self.mode_box)
+        form.addRow("Connection", self.mode_box)
+
+        self.acq_mode_box = QComboBox()
+        self.acq_mode_box.addItem("Intensity", "intensity")
+        self.acq_mode_box.addItem("Lock-in", "lockin")
+        self.acq_mode_box.setMaximumWidth(230)
+        self.acq_mode_box.setToolTip(
+            "Acquisition profile. Connection (Hardware/Simulated) is a "
+            "separate choice; switching while connected stops preview, "
+            "releases the old profile and reconnects.")
+        form.addRow("Acquisition", self.acq_mode_box)
 
         self.ip_edit = QLineEdit(DEFAULT_DEVICE_NAME)
         self.ip_edit.setToolTip(
@@ -216,21 +280,6 @@ class HeliotisPage(QWidget):
         self.exposure_spin.setSuffix(" µs")
         settings_form.addRow("Exposure", self.exposure_spin)
 
-        # Contrast sits with the acquisition settings, as in the legacy
-        # widget's slider panel, but it is display-only: it narrows/widens
-        # the colour scale around the base range's centre and takes effect
-        # immediately, without Apply.
-        self.contrast_spin = QDoubleSpinBox()
-        self.contrast_spin.setRange(0.1, 100.0)
-        self.contrast_spin.setDecimals(2)
-        self.contrast_spin.setSingleStep(0.1)
-        self.contrast_spin.setValue(1.0)
-        self.contrast_spin.setSuffix(" ×")
-        self.contrast_spin.setToolTip(
-            "Display contrast: narrows (or widens) the colour range around "
-            "its centre. 1× is the plain auto or locked range. Does not "
-            "touch the data or the camera.")
-        settings_form.addRow("Contrast", self.contrast_spin)
 
         self.frame_note = QLabel(
             f"{N_FRAMES} frames × {N_PERIODS} periods (fixed lab profile)")
@@ -252,7 +301,211 @@ class HeliotisPage(QWidget):
         self.pending_label.setObjectName("pageSubtitle")
         self.pending_label.setWordWrap(True)
         settings_form.addRow("", self.pending_label)
+        self._intensity_settings = settings
         controls_layout.addWidget(settings)
+
+        # ---- lock-in settings ---------------------------------------
+        lockin = QFrame()
+        lockin.setObjectName("formBox")
+        lockin_form = QFormLayout(lockin)
+        lockin_form.setContentsMargins(12, 10, 12, 10)
+
+        self.lockin_freq_spin = QSpinBox()
+        self.lockin_freq_spin.setRange(305, 135000)
+        self.lockin_freq_spin.setValue(LOCKIN_DEFAULT_REF_FREQUENCY)
+        self.lockin_freq_spin.setSuffix(" Hz")
+        self.lockin_freq_spin.setMaximumWidth(180)
+        lockin_form.addRow("Frequency", self.lockin_freq_spin)
+
+        self.lockin_sensitivity_spin = QDoubleSpinBox()
+        self.lockin_sensitivity_spin.setRange(
+            LOCKIN_MIN_SENSITIVITY, LOCKIN_MAX_SENSITIVITY)
+        self.lockin_sensitivity_spin.setDecimals(3)
+        self.lockin_sensitivity_spin.setSingleStep(0.05)
+        self.lockin_sensitivity_spin.setValue(
+            LOCKIN_DEFAULT_SENSITIVITY)
+        self.lockin_sensitivity_spin.setMaximumWidth(180)
+        lockin_form.addRow("Sensitivity", self.lockin_sensitivity_spin)
+
+        self.lockin_time_constant_spin = QSpinBox()
+        self.lockin_time_constant_spin.setRange(
+            LOCKIN_MIN_TIME_CONSTANT, LOCKIN_MAX_TIME_CONSTANT)
+        self.lockin_time_constant_spin.setValue(
+            LOCKIN_DEFAULT_TIME_CONSTANT)
+        self.lockin_time_constant_spin.setSuffix(" periods")
+        self.lockin_time_constant_spin.setMaximumWidth(180)
+        lockin_form.addRow("TC periods",
+                            self.lockin_time_constant_spin)
+
+        self.lockin_coupling_box = QComboBox()
+        self.lockin_coupling_box.addItem("DC", "DC")
+        self.lockin_coupling_box.addItem("AC", "AC")
+        self.lockin_coupling_box.setMaximumWidth(180)
+        lockin_form.addRow("Coupling", self.lockin_coupling_box)
+
+        self.lockin_burst_frames_spin = QSpinBox()
+        self.lockin_burst_frames_spin.setRange(
+            LOCKIN_MIN_BURST_FRAMES, LOCKIN_MAX_BURST_FRAMES)
+        self.lockin_burst_frames_spin.setValue(
+            LOCKIN_DEFAULT_BURST_FRAMES)
+        self.lockin_burst_frames_spin.setSuffix(" frames")
+        self.lockin_burst_frames_spin.setMaximumWidth(180)
+        lockin_form.addRow("Burst frames",
+                            self.lockin_burst_frames_spin)
+
+        self.lockin_ref_source_box = QComboBox()
+        self.lockin_ref_source_box.addItem("Internal", "Internal")
+        self.lockin_ref_source_box.addItem("External", "External")
+        self.lockin_ref_source_box.setMaximumWidth(180)
+        lockin_form.addRow("Ref source", self.lockin_ref_source_box)
+
+        self.lockin_ref_signal_edit = QLineEdit()
+        self.lockin_ref_signal_edit.setPlaceholderText(
+            "e.g. FI2 (External only)")
+        self.lockin_ref_signal_edit.setMaximumWidth(200)
+        lockin_form.addRow("Ref pin", self.lockin_ref_signal_edit)
+
+        self.lockin_ref_scaler_box = QComboBox()
+        self.lockin_ref_scaler_box.addItem("Off", "Off")
+        self.lockin_ref_scaler_box.addItem("DivideBy4", "DivideBy4")
+        self.lockin_ref_scaler_box.setMaximumWidth(180)
+        lockin_form.addRow("Ref scaler", self.lockin_ref_scaler_box)
+
+        self.lockin_ref_deviation_spin = QDoubleSpinBox()
+        self.lockin_ref_deviation_spin.setRange(0.0, 100.0)
+        self.lockin_ref_deviation_spin.setDecimals(2)
+        self.lockin_ref_deviation_spin.setValue(1.0)
+        self.lockin_ref_deviation_spin.setSuffix(" %")
+        self.lockin_ref_deviation_spin.setMaximumWidth(180)
+        lockin_form.addRow("Deviation",
+                            self.lockin_ref_deviation_spin)
+
+        self.lockin_trigger_mode_box = QComboBox()
+        self.lockin_trigger_mode_box.addItem("Internal", "Internal")
+        self.lockin_trigger_mode_box.addItem("External", "External")
+        self.lockin_trigger_mode_box.setMaximumWidth(180)
+        lockin_form.addRow("Trigger", self.lockin_trigger_mode_box)
+
+        self.lockin_trigger_source_edit = QLineEdit()
+        self.lockin_trigger_source_edit.setPlaceholderText(
+            "e.g. FI3 (External only)")
+        self.lockin_trigger_source_edit.setMaximumWidth(200)
+        lockin_form.addRow("Trigger pin",
+                            self.lockin_trigger_source_edit)
+
+        self.lockin_note = QLabel(
+            "External reference/trigger wiring is not yet "
+            "hardware-validated. External RecordingStart must be below "
+            "1 kHz.")
+        self.lockin_note.setObjectName("pageSubtitle")
+        self.lockin_note.setWordWrap(True)
+        self.lockin_note.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lockin_form.addRow("", self.lockin_note)
+
+        self.lockin_readback_label = QLabel(
+            "Readbacks appear after connect.")
+        self.lockin_readback_label.setObjectName("pageSubtitle")
+        self.lockin_readback_label.setWordWrap(True)
+        self.lockin_readback_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lockin_form.addRow("", self.lockin_readback_label)
+
+        row = QHBoxLayout()
+        self.lockin_apply_btn = QPushButton("Apply lock-in")
+        row.addWidget(self.lockin_apply_btn)
+        row.addStretch(1)
+        lockin_form.addRow("", row)
+        self.lockin_pending_label = QLabel("No uncommitted changes")
+        self.lockin_pending_label.setObjectName("pageSubtitle")
+        self.lockin_pending_label.setWordWrap(True)
+        lockin_form.addRow("", self.lockin_pending_label)
+        self._lockin_settings = lockin
+        controls_layout.addWidget(lockin)
+
+        # ---- lock-in view controls ----------------------------------
+        self._lockin_view_frame = QFrame()
+        self._lockin_view_frame.setObjectName("formBox")
+        view_form = QFormLayout(self._lockin_view_frame)
+        view_form.setContentsMargins(12, 10, 12, 10)
+        self.view_channel_box = QComboBox()
+        for label, key in (
+                ("I (raw/corrected)", "I"),
+                ("Q (raw/corrected)", "Q"),
+                ("Amplitude (a.u.)", "amplitude"),
+                ("Phase (rad, uncalibrated)", "phase")):
+            self.view_channel_box.addItem(label, key)
+        self.view_channel_box.setMaximumWidth(230)
+        view_form.addRow("Channel", self.view_channel_box)
+        self.lockin_frame_spin = QSpinBox()
+        self.lockin_frame_spin.setRange(0, 0)
+        self.lockin_frame_spin.setValue(0)
+        self.lockin_frame_spin.setToolTip(
+            "Retained frame shown (0-based). New bursts select the latest "
+            "frame; the complete stack is kept for export.")
+        view_form.addRow("Frame", self.lockin_frame_spin)
+        self.phase_mask_spin = QDoubleSpinBox()
+        self.phase_mask_spin.setRange(0.0, 1e6)
+        self.phase_mask_spin.setDecimals(3)
+        self.phase_mask_spin.setValue(0.0)
+        self.phase_mask_spin.setSuffix(" a.u.")
+        self.phase_mask_spin.setMaximumWidth(180)
+        self.phase_mask_spin.setToolTip(
+            "Phase is displayed as NaN where amplitude <= this threshold; "
+            "default 0 masks only exact zero. Raw I/Q is unchanged.")
+        view_form.addRow("Phase mask <=", self.phase_mask_spin)
+        self.lockin_view_note = QLabel(
+            "The view shows one selected retained frame of the full "
+            "stack. amplitude = hypot(I,Q) in uncalibrated a.u.; phase = "
+            "atan2(Q,I) in radians [-pi, pi], masked to NaN below the "
+            "threshold. No averaged burst summary is computed.")
+        self.lockin_view_note.setObjectName("pageSubtitle")
+        self.lockin_view_note.setWordWrap(True)
+        self.lockin_view_note.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        view_form.addRow("", self.lockin_view_note)
+        controls_layout.addWidget(self._lockin_view_frame)
+
+        # ---- offset calibration -------------------------------------
+        self._offset_frame = QFrame()
+        self._offset_frame.setObjectName("formBox")
+        offset_form = QFormLayout(self._offset_frame)
+        offset_form.setContentsMargins(12, 10, 12, 10)
+        row = QHBoxLayout()
+        self.acquire_offset_btn = QPushButton("Acquire offset")
+        self.cancel_offset_btn = QPushButton("Cancel offset")
+        for button in (self.acquire_offset_btn, self.cancel_offset_btn):
+            row.addWidget(button)
+        row.addStretch(1)
+        offset_form.addRow("", row)
+        self.offset_enable_check = QCheckBox("Enable offset correction")
+        self.offset_enable_check.setEnabled(False)
+        offset_form.addRow("", self.offset_enable_check)
+        self.offset_progress_label = QLabel("")
+        self.offset_progress_label.setObjectName("pageSubtitle")
+        self.offset_progress_label.setWordWrap(True)
+        self.offset_progress_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        offset_form.addRow("", self.offset_progress_label)
+        self.offset_status_label = QLabel("Offset: no map acquired.")
+        self.offset_status_label.setObjectName("pageSubtitle")
+        self.offset_status_label.setWordWrap(True)
+        self.offset_status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        offset_form.addRow("", self.offset_status_label)
+        self.offset_note = QLabel(
+            "Acquire offset temporarily turns internal modulation Off "
+            "(0.5 s settle), takes the last I/Q frame pair from each of "
+            "10 capture attempts, averages the successful pairs per "
+            "pixel, and restores modulation. Correction subtracts the "
+            "per-pixel I/Q maps before derived amplitude/phase; raw "
+            "packets stay uncorrected.")
+        self.offset_note.setObjectName("pageSubtitle")
+        self.offset_note.setWordWrap(True)
+        self.offset_note.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        offset_form.addRow("", self.offset_note)
+        controls_layout.addWidget(self._offset_frame)
 
         # ---- display -------------------------------------------------
         display = QFrame()
@@ -264,6 +517,18 @@ class HeliotisPage(QWidget):
         for label, key in COLORMAPS:
             self.cmap_box.addItem(label, key)
         display_form.addRow("Colour map", self.cmap_box)
+
+        self.contrast_spin = QDoubleSpinBox()
+        self.contrast_spin.setRange(0.1, 100.0)
+        self.contrast_spin.setDecimals(2)
+        self.contrast_spin.setSingleStep(0.1)
+        self.contrast_spin.setValue(1.0)
+        self.contrast_spin.setSuffix(" ×")
+        self.contrast_spin.setToolTip(
+            "Display contrast: narrows (or widens) the colour range around "
+            "its centre. 1× is the plain auto or locked range. Does not "
+            "touch the data or the camera.")
+        display_form.addRow("Contrast", self.contrast_spin)
 
         self.range_mode_box = QComboBox()
         self.range_mode_box.addItem("Auto (each frame)", "auto")
@@ -364,9 +629,38 @@ class HeliotisPage(QWidget):
         self.start_btn.clicked.connect(self._do_start)
         self.stop_btn.clicked.connect(self._do_stop)
         self.apply_btn.clicked.connect(self._do_apply)
+        self.lockin_apply_btn.clicked.connect(self._do_apply)
         self.freq_spin.valueChanged.connect(self._refresh_pending)
         self.exposure_spin.valueChanged.connect(self._refresh_pending)
         self.mode_box.currentIndexChanged.connect(self._refresh_pending)
+        self.acq_mode_box.currentIndexChanged.connect(
+            self._on_acq_mode_changed)
+        for widget in (
+                self.lockin_freq_spin, self.lockin_sensitivity_spin,
+                self.lockin_time_constant_spin,
+                self.lockin_burst_frames_spin,
+                self.lockin_ref_deviation_spin):
+            widget.valueChanged.connect(self._refresh_pending)
+        for widget in (self.lockin_coupling_box,
+                       self.lockin_ref_source_box,
+                       self.lockin_ref_scaler_box,
+                       self.lockin_trigger_mode_box):
+            widget.currentIndexChanged.connect(self._refresh_pending)
+        for widget in (self.lockin_ref_signal_edit,
+                       self.lockin_trigger_source_edit):
+            widget.textChanged.connect(self._refresh_pending)
+        self.lockin_ref_source_box.currentIndexChanged.connect(
+            self._update_lockin_external_fields)
+        self.lockin_trigger_mode_box.currentIndexChanged.connect(
+            self._update_lockin_external_fields)
+        self.view_channel_box.currentIndexChanged.connect(
+            self._refresh_display)
+        self.lockin_frame_spin.valueChanged.connect(self._refresh_display)
+        self.phase_mask_spin.valueChanged.connect(self._refresh_display)
+        self.acquire_offset_btn.clicked.connect(self._do_acquire_offset)
+        self.cancel_offset_btn.clicked.connect(self._do_stop)
+        self.offset_enable_check.toggled.connect(
+            self._on_offset_enable_toggled)
         self.cmap_box.currentIndexChanged.connect(self._on_display_changed)
         self.range_mode_box.currentIndexChanged.connect(
             self._on_range_mode_changed)
@@ -395,27 +689,90 @@ class HeliotisPage(QWidget):
                 contrast=self.contrast_spin.value())
         return display_range(image, contrast=self.contrast_spin.value())
 
-    def _clear_frame(self, message: str) -> None:
-        """Drop the cached frame so display changes cannot resurrect it.
+    @staticmethod
+    def _finite_range(image) -> tuple[float, float]:
+        array = np.asarray(image)
+        finite = array[np.isfinite(array)]
+        if finite.size == 0:
+            return 0.0, 1.0
+        return float(finite.min()), float(finite.max())
 
-        Disconnect used to clear only the canvas and keep _last_packet; a later
-        colour-map or range change then redrew the old frame.
-        """
+    def _clear_frame(self, message: str) -> None:
+        """Drop the cached frame so display changes cannot resurrect it."""
         self._last_packet = None
+        self._last_display_image = None
         self._roi = None
         self._update_roi_label()
         self._render_empty(message)
 
     def _render_empty(self, message: str) -> None:
+        self._last_display_image = None
         self._view.render_empty(message)
 
     def _render_packet(self, packet) -> None:
         self._last_packet = packet
         cmap = self._current_cmap()
-        vmin, vmax = self._effective_range(packet.image)
-        self._view.render(packet, cmap=cmap, vmin=vmin, vmax=vmax,
-                         roi=self._roi)
+        if isinstance(packet, LockInPacket):
+            image, title = self._lockin_display_frame(packet)
+        else:
+            image = packet.image
+            title = (
+                f"{packet.mode}  burst {packet.burst_id}  "
+                f"{packet.shape[0]}×{packet.shape[1]}  a.u.")
+        self._last_display_image = image
+        vmin, vmax = self._effective_range(image)
+        self._view.render(image, title=title, cmap=cmap, vmin=vmin,
+                          vmax=vmax, roi=self._roi)
         self._update_roi_label()
+
+    def _lockin_display_frame(self, packet: LockInPacket):
+        channel = self.view_channel_box.currentData() or "I"
+        frames = int(packet.n_frames)
+        index = int(self.lockin_frame_spin.value())
+        if index < 0 or index >= frames:
+            index = frames - 1
+        offset_map = (self._offset_map
+                      if self._offset_effective() else None)
+        corrected = offset_map is not None
+        if channel in ("I", "Q"):
+            if corrected:
+                image = corrected_channel_frame(
+                    packet.iq, offset_map, channel, index)
+                desc = f"{channel} corrected"
+            else:
+                image = select_lockin_frame(packet.iq, channel, index)
+                desc = f"{channel} raw"
+            desc += " a.u. (uncalibrated)"
+        else:
+            if corrected:
+                i_frame = corrected_channel_frame(
+                    packet.iq, offset_map, "I", index)
+                q_frame = corrected_channel_frame(
+                    packet.iq, offset_map, "Q", index)
+            else:
+                i_frame = select_lockin_frame(packet.iq, "I", index)
+                q_frame = select_lockin_frame(packet.iq, "Q", index)
+            amplitude, phase = derive_amplitude_phase(
+                i_frame, q_frame,
+                min_amplitude=float(self.phase_mask_spin.value()))
+            if channel == "phase":
+                image = phase
+                desc = (
+                    "phase rad atan2(Q,I), NaN <= mask, "
+                    "uncalibrated")
+            else:
+                image = amplitude
+                desc = "amplitude hypot(I,Q), a.u., uncalibrated"
+        title = (
+            f"lockin burst {packet.burst_id} frame {index}/{frames - 1} "
+            f"{packet.shape[1]}×{packet.shape[2]}  {desc}")
+        return image, title
+
+    def _offset_effective(self) -> bool:
+        return bool(
+            self._offset_map is not None
+            and isinstance(self._offset_status, dict)
+            and self._offset_status.get("effective"))
 
     def _refresh_display(self) -> None:
         """Re-render the last packet after a display-setting change."""
@@ -431,23 +788,24 @@ class HeliotisPage(QWidget):
         manual = self.range_mode_box.currentData() == "manual"
         self.display_min_spin.setEnabled(manual)
         self.display_max_spin.setEnabled(manual)
-        if manual and self._last_packet is not None:
-            image = self._last_packet.image
+        if manual and self._last_display_image is not None:
+            lo, hi = self._finite_range(self._last_display_image)
             self.display_min_spin.blockSignals(True)
             self.display_max_spin.blockSignals(True)
             try:
-                self.display_min_spin.setValue(float(np.min(image)))
-                self.display_max_spin.setValue(float(np.max(image)))
+                self.display_min_spin.setValue(lo)
+                self.display_max_spin.setValue(hi)
             finally:
                 self.display_min_spin.blockSignals(False)
                 self.display_max_spin.blockSignals(False)
         self._refresh_display()
 
     def _do_lock_range(self) -> None:
-        if self._last_packet is None:
+        image = self._last_display_image
+        if image is None:
             self._append_log("No frame yet to lock the display range to.")
             return
-        image = self._last_packet.image
+        lo, hi = self._finite_range(image)
         self.range_mode_box.blockSignals(True)
         try:
             self.range_mode_box.setCurrentIndex(
@@ -456,12 +814,11 @@ class HeliotisPage(QWidget):
             self.range_mode_box.blockSignals(False)
         self.display_min_spin.setEnabled(True)
         self.display_max_spin.setEnabled(True)
-        self.display_min_spin.setValue(float(np.min(image)))
-        self.display_max_spin.setValue(float(np.max(image)))
+        self.display_min_spin.setValue(lo)
+        self.display_max_spin.setValue(hi)
         self._refresh_display()
         self._append_log(
-            f"Display range locked to {float(np.min(image)):.4g}…"
-            f"{float(np.max(image)):.4g} a.u.")
+            f"Display range locked to {lo:.4g}…{hi:.4g} a.u.")
 
     def _do_clear_roi(self) -> None:
         self._roi = None
@@ -469,8 +826,8 @@ class HeliotisPage(QWidget):
         self._refresh_display()
 
     def _update_roi_label(self) -> None:
-        stats = roi_stats(self._last_packet.image, self._roi) \
-            if self._last_packet is not None else None
+        image = self._last_display_image
+        stats = roi_stats(image, self._roi) if image is not None else None
         if stats is None:
             if self._roi is None:
                 self.roi_label.setText(
@@ -478,11 +835,18 @@ class HeliotisPage(QWidget):
             else:
                 self.roi_label.setText("ROI: outside the image")
             return
+        prefix = (f"ROI rows {stats['rows'][0]}–{stats['rows'][1]} · cols "
+                  f"{stats['cols'][0]}–{stats['cols'][1]} · ")
+        if stats["pixels"] == 0:
+            self.roi_label.setText(
+                prefix + f"all {stats['masked_pixels']} pixels masked")
+            return
+        masked = (f" · masked {stats['masked_pixels']}"
+                  if stats.get("masked_pixels") else "")
         self.roi_label.setText(
-            f"ROI rows {stats['rows'][0]}–{stats['rows'][1]} · cols "
-            f"{stats['cols'][0]}–{stats['cols'][1]} · {stats['pixels']} px · "
+            prefix + f"{stats['pixels']} px · "
             f"mean {stats['mean']:.4g} · std {stats['std']:.4g} · "
-            f"min {stats['min']:.4g} · max {stats['max']:.4g} a.u.")
+            f"min {stats['min']:.4g} · max {stats['max']:.4g} a.u.{masked}")
 
     # ------------------------------------------------------------------
     # ROI (mouse handling lives in IntensityView)
@@ -562,8 +926,11 @@ class HeliotisPage(QWidget):
         if self._last_packet is None:
             self._append_log("No frame to save.")
             return
+        default_name = ("heliotis-lockin.png"
+                        if self._acq_mode == "lockin"
+                        else "heliotis-intensity.png")
         path, _filter = QFileDialog.getSaveFileName(
-            self, "Save image", "heliotis-intensity.png",
+            self, "Save image", default_name,
             "PNG image (*.png);;All files (*)")
         if not path:
             return
@@ -578,6 +945,9 @@ class HeliotisPage(QWidget):
         if self._last_packet is None:
             self._append_log("No frame to save.")
             return
+        if isinstance(self._last_packet, LockInPacket):
+            self._save_lockin_burst()
+            return
         path, _filter = QFileDialog.getSaveFileName(
             self, "Save data", "heliotis-intensity.npy",
             "NumPy array (*.npy);;All files (*)")
@@ -589,6 +959,92 @@ class HeliotisPage(QWidget):
             self._append_log(f"Save data failed: {exc}")
             return
         self._append_log(f"Saved signed float64 image to {path}")
+
+    def _save_lockin_burst(self) -> None:
+        packet = self._last_packet
+        if not isinstance(packet, LockInPacket):
+            self._append_log("No lock-in burst to save.")
+            return
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Save lock-in burst", "heliotis-lockin.npz",
+            "Lock-in burst (*.npz);;All files (*)")
+        if not path:
+            return
+        try:
+            offset = (self._offset_status
+                      if isinstance(self._offset_status, dict) else {})
+            effective = bool(offset.get("effective")
+                             and self._offset_map is not None)
+            offset_map = self._offset_map if effective else None
+            arrays = {"i_raw": packet.iq[0], "q_raw": packet.iq[1]}
+            array_names = ["i_raw", "q_raw"]
+            if offset_map is not None:
+                corrected = apply_offset_correction(packet.iq, offset_map)
+                arrays["i_corrected"] = corrected[0]
+                arrays["q_corrected"] = corrected[1]
+                arrays["offset_i"] = offset_map.offset_i
+                arrays["offset_q"] = offset_map.offset_q
+                array_names += ["i_corrected", "q_corrected",
+                                "offset_i", "offset_q"]
+            config = packet.config
+            crop = int(getattr(config, "crop_pixels", CROP_PIXELS))
+            raw_shape = [int(packet.shape[1]) + 2 * crop,
+                         int(packet.shape[2])]
+            readback = dict(packet.readback or {})
+            metadata = {
+                "format": "heliotis-lockin-burst/1",
+                "mode": "lockin",
+                "arrays": array_names,
+                "camera_identity": self._camera_identity,
+                "applied_config": asdict(config),
+                "readback": readback,
+                "firmware_version": readback.get("firmware_version"),
+                "requested_frames": int(
+                    getattr(config, "burst_frames", 0)),
+                "retained_frames": int(packet.n_frames),
+                "raw_planes": int(packet.raw_planes),
+                "leading_frames_discarded": int(
+                    packet.leading_frames_discarded),
+                "crop_pixels": crop,
+                "raw_shape": raw_shape,
+                "cropped_shape": [int(packet.shape[1]),
+                                  int(packet.shape[2])],
+                "burst_id": int(packet.burst_id),
+                "session_revision": int(packet.session_revision),
+                "host_time_s": float(packet.host_time_s),
+                "timestamp_provenance": (
+                    "PC time.time() at acquisition start; not a sensor "
+                    "or per-frame timestamp"),
+                "units": "a.u. (uncalibrated decoded lock-in words)",
+                "channel_order": ["I", "Q"],
+                "correction": {
+                    "enabled": bool(offset.get("enabled")),
+                    "effective": effective,
+                    "compatible": bool(offset.get("compatible")),
+                    "differences": dict(offset.get("differences") or {}),
+                    "map_present": bool(offset.get("map_present")),
+                    "map": offset.get("map"),
+                },
+                "offset_map": (offset_map.metadata()
+                               if offset_map is not None else None),
+                "notes": list(packet.notes),
+                "derived_views": (
+                    "not exported; compute hypot/atan2 with the "
+                    "documented sign/mask conventions"),
+            }
+            metadata_text = json.dumps(metadata, indent=2, default=str)
+            arrays["metadata_json"] = np.array(metadata_text)
+            np.savez(path, **arrays)
+            metadata_path = Path(path).with_suffix(".json")
+            metadata_path.write_text(metadata_text + "\n",
+                                     encoding="utf-8")
+        except Exception as exc:                     # noqa: BLE001
+            self._append_log(f"Save burst failed: {exc}")
+            return
+        self._append_log(
+            f"Saved lock-in burst to {path} "
+            f"(raw{'+ corrected' if effective else ''}; "
+            f"metadata {metadata_path})")
 
     # ------------------------------------------------------------------
     def _append_log(self, text: str) -> None:
@@ -614,96 +1070,384 @@ class HeliotisPage(QWidget):
                 f"{CTI_ENV_VAR} is not set — hardware mode cannot open a "
                 f"producer. Simulated mode works without it.")
 
-    def _current_config(self) -> IntensityConfig:
-        return IntensityConfig(
-            ref_frequency_hz=int(self.freq_spin.value()),
-            exposure_us=int(self.exposure_spin.value()),
-            n_frames=N_FRAMES,
-            n_periods=N_PERIODS,
-        )
+    def _current_config(self) -> IntensityConfig | LockInConfig:
+        address = self.ip_edit.text().strip()
+        if self._acq_mode == "lockin":
+            ref_signal = self.lockin_ref_signal_edit.text().strip()
+            trigger = self.lockin_trigger_source_edit.text().strip()
+            return LockInConfig(
+                ref_frequency_hz=int(self.lockin_freq_spin.value()),
+                sensitivity=float(self.lockin_sensitivity_spin.value()),
+                time_constant_periods=int(
+                    self.lockin_time_constant_spin.value()),
+                coupling=self.lockin_coupling_box.currentData() or "DC",
+                burst_frames=int(
+                    self.lockin_burst_frames_spin.value()),
+                reference_source_type=(
+                    self.lockin_ref_source_box.currentData() or
+                    "Internal"),
+                reference_source_signal=ref_signal or None,
+                reference_frequency_scaler=(
+                    self.lockin_ref_scaler_box.currentData() or "Off"),
+                expected_frequency_deviation=float(
+                    self.lockin_ref_deviation_spin.value()),
+                measurement_initiation_mode=(
+                    self.lockin_trigger_mode_box.currentData() or
+                    "Internal"),
+                measurement_trigger_source=trigger or None,
+                ip_address=address or DEFAULT_DEVICE_NAME,
+            )
+        kwargs = {
+            "ref_frequency_hz": int(self.freq_spin.value()),
+            "exposure_us": int(self.exposure_spin.value()),
+            "n_frames": N_FRAMES,
+            "n_periods": N_PERIODS,
+        }
+        if address:
+            kwargs["ip_address"] = address
+        return IntensityConfig(**kwargs)
 
     def _refresh_pending(self) -> None:
         if self._applied is None:
+            self.pending_label.setText("No uncommitted changes")
+            self.lockin_pending_label.setText("No uncommitted changes")
             return
         config = self._current_config()
-        if (config.ref_frequency_hz == self._applied.ref_frequency_hz
-                and config.exposure_us == self._applied.exposure_us):
-            self.pending_label.setText("No uncommitted changes")
+        if self._acq_mode == "intensity":
+            if isinstance(self._applied, IntensityConfig):
+                changed = (
+                    config.ref_frequency_hz
+                    != self._applied.ref_frequency_hz
+                    or config.exposure_us != self._applied.exposure_us)
+            else:
+                changed = True
+            if changed:
+                self.pending_label.setText(
+                    f"Uncommitted: {config.ref_frequency_hz} Hz, "
+                    f"{config.exposure_us} µs — press Apply")
+            else:
+                self.pending_label.setText("No uncommitted changes")
+            self.lockin_pending_label.setText("No uncommitted changes")
         else:
-            self.pending_label.setText(
-                f"Uncommitted: {config.ref_frequency_hz} Hz, "
-                f"{config.exposure_us} µs — press Apply")
+            if isinstance(self._applied, LockInConfig):
+                changed = any(
+                    getattr(config, name) != getattr(self._applied, name)
+                    for name in LOCKIN_COMPARE_FIELDS)
+            else:
+                changed = True
+            if changed:
+                self.lockin_pending_label.setText(
+                    f"Uncommitted: {config.ref_frequency_hz} Hz, "
+                    f"sensitivity {config.sensitivity}, "
+                    f"{config.time_constant_periods} periods, "
+                    f"{config.coupling}, {config.burst_frames} frames — "
+                    f"press Apply lock-in")
+            else:
+                self.lockin_pending_label.setText(
+                    "No uncommitted changes")
+            self.pending_label.setText("No uncommitted changes")
+
+    def _show_mode_panels(self) -> None:
+        lockin = self._acq_mode == "lockin"
+        self._intensity_settings.setVisible(not lockin)
+        self._lockin_settings.setVisible(lockin)
+        self._lockin_view_frame.setVisible(lockin)
+        self._offset_frame.setVisible(lockin)
+        self.save_npy_btn.setText(
+            "Save burst…" if lockin else "Save data…")
+
+    def _update_lockin_external_fields(self) -> None:
+        editable = (
+            self._connected and self._acq_mode == "lockin"
+            and not self._offset_acquiring and not self._closing
+            and not self._switching)
+        ref_external = (
+            self.lockin_ref_source_box.currentData() == "External")
+        trigger_external = (
+            self.lockin_trigger_mode_box.currentData() == "External")
+        self.lockin_ref_signal_edit.setEnabled(editable and ref_external)
+        self.lockin_ref_scaler_box.setEnabled(editable and ref_external)
+        self.lockin_ref_deviation_spin.setEnabled(editable and ref_external)
+        self.lockin_trigger_source_edit.setEnabled(
+            editable and trigger_external)
+
+    def _update_lockin_readback(self) -> None:
+        readback = self._readback
+        if not isinstance(readback, dict):
+            self.lockin_readback_label.setText(
+                "Readbacks appear after connect.")
+            return
+        parts = []
+        actual = readback.get("actual_ref_frequency_hz")
+        if actual is not None:
+            parts.append(f"actual ref {float(actual):.4g} Hz")
+        rate = readback.get("frame_rate_fps")
+        if rate is not None:
+            parts.append(f"frame rate {float(rate):.4g} fps")
+        frames = readback.get("configured_burst_frames")
+        if frames is not None:
+            parts.append(f"burst frames {frames}")
+        discard = readback.get("leading_frames_discarded")
+        if discard is not None:
+            parts.append(f"leading discard {discard}")
+        firmware = readback.get("firmware_version")
+        if firmware:
+            parts.append(f"firmware {firmware}")
+        self.lockin_readback_label.setText(
+            "Readback: " + "; ".join(parts) if parts
+            else "No readbacks reported.")
+
+    def _update_offset_ui(self) -> None:
+        offset = (self._offset_status
+                  if isinstance(self._offset_status, dict) else {})
+        present = bool(offset.get("map_present"))
+        compatible = bool(offset.get("compatible"))
+        enabled = bool(offset.get("enabled"))
+        effective = bool(offset.get("effective"))
+        map_info = offset.get("map") or {}
+        can_enable = (
+            self._connected and self._acq_mode == "lockin"
+            and not self._offset_acquiring and not self._closing
+            and not self._switching and present and compatible)
+        self.offset_enable_check.blockSignals(True)
+        self.offset_enable_check.setChecked(bool(enabled and compatible))
+        self.offset_enable_check.setEnabled(can_enable)
+        self.offset_enable_check.blockSignals(False)
+        if not present:
+            self.offset_status_label.setText("Offset: no map acquired.")
+            return
+        shape = map_info.get("cropped_shape") or []
+        created_text = "?"
+        created = map_info.get("created_at_s")
+        try:
+            created_text = time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime(float(created)))
+        except Exception:                            # noqa: BLE001
+            pass
+        text = (
+            f"Offset map {str(map_info.get('map_id', '?'))[:8]} — "
+            f"{map_info.get('successful_captures')}/"
+            f"{map_info.get('attempted_captures')} captures"
+            + (" (partial)" if map_info.get("partial") else "")
+            + f", acquired {created_text}"
+            + (f", shape {shape[0]}×{shape[1]}"
+               if len(shape) == 2 else ""))
+        if compatible:
+            if effective:
+                state_text = "active (corrected)"
+            elif enabled:
+                state_text = "enabled"
+            else:
+                state_text = "valid, disabled"
+            text += f" — {state_text}"
+        else:
+            differences = offset.get("differences") or {}
+            text += (" — STALE/INCOMPATIBLE: "
+                     + ", ".join(sorted(differences)))
+        self.offset_status_label.setText(text)
+
+    def _on_acq_mode_changed(self, *_args) -> None:
+        target = self.acq_mode_box.currentData() or "intensity"
+        if target == self._acq_mode:
+            return
+        self._acq_mode = target
+        self._show_mode_panels()
+        self._refresh_pending()
+        self._update_controls()
+        if (self._connected and not self._closing and not self._switching
+                and not self._offset_acquiring and not self._connecting
+                and self._connected_mode is not None
+                and target != self._connected_mode):
+            self._begin_mode_switch()
+
+    def _begin_mode_switch(self) -> None:
+        self._pending_acq_switch = self._acq_mode
+        self._switching = True
+        self._previewing = False
+        self._offset_acquiring = False
+        self._offset_map = None
+        self._offset_status = {}
+        self._readback = None
+        self._camera_identity = None
+        self._applied = None
+        self._packets.clear()
+        self._clear_frame("Switching acquisition mode…")
+        self._update_offset_ui()
+        self._update_lockin_readback()
+        self._update_controls()
+        self.status_label.setText(
+            "Switching acquisition mode — releasing the current profile…")
+        self._append_log(
+            f"Switching acquisition mode to {self._pending_acq_switch}; "
+            f"stopping preview and releasing the current profile.")
+        self._disconnect_requested.emit(self._generation)
+
+    def _do_acquire_offset(self) -> None:
+        if (not self._connected or self._closing or self._switching
+                or self._offset_acquiring):
+            return
+        if self._acq_mode != "lockin" or self._connected_mode != "lockin":
+            return
+        self._offset_acquiring = True
+        self._previewing = False
+        self.offset_progress_label.setText("Offset acquisition requested…")
+        self._update_controls()
+        self._offset_requested.emit(self._generation, 10)
+
+    def _on_offset_progress(self, generation: int, attempted: int,
+                            total: int, text: str) -> None:
+        if generation != self._generation:
+            return
+        self.offset_progress_label.setText(
+            f"Offset acquisition {attempted}/{total}: {text}")
+
+    def _on_offset_map_ready(self, generation: int, offset_map) -> None:
+        if generation != self._generation:
+            return
+        self._offset_map = offset_map
+
+    def _on_offset_finished(self, generation: int, result: dict) -> None:
+        if generation != self._generation:
+            return
+        self._offset_acquiring = False
+        if result.get("preview_resumed"):
+            self._previewing = True
+        if result.get("ok"):
+            text = (
+                f"Offset map acquired ({result.get('successes')}/"
+                f"{result.get('attempted')} captures"
+                + (", partial" if result.get("partial") else "") + ").")
+        elif result.get("cancelled"):
+            text = "Offset acquisition cancelled."
+        else:
+            text = (
+                "Offset acquisition failed: "
+                + str(result.get("error")
+                      or f"{result.get('successes')} successful captures; "
+                         f"previous map unchanged"))
+        self.offset_progress_label.setText(text)
+        self._update_controls()
+        self._update_offset_ui()
+        if isinstance(self._last_packet, LockInPacket):
+            self._refresh_display()
+
+    def _on_offset_enable_toggled(self, checked: bool) -> None:
+        if (self._closing or self._switching or self._offset_acquiring
+                or not self._connected or self._acq_mode != "lockin"):
+            return
+        self._offset_enable_requested.emit(
+            self._generation, bool(checked))
 
     def _update_controls(self) -> None:
-        if self._closing:
-            # Once closing, no new connect/configure may start: a second
-            # session would have no close() when the old close callback ends
-            # the worker.
-            for widget in (self.connect_btn, self.disconnect_btn,
-                           self.start_btn, self.stop_btn, self.apply_btn,
-                           self.mode_box, self.ip_edit, self.freq_spin,
-                           self.exposure_spin):
+        lockin_fields = (
+            self.lockin_freq_spin, self.lockin_sensitivity_spin,
+            self.lockin_time_constant_spin, self.lockin_coupling_box,
+            self.lockin_burst_frames_spin,
+            self.lockin_ref_source_box, self.lockin_trigger_mode_box,
+        )
+        config_controls = [
+            self.connect_btn, self.disconnect_btn, self.start_btn,
+            self.stop_btn, self.apply_btn, self.lockin_apply_btn,
+            self.mode_box, self.acq_mode_box, self.ip_edit,
+            self.freq_spin, self.exposure_spin, *lockin_fields,
+            self.lockin_ref_signal_edit, self.lockin_ref_scaler_box,
+            self.lockin_ref_deviation_spin,
+            self.lockin_trigger_source_edit,
+            self.acquire_offset_btn, self.cancel_offset_btn,
+            self.offset_enable_check,
+        ]
+        if self._closing or self._switching:
+            for widget in config_controls:
                 widget.setEnabled(False)
             return
 
         connected = self._connected
+        connecting = self._connecting
+        lockin = self._acq_mode == "lockin"
+        editing = connected and not self._offset_acquiring
         # 连接尚未有结果时也不能再发起一次 Connect。
-        self.connect_btn.setEnabled(not connected and not self._connecting)
+        self.connect_btn.setEnabled(not connected and not connecting)
         self.disconnect_btn.setEnabled(connected)
-        self.start_btn.setEnabled(connected and not self._previewing)
-        self.stop_btn.setEnabled(connected and self._previewing)
-        self.apply_btn.setEnabled(connected)
-        # Mode 和 Camera 决定这次连接用的配置；连接结果回来之前不能改，
-        # 否则界面显示的和 worker 实际连上的会不一致。
-        self.mode_box.setEnabled(not connected and not self._connecting)
-        # 未连接时总是可编辑 —— 之前只在 hardware 模式下启用，切到
-        # Hardware 之前根本改不了地址；而且 worker 也没接收过这个值。
-        self.ip_edit.setEnabled(not connected and not self._connecting)
-        self.freq_spin.setEnabled(connected)
-        self.exposure_spin.setEnabled(connected)
+        self.start_btn.setEnabled(connected and not self._previewing
+                                 and not self._offset_acquiring)
+        self.stop_btn.setEnabled(
+            connected and (self._previewing or self._offset_acquiring))
+        self.apply_btn.setEnabled(editing and not lockin)
+        self.lockin_apply_btn.setEnabled(editing and lockin)
+        self.mode_box.setEnabled(not connected and not connecting
+                                 and not self._offset_acquiring)
+        # Acquisition mode may be changed while connected: the page stops
+        # preview, releases the old profile and reconnects after teardown.
+        self.acq_mode_box.setEnabled(
+            not connecting and not self._offset_acquiring)
+        self.ip_edit.setEnabled(not connected and not connecting
+                                and not self._offset_acquiring)
+        for widget in (self.freq_spin, self.exposure_spin):
+            widget.setEnabled(editing and not lockin)
+        for widget in lockin_fields:
+            widget.setEnabled(editing and lockin)
+        self.acquire_offset_btn.setEnabled(editing and lockin)
+        self.cancel_offset_btn.setEnabled(
+            connected and self._offset_acquiring)
+        self._update_lockin_external_fields()
+        self._update_offset_ui()
         # Display controls work with or without a connection.
 
     # ------------------------------------------------------------------
     # Actions
     # ------------------------------------------------------------------
     def _do_connect(self) -> None:
-        if self._closing or self._connecting:
+        if self._closing or self._connecting or self._switching:
             return
-        mode = self.mode_box.currentData()
+        connection = self.mode_box.currentData()
+        try:
+            config = self._current_config()
+        except CameraError as exc:
+            self._append_log(f"Invalid configuration: {exc}")
+            self.status_label.setText(f"Invalid configuration: {exc}")
+            return
         self._generation += 1
         self._connecting = True
         self._update_controls()          # 立即锁 Mode / Camera / Connect
         self._packets.clear()
         self._applied = None
+        self._connected_mode = None
+        self._offset_map = None
+        self._offset_status = {}
+        self._offset_acquiring = False
+        self._camera_identity = None
+        self._readback = None
         self._clear_frame("Connecting…")
+        self._update_offset_ui()
+        self._update_lockin_readback()
         self.status_label.setText(
-            "Connecting (hardware)…" if mode == "hardware"
-            else "Connecting (simulated)…")
-        self._connect_requested.emit(self._generation, mode,
-                                     self.ip_edit.text().strip())
+            f"Connecting ({connection}, {self._acq_mode})…")
+        self._connect_requested.emit(self._generation, connection, config)
 
     def _do_disconnect(self) -> None:
-        if self._closing:
+        if self._closing or self._switching:
             return
         self._previewing = False
         self._disconnect_requested.emit(self._generation)
 
     def _do_start(self) -> None:
-        if not self._connected or self._closing:
+        if (not self._connected or self._closing or self._switching
+                or self._offset_acquiring):
             return
         self._previewing = True
         self._start_requested.emit()
         self._update_controls()
 
     def _do_stop(self) -> None:
-        if self._closing:
+        if self._closing or self._switching:
             return
         self._previewing = False
         self._stop_requested.emit()
         self._update_controls()
 
     def _do_apply(self) -> None:
-        if not self._connected or self._closing:
+        if (not self._connected or self._closing or self._switching
+                or self._offset_acquiring):
             return
         try:
             config = self._current_config()
@@ -720,9 +1464,12 @@ class HeliotisPage(QWidget):
             return
         self._connecting = False
         self._connected = True
+        if self._connected_mode is None:
+            self._connected_mode = self._acq_mode
         # _applied 不在这里设：后端可能拒绝或重置了配置（重连回到默认
         # 14000 µs）。它由 _on_status 里的 status["config"] 更新。
         self._update_controls()
+        self._update_lockin_readback()
         self.status_label.setText("Connected — press Start preview.")
 
     def _on_connect_failed(self, generation: int) -> None:
@@ -730,33 +1477,107 @@ class HeliotisPage(QWidget):
             return
         self._connecting = False
         self._connected = False
+        self._connected_mode = None
+        self._offset_acquiring = False
+        self._offset_map = None
+        self._offset_status = {}
+        self._update_offset_ui()
+        self._update_lockin_readback()
         self._update_controls()
         self.status_label.setText("Connection failed — see the log.")
 
     def _on_status(self, generation: int, status: dict) -> None:
         if generation != self._generation:
             return
+        state = status.get("state", "")
+        mode = status.get("mode")
         # The applied configuration comes from the backend snapshot, not from
         # the spin boxes: what matters is what the hardware accepted.
         config = status.get("config")
         if config:
-            self._applied = IntensityConfig(
-                ref_frequency_hz=config["ref_frequency_hz"],
-                exposure_us=config["exposure_us"],
-                n_periods=config["n_periods"],
-                n_frames=config["n_frames"],
-            )
+            if mode == "lockin" or config.get("mode") == "lockin":
+                self._applied = LockInConfig(
+                    ref_frequency_hz=config["ref_frequency_hz"],
+                    sensitivity=config["sensitivity"],
+                    time_constant_periods=config["time_constant_periods"],
+                    coupling=config["coupling"],
+                    burst_frames=config["burst_frames"],
+                    reference_source_type=config["reference_source_type"],
+                    reference_source_signal=config.get(
+                        "reference_source_signal"),
+                    reference_frequency_scaler=config[
+                        "reference_frequency_scaler"],
+                    expected_frequency_deviation=config[
+                        "expected_frequency_deviation"],
+                    measurement_initiation_mode=config[
+                        "measurement_initiation_mode"],
+                    measurement_trigger_source=config.get(
+                        "measurement_trigger_source"),
+                    crop_pixels=config.get("crop_pixels", CROP_PIXELS),
+                    ip_address=config.get("ip_address", DEFAULT_DEVICE_NAME),
+                )
+            else:
+                self._applied = IntensityConfig(
+                    ref_frequency_hz=config["ref_frequency_hz"],
+                    exposure_us=config["exposure_us"],
+                    n_periods=config["n_periods"],
+                    n_frames=config["n_frames"],
+                    ip_address=config.get("ip_address", DEFAULT_DEVICE_NAME),
+                )
             self._refresh_pending()
 
-        state = status.get("state", "")
-        if state == "error" and status.get("error"):
+        if "camera_identity" in status:
+            self._camera_identity = status.get("camera_identity")
+        if "readback" in status:
+            self._readback = status.get("readback")
+            self._update_lockin_readback()
+        if "offset" in status and isinstance(status.get("offset"), dict):
+            previous = (self._offset_status
+                        if isinstance(self._offset_status, dict) else {})
+            new_offset = status["offset"]
+            effective_changed = (
+                bool(previous.get("effective"))
+                != bool(new_offset.get("effective")))
+            map_changed = (
+                (previous.get("map") or {}).get("map_id")
+                != (new_offset.get("map") or {}).get("map_id"))
+            self._offset_status = new_offset
+            if not new_offset.get("map_present"):
+                self._offset_map = None
+            self._update_offset_ui()
+            if isinstance(self._last_packet, LockInPacket) and (
+                    effective_changed
+                    or (map_changed and self._offset_map is not None)):
+                self._refresh_display()
+
+        if mode in ("intensity", "lockin") and state != "disconnected":
+            self._connected_mode = mode
+
+        if state == "error":
             self._connecting = False
-            self.status_label.setText(f"Error: {status['error']}")
+            self._previewing = False
+            error = status.get("error") or status.get("last_error")
+            self.status_label.setText(f"Error: {error}")
+            self._update_controls()
         elif state == "disconnected":
             self._connecting = False
             self._connected = False
+            self._connected_mode = None
+            self._previewing = False
+            self._offset_acquiring = False
+            self._offset_map = None
+            self._offset_status = {}
+            self._readback = None
+            self._applied = None
+            self._refresh_pending()
+            self._update_offset_ui()
+            self._update_lockin_readback()
             self._update_controls()
             self.status_label.setText("Disconnected")
+        elif state == "calibrating":
+            self._offset_acquiring = True
+            self.status_label.setText("Offset acquisition in progress…")
+            self._update_controls()
         elif state == "idle":
             self.status_label.setText(
                 "Connected, idle"
@@ -767,11 +1588,28 @@ class HeliotisPage(QWidget):
             self._worker.gui_ready.set()   # 别让旧连接的包卡住背压
             return           # stale connection
         self._packets.append(packet)
-        self._render_packet(packet)
-        rng = f"{packet.image.min():.1f} … {packet.image.max():.1f}"
-        self.status_label.setText(
-            f"Burst {packet.burst_id}  {packet.shape[0]}×{packet.shape[1]}  "
-            f"float64  [{rng}] a.u.")
+        if isinstance(packet, LockInPacket):
+            self.lockin_frame_spin.blockSignals(True)
+            self.lockin_frame_spin.setRange(0, max(0, packet.n_frames - 1))
+            self.lockin_frame_spin.setValue(max(0, packet.n_frames - 1))
+            self.lockin_frame_spin.blockSignals(False)
+            self._render_packet(packet)
+            image = self._last_display_image
+            if image is not None:
+                finite = np.asarray(image)[np.isfinite(image)]
+                rng = (f"{finite.min():.1f} … {finite.max():.1f}"
+                       if finite.size else "all masked")
+            else:
+                rng = "—"
+            self.status_label.setText(
+                f"Lock-in burst {packet.burst_id}  {packet.n_frames} frames  "
+                f"{packet.shape[1]}×{packet.shape[2]}  [{rng}] a.u.")
+        else:
+            self._render_packet(packet)
+            rng = f"{packet.image.min():.1f} … {packet.image.max():.1f}"
+            self.status_label.setText(
+                f"Burst {packet.burst_id}  {packet.shape[0]}×{packet.shape[1]}  "
+                f"float64  [{rng}] a.u.")
         # 告诉 worker 可以发下一帧了。
         self._release_backpressure()
 
@@ -794,8 +1632,30 @@ class HeliotisPage(QWidget):
             self._shutdown_worker()
             self.close()
             return
+        if self._pending_acq_switch is not None:
+            self._pending_acq_switch = None
+            self._switching = False
+            self._connected = False
+            self._connected_mode = None
+            self._previewing = False
+            self._offset_acquiring = False
+            self._offset_map = None
+            self._offset_status = {}
+            self._update_offset_ui()
+            self._update_controls()
+            self._do_connect()
+            return
         self._connected = False
+        self._connected_mode = None
         self._previewing = False
+        self._offset_acquiring = False
+        self._offset_map = None
+        self._offset_status = {}
+        self._readback = None
+        self._camera_identity = None
+        self._applied = None
+        self._update_offset_ui()
+        self._update_lockin_readback()
         self._update_controls()
         self._clear_frame("Disconnected")
 

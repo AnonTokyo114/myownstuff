@@ -43,7 +43,12 @@ def display_range(image, *, manual_min=None, manual_max=None,
     if manual_min is not None and manual_max is not None:
         lo, hi = float(manual_min), float(manual_max)
     else:
-        lo, hi = float(np.min(image)), float(np.max(image))
+        array = np.asarray(image)
+        finite = array[np.isfinite(array)]
+        if finite.size:
+            lo, hi = float(finite.min()), float(finite.max())
+        else:
+            lo, hi = 0.0, 1.0
     if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
         hi = lo + 1.0
     contrast_value = float(contrast)
@@ -85,14 +90,27 @@ def roi_stats(image, roi) -> dict | None:
     block = np.asarray(image, dtype=np.float64)[r0:r1 + 1, c0:c1 + 1]
     if block.size == 0:
         return None
+    finite = block[np.isfinite(block)]
+    if finite.size == 0:
+        return {
+            "rows": (r0, r1),
+            "cols": (c0, c1),
+            "mean": float("nan"),
+            "std": float("nan"),
+            "min": float("nan"),
+            "max": float("nan"),
+            "pixels": 0,
+            "masked_pixels": int(block.size),
+        }
     return {
         "rows": (r0, r1),
         "cols": (c0, c1),
-        "mean": float(block.mean()),
-        "std": float(block.std()),
-        "min": float(block.min()),
-        "max": float(block.max()),
-        "pixels": int(block.size),
+        "mean": float(finite.mean()),
+        "std": float(finite.std()),
+        "min": float(finite.min()),
+        "max": float(finite.max()),
+        "pixels": int(finite.size),
+        "masked_pixels": int(block.size - finite.size),
     }
 
 
@@ -127,25 +145,27 @@ class IntensityView(QWidget):
         self.render_empty("Not connected")
 
     # ------------------------------------------------------------------
-    def render(self, packet, *, cmap: str, vmin: float, vmax: float,
+    def render(self, image, *, title: str, cmap: str, vmin: float, vmax: float,
                roi=None) -> None:
-        """Draw an acquisition packet, its colour bar and an optional ROI."""
+        """Draw one 2-D display frame, its colour bar and an optional ROI."""
         from matplotlib.patches import Rectangle
 
-        self._frame_shape = tuple(packet.shape)
+        image_array = np.asarray(image)
+        if image_array.ndim != 2:
+            raise ValueError(
+                f"display image must be 2-D, got {image_array.shape}.")
+        self._frame_shape = tuple(image_array.shape)
         self.figure.clear()
         ax = self.figure.add_subplot(111)
         self._ax = ax
         # aspect="equal": a pixel is square. With "auto" a 502x542 image was
         # stretched to fill the canvas, turning circles into ellipses.
-        image = ax.imshow(packet.image, cmap=cmap, vmin=vmin, vmax=vmax,
-                          aspect="equal", origin="upper",
-                          interpolation="nearest")
-        bar = self.figure.colorbar(image, ax=ax)
+        artist = ax.imshow(image_array, cmap=cmap, vmin=vmin, vmax=vmax,
+                           aspect="equal", origin="upper",
+                           interpolation="nearest")
+        bar = self.figure.colorbar(artist, ax=ax)
         bar.set_label("counts (a.u.)")
-        ax.set_title(
-            f"{packet.mode}  burst {packet.burst_id}  "
-            f"{packet.shape[0]}×{packet.shape[1]}  a.u.")
+        ax.set_title(title)
         ax.set_xlabel("column")
         ax.set_ylabel("row")
         if roi is not None:
