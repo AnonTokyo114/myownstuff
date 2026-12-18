@@ -215,23 +215,55 @@ class Stage2FixTests(unittest.TestCase):
     # 1 -----------------------------------------------------------------
     def test_backpressure_blocks_new_frames(self):
         """GUI 没处理完上一帧时，worker 不应继续发。"""
+        from PySide6.QtCore import Qt
         page = self.make()
-        worker = page._worker
-        self.assertTrue(worker.gui_ready.is_set())
-        worker.gui_ready.clear()
-
         page._do_connect()
         self.assertTrue(self.wait(lambda: page._connected))
+        worker = page._worker
+        self.assertTrue(worker.gui_ready.is_set(),
+                        "connect should leave the handshake ready")
+        session = worker._session
+        original_acquire = session.acquire_once
+        acquired = []
 
-        # 背压关闭时，worker 的 burst 不应 emit 新包
+        def counted():
+            packet = original_acquire()
+            acquired.append(time.monotonic())
+            return packet
+
+        session.acquire_once = counted
         emitted = []
-        worker.packet_ready.connect(lambda g, pkt: emitted.append(pkt))
-        worker._previewing = True
-        worker._burst()
-        self.assertEqual(emitted, [], "背压关闭时仍在发帧")
+        # DirectConnection records actual signal emissions immediately in the
+        # worker thread instead of observing an unprocessed queued callback.
+        worker.packet_ready.connect(
+            lambda g, pkt: emitted.append(pkt), Qt.DirectConnection)
+        # Establish backpressure only after connection: connect itself sets
+        # gui_ready and would otherwise erase the pressure.
+        worker.gui_ready.clear()
+        try:
+            # Drive Start through the normal queued page -> worker signal.
+            page._do_start()
+            self.assertTrue(self.wait(lambda: len(acquired) >= 3, timeout=8),
+                            "worker should keep trying while backpressured")
+            self.assertEqual(emitted, [],
+                             "背压关闭时仍在发帧")
+            self.assertEqual(len(page._packets), 0,
+                             "背压关闭时页面仍收到包")
 
-        worker._previewing = False
-        worker.gui_ready.set()
+            # Release pressure and require both an actual emission and fresh
+            # delivery to the GUI.
+            worker.gui_ready.set()
+            self.assertTrue(self.wait(lambda: emitted, timeout=8),
+                            "释放背压后 worker 应发出新包")
+            self.assertTrue(self.wait(lambda: len(page._packets) > 0,
+                                      timeout=8),
+                            "释放背压后新包应到达 GUI")
+            self.assertLessEqual(len(page._packets), 2)
+        finally:
+            page._do_stop()
+            self.assertTrue(self.wait(lambda: not worker._previewing,
+                                      timeout=5))
+            session.acquire_once = original_acquire
 
     def test_packet_processing_releases_backpressure(self):
         page = self.make()
@@ -239,9 +271,19 @@ class Stage2FixTests(unittest.TestCase):
         self.assertTrue(self.wait(lambda: page._connected))
         page._do_start()
         self.assertTrue(self.wait(lambda: len(page._packets) > 0))
-        # 处理完包之后 gui_ready 应该重新被置位
-        self.assertTrue(self.wait(
-            lambda: page._worker is None or page._worker.gui_ready.is_set()))
+        packet = page._last_packet
+        worker = page._worker
+        page._do_stop()
+        self.assertTrue(self.wait(lambda: not worker._previewing, timeout=5))
+        # Drain deliveries queued before the stop, then inspect the handshake
+        # with the worker quiescent: consuming a packet must release it.
+        for _ in range(20):
+            self.app.processEvents()
+        worker.gui_ready.clear()
+        self.assertFalse(worker.gui_ready.is_set())
+        page._on_packet(page._generation, packet)
+        self.assertTrue(worker.gui_ready.is_set(),
+                        "GUI consuming a packet must release backpressure")
 
     # 2 -----------------------------------------------------------------
     def test_reconnect_applies_the_current_ui_config(self):
