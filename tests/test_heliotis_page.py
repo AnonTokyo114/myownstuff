@@ -977,7 +977,12 @@ class SingleActiveDisplayTests(unittest.TestCase):
         self.assertEqual(page._generation, generation)
         self.assertIs(page._worker, worker)
         self.assertLessEqual(len(page._packets), 2)
-        self.assertTrue(worker.gui_ready.is_set())
+        # worker.gui_ready is transient during live preview: cleared before
+        # the worker emits a packet and set when the GUI consumes it. A
+        # snapshot here can legitimately catch it clear between frames.
+        # Progress through the popout/dock cycles plus the bounded deque show
+        # the handshake is advancing; the dedicated backpressure tests assert
+        # the flag deterministically.
         page._do_stop()
 
     # 3 -----------------------------------------------------------------
