@@ -280,6 +280,8 @@ def intensity_image(blocks: np.ndarray,
 LOCKIN_DEFAULT_REF_FREQUENCY = 10_000
 LOCKIN_MIN_SENSITIVITY = 0.0
 LOCKIN_MAX_SENSITIVITY = 1.0
+LOCKIN_MIN_EXPECTED_FREQUENCY_DEVIATION = 0.0
+LOCKIN_MAX_EXPECTED_FREQUENCY_DEVIATION = 100.0
 LOCKIN_DEFAULT_SENSITIVITY = 0.5
 LOCKIN_MIN_TIME_CONSTANT = 1
 LOCKIN_MAX_TIME_CONSTANT = 200
@@ -396,9 +398,13 @@ class LockInConfig:
             raise CameraError(
                 f"crop_pixels must be zero or positive, got "
                 f"{self.crop_pixels}.")
-        if self.expected_frequency_deviation < 0:
+        if not (LOCKIN_MIN_EXPECTED_FREQUENCY_DEVIATION
+                <= self.expected_frequency_deviation
+                <= LOCKIN_MAX_EXPECTED_FREQUENCY_DEVIATION):
             raise CameraError(
-                "expected_frequency_deviation must be zero or positive.")
+                "expected_frequency_deviation must be between "
+                f"{LOCKIN_MIN_EXPECTED_FREQUENCY_DEVIATION:g} and "
+                f"{LOCKIN_MAX_EXPECTED_FREQUENCY_DEVIATION:g}.")
 
     def describe(self) -> str:
         return (

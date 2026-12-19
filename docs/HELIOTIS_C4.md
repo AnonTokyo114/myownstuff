@@ -326,7 +326,7 @@ metadata（map id、sample counts、policy、settings、LED readbacks、created_
 
 新增 **Load settings… / Save settings…**：接受设置 preset 或导出 JSON 的 `applied_config`；先完整校验再填表；连接时自动 Apply，跨模式沿用释放/重连；断开时准备草稿。导入作用于连接栏选中的相机，不把旧 readback/时间戳/map 描述当成设备命令，也不从 JSON 恢复校准像素。
 
-**Save burst…** 默认导出 `<base>_I.tif` / `<base>_Q.tif` float32 多页堆栈与 `<base>_metadata.json`。校正有效时另存 raw I/Q 和 float64 offset maps。图像保留符号、原 packet 几何与全部 retained frames；不额外裁剪、转置、归一化或减去时间均值。NPZ float64 仍可选。TIFF 按帧写出，需要 `tifffile`；已有 companion 文件时须选新 basename。文件角色/精度都写入 JSON，含旧 writer 的 camera/led 字段别名；旧分析 GUI 的实际读取仍待验收。
+**Save burst…** 默认导出 `<base>_I.tif` / `<base>_Q.tif` float32 多页堆栈与 `<base>_metadata.json`。校正有效时另存 raw I/Q 和 float64 offset maps。图像保留符号、原 packet 几何与全部 retained frames；不额外裁剪、转置、归一化或减去时间均值。NPZ float64 仍可选。TIFF 按帧写出，需要 `tifffile`；已有 companion 文件时须选新 basename，且发布采用无覆盖创建，预检之后才出现的同名文件也不会被覆盖。文件角色/精度都写入 JSON，含旧 writer 的 camera/led 字段别名；旧分析 GUI 的实际读取仍待验收。
 
 仍为 **single-burst**：Burst frames 设置每通道请求帧数（4–900，默认20），Apply 后重新采集再保存；Frame 只控制显示。没有新增跨 burst 长录制。本轮 JSON/TIFF 操作已在模拟器验证，不能写成真机已通过。
 

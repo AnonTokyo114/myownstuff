@@ -72,9 +72,11 @@ from core.heliotis.models import (
     LOCKIN_DEFAULT_SENSITIVITY,
     LOCKIN_DEFAULT_TIME_CONSTANT,
     LOCKIN_MAX_BURST_FRAMES,
+    LOCKIN_MAX_EXPECTED_FREQUENCY_DEVIATION,
     LOCKIN_MAX_SENSITIVITY,
     LOCKIN_MAX_TIME_CONSTANT,
     LOCKIN_MIN_BURST_FRAMES,
+    LOCKIN_MIN_EXPECTED_FREQUENCY_DEVIATION,
     LOCKIN_MIN_SENSITIVITY,
     LOCKIN_MIN_TIME_CONSTANT,
     N_FRAMES,
@@ -395,7 +397,9 @@ class HeliotisPage(QWidget):
         lockin_form.addRow("Ref scaler", self.lockin_ref_scaler_box)
 
         self.lockin_ref_deviation_spin = QDoubleSpinBox()
-        self.lockin_ref_deviation_spin.setRange(0.0, 100.0)
+        self.lockin_ref_deviation_spin.setRange(
+            LOCKIN_MIN_EXPECTED_FREQUENCY_DEVIATION,
+            LOCKIN_MAX_EXPECTED_FREQUENCY_DEVIATION)
         self.lockin_ref_deviation_spin.setDecimals(2)
         self.lockin_ref_deviation_spin.setValue(1.0)
         self.lockin_ref_deviation_spin.setSuffix(" %")

@@ -23,10 +23,10 @@ so loading it does not restore an old calibration. Applying settings disables
 correction under the existing map-compatibility rules.
 
 The form supports the fixed 4-frame/100-period intensity profile, five-row
-lock-in crop, three sensitivity decimal places and two reference-deviation
-decimal places. Files outside those form capabilities are rejected rather than
-silently rounded or changed. Connection, switching, calibration and close lock
-the settings actions.
+lock-in crop, three sensitivity decimal places, two reference-deviation decimal
+places and a 0-100% deviation range. Files outside those form capabilities are
+rejected rather than silently rounded or changed. Connection, switching,
+calibration and close lock the settings actions.
 
 ## One burst and its length
 
@@ -53,9 +53,11 @@ Choose TIFF for the old analysis workflow. Given a base name `measurement.tif`:
 
 All companion files use the same base name. Choose a new base name if companions
 already exist. TIFF data are staged before publication; metadata is published
-last. Frames are written one at a time without allocating a second full
-corrected stack. Export preserves the packet geometry; display ROI, colours,
-contrast and the selected displayed channel do not crop or recolour the data.
+last. Publication uses exclusive creation, so a same-named file created after
+the initial check is preserved and the export fails instead of overwriting it.
+Frames are written one at a time without allocating a second full corrected
+stack. Export preserves the packet geometry; display ROI, colours, contrast and
+the selected displayed channel do not crop or recolour the data.
 
 Float32 stacks match the supplied old writer and preserve negative values;
 float64-to-float32 rounding is documented by the stored dtype. The maps retain

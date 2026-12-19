@@ -81,6 +81,44 @@ class FileGuiTests(unittest.TestCase):
         self.assertEqual(writes, [])
         self.assertIn("Load settings failed", page.log_view.toPlainText())
 
+    def test_out_of_form_range_deviation_does_not_mutate_connected_state(self):
+        page = self.make()
+        page._do_connect()
+        self.assertTrue(self.wait(lambda: page._connected))
+        worker = page._worker
+        before_config = page._current_config()
+        before_applied = page._applied
+        writes = []
+        page._apply_requested.connect(writes.append)
+        document = {
+            "format": "heliotis-camera-settings/1",
+            "mode": "lockin",
+            "config": {
+                "ref_frequency_hz": 12000,
+                "sensitivity": 0.5,
+                "time_constant_periods": 10,
+                "coupling": "DC",
+                "burst_frames": 20,
+                "reference_source_type": "External",
+                "reference_source_signal": "FI2",
+                "reference_frequency_scaler": "Off",
+                "expected_frequency_deviation": 101.0,
+                "measurement_initiation_mode": "Internal",
+                "measurement_trigger_source": None,
+                "crop_pixels": 5,
+            },
+        }
+        self.load(page, document)
+        self.assertEqual(page._current_config(), before_config)
+        self.assertEqual(page._acq_mode, "intensity")
+        self.assertIs(page._worker, worker)
+        self.assertEqual(writes, [])
+        self.assertEqual(page._applied, before_applied)
+        self.assertEqual(page.lockin_ref_deviation_spin.value(), 1.0)
+        self.assertEqual(page.lockin_freq_spin.value(), 10000)
+        self.assertEqual(page._worker._session.mode, "intensity")
+        self.assertIn("Load settings failed", page.log_view.toPlainText())
+
     def test_connected_profile_switch_and_automatic_apply_while_previewing(self):
         page = self.make()
         page._do_connect()

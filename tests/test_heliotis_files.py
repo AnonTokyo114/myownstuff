@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+import core.heliotis.files as files_module
 from core.heliotis.files import read_settings, settings_document, write_tiff_burst
 from core.heliotis.models import CameraError, IntensityConfig, LockInConfig, LockInOffsetMap, LockInPacket
 
@@ -55,7 +56,11 @@ class SettingsTests(unittest.TestCase):
             {"burst_frames": True}, {"burst_frames": 901},
             {"reference_source_type": "External", "reference_source_signal": None},
             {"reference_source_type": "External", "reference_source_signal": True},
+            {"reference_source_type": "External", "reference_source_signal": " FI2 "},
             {"measurement_initiation_mode": "External", "measurement_trigger_source": " "},
+            {"expected_frequency_deviation": 100.01},
+            {"expected_frequency_deviation": 101.0},
+            {"expected_frequency_deviation": -0.01},
             {"unexpected_write": 12},
         ]
         for values in invalid_values:
@@ -67,6 +72,12 @@ class SettingsTests(unittest.TestCase):
                          {"mode": "intensity", "config": {"n_frames": 8}}]:
             with self.subTest(document=document), self.assertRaises(CameraError):
                 self.load(document)
+
+    def test_deviation_accepts_the_form_upper_bound(self):
+        restored = self.load({
+            "mode": "lockin",
+            "config": {"expected_frequency_deviation": 100.0}})
+        self.assertEqual(restored.expected_frequency_deviation, 100.0)
 
 
 @unittest.skipIf(tifffile is None, "TIFF export extra not installed")
@@ -158,6 +169,32 @@ class TiffTests(unittest.TestCase):
         packet = self.packet()
         with patch.dict("sys.modules", {"tifffile": None}), self.assertRaisesRegex(CameraError, "tifffile"):
             write_tiff_burst("unused.tif", packet, self.metadata(packet, False))
+
+    def test_late_companion_is_preserved_and_rollback_removes_only_own_files(self):
+        packet = self.packet()
+        marker = b"competitor file created after preflight"
+        original_publish = files_module._publish_exclusive
+        for target in ("raced_I.tif", "raced_Q.tif", "raced_metadata.json"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as folder:
+                folder = Path(folder)
+                race_path = folder / target
+
+                def racing_publish(source, destination):
+                    if destination.name == target:
+                        race_path.write_bytes(marker)
+                    return original_publish(source, destination)
+
+                with patch.object(
+                        files_module, "_publish_exclusive",
+                        side_effect=racing_publish):
+                    with self.assertRaisesRegex(CameraError, "already exists"):
+                        write_tiff_burst(
+                            folder / "raced.tif", packet,
+                            self.metadata(packet, False))
+                self.assertEqual(race_path.read_bytes(), marker)
+                self.assertEqual(
+                    {path.name for path in folder.iterdir()}, {target},
+                    "failed export must roll back its own files and keep the competitor's")
 
 
 if __name__ == "__main__":

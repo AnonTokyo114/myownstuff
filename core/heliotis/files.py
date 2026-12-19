@@ -5,8 +5,11 @@ No Qt or vendor SDK imports. tifffile is loaded only when exporting TIFF.
 from __future__ import annotations
 
 from dataclasses import asdict, fields
+import errno
 import json
+import os
 from pathlib import Path
+import shutil
 import tempfile
 
 import numpy as np
@@ -19,6 +22,44 @@ from core.heliotis.lockin import offset_map_packet_differences
 from core.heliotis.timing import validate_timing
 
 SETTINGS_FORMAT = "heliotis-camera-settings/1"
+
+
+def _publish_exclusive(source: Path, destination: Path) -> None:
+    """Publish *source* at *destination* without overwriting an existing file."""
+    try:
+        os.link(source, destination)
+        return
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        # Hard links are not available on every filesystem/share. Fall back
+        # to an exclusive-create copy, which still refuses to overwrite.
+        if exc.errno not in (
+                errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP,
+                errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+            raise
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    try:
+        fd = os.open(destination, flags, 0o666)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            raise FileExistsError(
+                errno.EEXIST, os.strerror(errno.EEXIST), str(destination)
+            ) from exc
+        raise
+    try:
+        with os.fdopen(fd, "wb") as target, source.open("rb") as staged:
+            shutil.copyfileobj(staged, target)
+    except BaseException:
+        try:
+            destination.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def settings_document(config: IntensityConfig | LockInConfig) -> dict:
@@ -77,6 +118,9 @@ def read_settings(path, *, camera_address: str):
             if value is not None and (not isinstance(value, str)
                                       or not value.strip()):
                 raise CameraError(f"{name} must be a non-empty string or null.")
+            if value is not None and value != value.strip():
+                raise CameraError(
+                    f"{name} must not have leading or trailing whitespace.")
         if config.crop_pixels != CROP_PIXELS:
             raise CameraError(f"This camera window supports crop_pixels={CROP_PIXELS}.")
         for name, precision in (("sensitivity", 3), ("expected_frequency_deviation", 2)):
@@ -174,10 +218,20 @@ def write_tiff_burst(path, packet: LockInPacket, metadata: dict,
         try:
             # Publish metadata last: it describes a completed set of files.
             for dest in destinations:
-                (staging / dest.name).replace(dest)
+                try:
+                    _publish_exclusive(staging / dest.name, dest)
+                except FileExistsError as exc:
+                    raise CameraError(
+                        f"{dest.name} already exists; choose a new TIFF base "
+                        f"name.") from exc
                 published.append(dest)
-        except OSError:
+        except BaseException:
+            # Remove only files this export actually published; a competitor
+            # created after preflight is preserved byte-for-byte.
             for dest in published:
-                dest.unlink(missing_ok=True)
+                try:
+                    dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
     return metadata_path
