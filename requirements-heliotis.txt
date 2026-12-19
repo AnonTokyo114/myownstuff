@@ -21,3 +21,6 @@ packaging>=23.0
 # Stage 2 camera window display. matplotlib's QtAgg backend; pyqtgraph is
 # not used by the camera page. The main application already requires it.
 matplotlib>=3.6
+
+# Numeric, paired I/Q TIFF stacks (loaded only for TIFF export).
+tifffile>=2023.4

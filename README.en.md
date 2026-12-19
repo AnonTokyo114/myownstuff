@@ -152,9 +152,10 @@ The main navigation is **Home**, **Calculus**, **Formula Renderer**, **Optics**,
 | Device Interface | Launches individual device applications in separate processes |
 
 The implemented device windows are ASI LX-4000 stage control, NI analog output,
-Thorlabs FW102C filter wheel, Thorlabs PM100D and Tektronix AFG3102. The last
-three are under **Other instruments**. Camera, Laser and Oscilloscope category
-windows remain placeholders.
+Thorlabs FW102C filter wheel, Thorlabs PM100D, Tektronix AFG3102 and Heliotis C4.
+The filter wheel, PM100D and AFG3102 are under **Other instruments**. Laser and
+Oscilloscope remain placeholders. For Heliotis JSON settings and paired TIFF /
+NPZ single-burst export, see [the camera file guide](docs/HELIOTIS_FILES.en.md).
 
 Device windows can also be launched directly with the project interpreter:
 
@@ -164,6 +165,7 @@ python -m devicegui.daq_app
 python -m devicegui.filterwheel_app
 python -m devicegui.pm100d_app
 python -m devicegui.afg3102_app
+python -m devicegui.camera_app
 ```
 
 Here and in the developer commands below, `python` must refer to the project

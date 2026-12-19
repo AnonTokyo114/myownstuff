@@ -2,7 +2,7 @@
 
 这份文档记录**已实现到哪一步**、**怎么在没有相机的情况下跑**、以及**接真机前必须先做的事**。
 
-当前状态：**Stage 0/1/2 已完成**；Stage 2 后续（时间戳、单一活动显示）用户回复“part 2 good”。lock-in 默认 profile 已通过第一次真机采集/重连检查（2026-12-17 报告；**实验室实际 checkout 的 commit SHA 未记录**，reviewed reference 为 `f18be30`）。**Stage 3 Milestone 2**：Intensity/Lock-in 选择、I/Q 与振幅/相位显示、NPZ+JSON 导出、offset 采集/校正已实现并通过模拟器/离线测试，**lock-in GUI 与 offset 尚未真机验证**，光学相位/增益标定仍未做。
+当前状态：**Stage 0/1/2 已完成**；Stage 2 后续（时间戳、单一活动显示）用户回复“part 2 good”。lock-in 默认 profile 已通过第一次真机采集/重连检查（2026-12-17 报告；**实验室实际 checkout 的 commit SHA 未记录**，reviewed reference 为 `f18be30`）。**Stage 3 Milestone 2**：Intensity/Lock-in 选择、I/Q 与振幅/相位显示、NPZ+JSON 导出、offset 采集/校正已实现并通过模拟器/离线测试，**lock-in GUI 与 offset 已有基本真机反馈及一份完整 burst 的减法核验**（见下方新增记录），光学相位/增益标定仍未做。JSON 导入、TIFF 导出见 [English file guide](HELIOTIS_FILES.en.md)，新功能待实验室验收。
 
 ## 目录
 
@@ -172,7 +172,7 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 
 ### 还没做的
 
-- **lock-in GUI 与 offset 的真机验收**（功能已实现，见 Stage 3；只有模拟器/离线验证）
+- **lock-in GUI/offset 的完整可靠性与光学验收**（基本操作已有用户反馈及真实 NPZ 减法核验；JSON/TIFF 新功能待真机验收）
 - **相机接入 Experiment**
 - **绝对相位 / 符号 / 增益 / 光功率标定** —— I/Q 标签沿用旧解析器的约定
 - 上面列出的**那次硬件会话未明确确认的 intensity GUI 项**（ROI、手动范围/对比度、paired NPY）
@@ -181,7 +181,7 @@ GUI 线程  ──信号──▶  worker 线程（唯一的 SDK 拥有者）
 ## Stage 3：lock-in（Milestone 1 + 2）
 
 默认 lock-in profile 已通过第一次真机采集/重连检查；Milestone 2 的 GUI、I/Q 显示、导出、
-offset 采集/校正和未标定振幅/相位视图已实现并通过模拟器/离线测试，**尚未在真机上验证**。
+offset 采集/校正和未标定振幅/相位视图已实现；基本 GUI 操作已有用户真机反馈，已上传的校正 burst 通过减法核验；其余可靠性与光学验证仍待完成。
 Hardware/Simulated 与 acquisition mode（Intensity / Lock-in）是两个独立选择。
 
 ### 第一次真机结果（2026-12-17 报告）
@@ -275,7 +275,7 @@ source/pin 和 Trigger mode/pin），**Apply 仍要求已连接**；连接/切�
 “整个 burst 的标量摘要”**：视图是所选帧；没有“平均 I/Q 的 amplitude”与“每帧 amplitude
 平均”的歧义。
 
-**导出**：intensity 的 NPY/PNG 行为保持。lock-in 的 `Save burst…` 写 `.npz` + 同名 `.json`
+**导出**：intensity 的 NPY/PNG 行为保持。lock-in 的 `Save burst…` 默认写成对 float32 TIFF 和 `_metadata.json`；旧 NPZ 仍可选，写 `.npz` + 同名 `.json`
 sidecar（并在 NPZ 内嵌 `metadata_json`，`allow_pickle=False` 可读）：`i_raw`、`q_raw` 永远为
 未校正完整栈 `(frames, rows, cols)`；仅当 offset correction 有效启用时另含 `i_corrected`、
 `q_corrected`、`offset_i`、`offset_q`。元数据包含 camera identity、applied config、
@@ -315,10 +315,20 @@ metadata（map id、sample counts、policy、settings、LED readbacks、created_
    预览；预览仅在之前正在运行且用户没有 Stop/Close、且没有错误时恢复；配置校验在
    CALIBRATING 状态会被拒绝（worker 也拒绝 Apply/Start preview）。
 
-**当前限制**：以上 offset/振幅/相位/GUI 路径都只有模拟器/离线测试；尚未做真机 offset
-map 采集/校正、真机 GUI 模式切换（同一连接多 burst/模式切换/关窗）、或光学幅度/相位
-验证。相位/符号/增益/光学功率仍未标定；offset 只去除 per-pixel 固定基线，不消除噪声偏差，
+**当前限制**：基本 GUI/offset 操作已有用户真机反馈，完整校正 NPZ 通过 `raw - offset` 数值核验；尚未独立重算 offset 的十次源采集，也未完成取消/恢复/长时间/受控光学幅相验证。JSON 导入及 TIFF 导出为本轮新增，待真机及旧分析 GUI 验收。相位/符号/增益/光学功率仍未标定；offset 只去除 per-pixel 固定基线，不消除噪声偏差，
 也不等价于绝对相位或光功率校准。
+
+
+### 后续真机反馈与 JSON/TIFF（本轮）
+
+用户反馈 intensity、切换 Lock-in、I→Amplitude、Acquire offset（无报错）、Enable offset correction、配色、Stop、popout 可用。实验室实际 checkout SHA 未提供。
+上传的 corrected burst **382**：I/Q 各 `(20,532,512)` float64，全有限；offset map **10/10**；两个通道所有帧均精确等于 raw 减对应 map，最大误差 **0**，内嵌 JSON 与配套 JSON 一致。另一份未校正导出的 burst 为 **470**，时间相差约 66.3 s，因此两份文件不是同一 burst 的前后像素对照。这些结果不代表幅相绝对标定或 map 十次源采集已核验。
+
+新增 **Load settings… / Save settings…**：接受设置 preset 或导出 JSON 的 `applied_config`；先完整校验再填表；连接时自动 Apply，跨模式沿用释放/重连；断开时准备草稿。导入作用于连接栏选中的相机，不把旧 readback/时间戳/map 描述当成设备命令，也不从 JSON 恢复校准像素。
+
+**Save burst…** 默认导出 `<base>_I.tif` / `<base>_Q.tif` float32 多页堆栈与 `<base>_metadata.json`。校正有效时另存 raw I/Q 和 float64 offset maps。图像保留符号、原 packet 几何与全部 retained frames；不额外裁剪、转置、归一化或减去时间均值。NPZ float64 仍可选。TIFF 按帧写出，需要 `tifffile`；已有 companion 文件时须选新 basename。文件角色/精度都写入 JSON，含旧 writer 的 camera/led 字段别名；旧分析 GUI 的实际读取仍待验收。
+
+仍为 **single-burst**：Burst frames 设置每通道请求帧数（4–900，默认20），Apply 后重新采集再保存；Frame 只控制显示。没有新增跨 burst 长录制。本轮 JSON/TIFF 操作已在模拟器验证，不能写成真机已通过。
 
 ## 没有相机怎么跑
 
@@ -508,16 +518,16 @@ python tools\heliotis_check.py --dump-nodes nodes.txt
 | **0** | 记录实验室电脑的解释器、Harvesters/GenICam 版本、固件、Camera 身份/IP、CTI 路径 | 已完成（2026-12-15） |
 | **1** | 后端（`core/heliotis`）：解码、会话、模拟器 | 已完成，真机通过 |
 | **2** | Camera 窗口：连接 UI、模拟器、intensity 预览、显示 / ROI / 导出；popout 单视图 + 时间戳日志 | 初次真机检查与用户后续反馈通过 |
-| **3** | lock-in：I/Q 包、offset 采集/校正、振幅/相位、burst 导出、GUI | Milestone 1 默认 profile 已真机初检；**Milestone 2 GUI/offset 待真机验证**；光学标定未做 |
+| **3** | lock-in：I/Q 包、offset 采集/校正、振幅/相位、burst 导出、GUI | Milestone 1 默认 profile 已真机初检；**Milestone 2 基本操作已反馈、NPZ 减法已核验**；JSON/TIFF、完整可靠性及光学标定待验收 |
 | 4 | 时间曲线、参考/LED 控制、其他分析 | — |
 
 ## 明确没做的
 
-- **lock-in GUI 的真机验收**（Intensity/Lock-in 切换、I/Q/振幅/相位视图、NPZ 导出、popout/ROI、关窗）
-- **offset 采集/校正的真机验收** —— 算法与模拟器测试已实现，尚未有真机 map/校正结果
+- **lock-in GUI 的完整真机验收**：基本切换、I→Amplitude、Stop、popout、配色已反馈；Q/Phase/ROI、反复切换、关窗及长时间运行尚未逐项确认
+- **offset 物理效果与取消/恢复验收** —— 已有一次 10/10 map 与真实完整 burst 的减法核验；十次源采集及光学标定仍未独立核验
 - **同一连接连续多个 lock-in burst、长时间预览、其他参考频率/TC/coupling/burst 长度**的真机验证
 - **External reference / External RecordingStart** 的真机验证（节点路径已实现，界面已标注未验证）
-- **逐像素 I/Q 位级校验** —— 2026-12-17 真机只上传了 JSON 摘要，无原始 I/Q 数组
+- **SDK Mono16 原始位级校验** —— 后来已上传解码后的完整 I/Q NPZ；这不等于拥有原始 Mono16 payload
 - **光学振幅/相位响应、绝对相位/符号/增益/光功率标定**
 - **时间曲线、参考/LED 控制、其他 Stage 4 分析**
 - **把相机暴露给 Experiment**（Later）

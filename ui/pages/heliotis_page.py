@@ -22,13 +22,14 @@ from __future__ import annotations
 
 import json
 import time
+from copy import deepcopy
 from dataclasses import asdict
 from collections import deque
 from pathlib import Path
 
 import numpy as np
 
-from PySide6.QtCore import Signal, Qt, QTimer
+from PySide6.QtCore import Signal, Qt, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -80,6 +81,7 @@ from core.heliotis.models import (
     N_PERIODS,
 )
 from core.heliotis.session import CTI_ENV_VAR
+from core.heliotis.files import read_settings, settings_document, write_tiff_burst
 from ui.heliotis_worker import PREVIEW_QUEUE_LIMIT, HeliotisWorker
 from ui.widgets.intensity_view import (
     COLORMAPS,
@@ -261,6 +263,22 @@ class HeliotisPage(QWidget):
             row.addWidget(button)
         row.addStretch(1)
         form.addRow("", row)
+        row = QHBoxLayout()
+        self.load_settings_btn = QPushButton("Load settings…")
+        self.load_settings_btn.setToolTip(
+            "Load a preset or burst JSON. Applies acquisition settings to the "
+            "selected camera when connected; otherwise prepares the draft.")
+        row.addWidget(self.load_settings_btn)
+        row.addStretch(1)
+        form.addRow("", row)
+        # Keep one button per row: two long labels side by side exceed the
+        # 420 px control column on Windows fonts and force horizontal scroll.
+        row = QHBoxLayout()
+        self.save_settings_btn = QPushButton("Save settings…")
+        self.save_settings_btn.setToolTip("Save the acquisition settings currently shown in the form.")
+        row.addWidget(self.save_settings_btn)
+        row.addStretch(1)
+        form.addRow("", row)
         controls_layout.addWidget(connection)
 
         # ---- settings ------------------------------------------------
@@ -352,6 +370,9 @@ class HeliotisPage(QWidget):
             LOCKIN_DEFAULT_BURST_FRAMES)
         self.lockin_burst_frames_spin.setSuffix(" frames")
         self.lockin_burst_frames_spin.setMaximumWidth(180)
+        self.lockin_burst_frames_spin.setToolTip(
+            "Frames per channel in one hardware burst. Apply, acquire a new "
+            "burst, then Save burst to export all its retained I and Q frames.")
         lockin_form.addRow("Burst frames",
                             self.lockin_burst_frames_spin)
 
@@ -570,6 +591,9 @@ class HeliotisPage(QWidget):
 
         row = QHBoxLayout()
         self.save_npy_btn = QPushButton("Save data…")
+        self.save_npy_btn.setToolTip(
+            "Save the latest completed acquisition. Lock-in: paired numeric "
+            "I/Q TIFF stacks or NPZ, with JSON metadata.")
         row.addWidget(self.save_npy_btn)
         row.addStretch(1)
         display_form.addRow("", row)
@@ -674,6 +698,8 @@ class HeliotisPage(QWidget):
         self.popout_btn.clicked.connect(self._do_popout)
         self.save_png_btn.clicked.connect(self._do_save_png)
         self.save_npy_btn.clicked.connect(self._do_save_npy)
+        self.load_settings_btn.clicked.connect(self._do_load_settings)
+        self.save_settings_btn.clicked.connect(self._do_save_settings)
         self._view.roi_selected.connect(self._on_roi_selected)
 
     # ------------------------------------------------------------------
@@ -987,27 +1013,29 @@ class HeliotisPage(QWidget):
         if not isinstance(packet, LockInPacket):
             self._append_log("No lock-in burst to save.")
             return
+        # Capture one coherent export before the file dialog's nested event
+        # loop can deliver another packet, status update or disconnect.
+        offset = deepcopy(self._offset_status) if isinstance(self._offset_status, dict) else {}
+        map_active, packet_differences = self._offset_for_packet(packet)
+        candidate_map = self._offset_map
+        effective = bool(map_active and candidate_map is not None)
+        offset_map = candidate_map if effective else None
+        map_metadata = deepcopy(candidate_map.metadata()) if candidate_map is not None else None
+        camera_identity = self._camera_identity
         path, _filter = QFileDialog.getSaveFileName(
-            self, "Save lock-in burst", "heliotis-lockin.npz",
-            "Lock-in burst (*.npz);;All files (*)")
+            self, "Save lock-in burst", "heliotis-lockin.tif",
+            "TIFF I/Q stacks (*.tif *.tiff);;NumPy burst (*.npz)")
         if not path:
             return
         try:
-            offset = (self._offset_status
-                      if isinstance(self._offset_status, dict) else {})
-            map_active, packet_differences = self._offset_for_packet(packet)
-            effective = bool(map_active and self._offset_map is not None)
-            offset_map = self._offset_map if effective else None
-            map_metadata = (self._offset_map.metadata()
-                            if self._offset_map is not None else None)
+            if not Path(path).suffix:
+                path += ".npz" if "NumPy" in _filter else ".tif"
+            extension = Path(path).suffix.lower()
+            if extension not in (".npz", ".tif", ".tiff"):
+                raise CameraError("Choose a .tif, .tiff or .npz filename.")
             arrays = {"i_raw": packet.iq[0], "q_raw": packet.iq[1]}
             array_names = ["i_raw", "q_raw"]
             if offset_map is not None:
-                corrected = apply_offset_correction(packet.iq, offset_map)
-                arrays["i_corrected"] = corrected[0]
-                arrays["q_corrected"] = corrected[1]
-                arrays["offset_i"] = offset_map.offset_i
-                arrays["offset_q"] = offset_map.offset_q
                 array_names += ["i_corrected", "q_corrected",
                                 "offset_i", "offset_q"]
             config = packet.config
@@ -1019,7 +1047,7 @@ class HeliotisPage(QWidget):
                 "format": "heliotis-lockin-burst/1",
                 "mode": "lockin",
                 "arrays": array_names,
-                "camera_identity": self._camera_identity,
+                "camera_identity": camera_identity,
                 "applied_config": asdict(config),
                 "readback": readback,
                 "firmware_version": readback.get("firmware_version"),
@@ -1044,7 +1072,7 @@ class HeliotisPage(QWidget):
                 "correction": {
                     "enabled": bool(offset.get("enabled")),
                     "effective": effective,
-                    "compatible": bool(self._offset_map is not None
+                    "compatible": bool(candidate_map is not None
                                        and not packet_differences),
                     "differences": dict(packet_differences),
                     "session_compatible": bool(offset.get("compatible")),
@@ -1059,12 +1087,21 @@ class HeliotisPage(QWidget):
                     "not exported; compute hypot/atan2 with the "
                     "documented sign/mask conventions"),
             }
-            metadata_text = json.dumps(metadata, indent=2, default=str)
-            arrays["metadata_json"] = np.array(metadata_text)
-            np.savez(path, **arrays)
-            metadata_path = Path(path).with_suffix(".json")
-            metadata_path.write_text(metadata_text + "\n",
-                                     encoding="utf-8")
+            if extension in (".tif", ".tiff"):
+                metadata_path = write_tiff_burst(path, packet, metadata, offset_map)
+            else:
+                if offset_map is not None:
+                    corrected = apply_offset_correction(packet.iq, offset_map)
+                    arrays.update(i_corrected=corrected[0], q_corrected=corrected[1],
+                                  offset_i=offset_map.offset_i, offset_q=offset_map.offset_q)
+                metadata_text = json.dumps(metadata, indent=2, default=str)
+                arrays["metadata_json"] = np.array(metadata_text)
+                # A file handle avoids NumPy appending another .npz suffix
+                # when a user chooses an uppercase .NPZ filename.
+                with Path(path).open("wb") as stream:
+                    np.savez(stream, **arrays)
+                metadata_path = Path(path).with_suffix(".json")
+                metadata_path.write_text(metadata_text + "\n", encoding="utf-8")
         except Exception as exc:                     # noqa: BLE001
             self._append_log(f"Save burst failed: {exc}")
             return
@@ -1096,6 +1133,93 @@ class HeliotisPage(QWidget):
             self.producer_label.setText(
                 f"{CTI_ENV_VAR} is not set — hardware mode cannot open a "
                 f"producer. Simulated mode works without it.")
+
+    def _settings_actions_allowed(self) -> bool:
+        return (self._worker is not None and not self._connecting
+                and not self._switching and not self._closing
+                and not self._offset_acquiring)
+
+    def _do_load_settings(self) -> None:
+        if not self._settings_actions_allowed():
+            return
+        generation = self._generation
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load camera settings", "", "Camera JSON (*.json)")
+        if (not path or generation != self._generation
+                or not self._settings_actions_allowed()):
+            return
+        try:
+            config = read_settings(
+                path, camera_address=self.ip_edit.text().strip() or DEFAULT_DEVICE_NAME)
+        except Exception as exc:                     # noqa: BLE001
+            self._append_log(f"Load settings failed: {exc}")
+            return
+        if isinstance(config, LockInConfig):
+            values = (
+                (self.lockin_freq_spin, config.ref_frequency_hz),
+                (self.lockin_sensitivity_spin, config.sensitivity),
+                (self.lockin_time_constant_spin, config.time_constant_periods),
+                (self.lockin_burst_frames_spin, config.burst_frames),
+                (self.lockin_ref_deviation_spin, config.expected_frequency_deviation),
+            )
+            choices = (
+                (self.lockin_coupling_box, config.coupling),
+                (self.lockin_ref_source_box, config.reference_source_type),
+                (self.lockin_ref_scaler_box, config.reference_frequency_scaler),
+                (self.lockin_trigger_mode_box, config.measurement_initiation_mode),
+            )
+            texts = (
+                (self.lockin_ref_signal_edit, config.reference_source_signal or ""),
+                (self.lockin_trigger_source_edit, config.measurement_trigger_source or ""),
+            )
+            mode = "lockin"
+        else:
+            values = ((self.freq_spin, config.ref_frequency_hz),
+                      (self.exposure_spin, config.exposure_us))
+            choices, texts, mode = (), (), "intensity"
+        blockers = [QSignalBlocker(widget) for widget, _ in (*values, *choices, *texts)]
+        try:
+            for widget, value in values:
+                widget.setValue(value)
+            for widget, value in choices:
+                widget.setCurrentIndex(widget.findData(value))
+            for widget, value in texts:
+                widget.setText(value)
+        finally:
+            del blockers
+        # Reuse the existing release/reconnect path when the profile changes.
+        self.acq_mode_box.setCurrentIndex(self.acq_mode_box.findData(mode))
+        self._refresh_pending()
+        self._update_controls()
+        if self._connected and not self._switching:
+            self._append_log(f"Settings loaded from {path}; applying to the selected camera.")
+            self._do_apply()
+        elif self._switching:
+            self._append_log(f"Settings loaded from {path}; reconnecting with the new profile.")
+        else:
+            self.status_label.setText("Settings loaded — press Connect to use them.")
+            self._append_log(f"Settings loaded from {path}; draft ready for Connect.")
+
+    def _do_save_settings(self) -> None:
+        if not self._settings_actions_allowed():
+            return
+        try:
+            document = settings_document(self._current_config())
+        except CameraError as exc:
+            self._append_log(f"Save settings failed: {exc}")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save camera settings", "heliotis-settings.json", "Camera JSON (*.json)")
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        try:
+            Path(path).write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            self._append_log(f"Save settings failed: {exc}")
+            return
+        self._append_log(f"Saved acquisition settings to {path}")
 
     def _config_for_mode(self, mode: str) -> IntensityConfig | LockInConfig:
         address = self.ip_edit.text().strip()
@@ -1418,6 +1542,7 @@ class HeliotisPage(QWidget):
             self.lockin_trigger_source_edit,
             self.acquire_offset_btn, self.cancel_offset_btn,
             self.offset_enable_check,
+            self.load_settings_btn, self.save_settings_btn,
         ]
         if self._closing or self._switching:
             for widget in config_controls:
@@ -1432,6 +1557,8 @@ class HeliotisPage(QWidget):
         # invalid External pin, then Connect with the corrected draft.
         draft_editable = not connecting and not self._offset_acquiring
         apply_enabled = connected and not self._offset_acquiring
+        self.load_settings_btn.setEnabled(self._settings_actions_allowed())
+        self.save_settings_btn.setEnabled(self._settings_actions_allowed())
         # 连接尚未有结果时也不能再发起一次 Connect。
         self.connect_btn.setEnabled(not connected and not connecting)
         self.disconnect_btn.setEnabled(connected)
