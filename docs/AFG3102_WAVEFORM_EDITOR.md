@@ -7,7 +7,7 @@ AFG3102)** 的 **Arbitrary waveform** 区域里，可以直接把常用波形画
 操作路径：
 
 > 选 **Custom / Piecewise** → 编辑分段 → **Build preview** → **Upload**
-> → **Use on CH** → 核对参数；默认输出保持 OFF，需要时勾选
+> → **Use on CH** → 核对参数；默认不自动开输出，需要时勾选
 > **Turn output ON after a successful apply** 或随后自己点 **Output ON**
 
 未连接仪器时也能编辑、预览、保存和加载配置。
@@ -140,9 +140,10 @@ Upload 不要求先点 Build preview —— 它会自己构建并校验。
 **“Turn output ON after a successful apply” 默认不勾选。**
 
 - **勾选时**：只有整套参数写入成功、回读值与请求一致后，才会打开目标通道输出并回读确认。
-  任意一步失败、回读不一致，或操作被 Cancel / All Outputs OFF 取代，输出保持 OFF 并显示原因。
-- **未勾选时**：Custom/Piecewise 的 Use on CH 会让输出保持 OFF；模板/导入路径只切换 USER
-  槽，**保持通道原有输出状态**。
+  任意一步失败、回读不一致，或操作被 Cancel / All Outputs OFF 取代时，程序会尝试关断；
+  只有回读确认后才视为 OFF，无法确认时显示 UNKNOWN，实际输出可能仍为 ON，并显示原因。
+- **未勾选时**：Custom/Piecewise 的 Use on CH 成功时输出为 OFF（以回读确认为准）；
+  模板/导入路径只切换 USER 槽，**保持通道原有输出状态**。
 - 无论是否勾选，**Output ON / Output OFF** 仍可手动操作；最终状态以界面回读为准。
 
 回读值与请求不符时界面会列出差异，不会只因为命令发出就宣称成功。
