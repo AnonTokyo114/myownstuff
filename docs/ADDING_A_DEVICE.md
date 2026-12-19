@@ -483,13 +483,14 @@ def create_device_window(kind: str):
 
 ## 只填已有分类时更简单
 
-`camera` / `laser` / `scope` / `others` 这四个**已经登记好了**，只是界面还是占位页。
-如果你要做的正是其中之一，**不需要**新建 `*_app.py`，也不需要改 `DEVICE_APPS`：
+`laser` / `scope` 这两个分类**已经登记好了**，但目前界面仍是占位页
+（`camera` 已由 Heliotis 页面实现；`others` 是 Other instruments 入口）。
+如果你要做的正是未实现分类之一，**不需要**新建 `*_app.py`，也不需要改 `DEVICE_APPS`：
 
-1. 在 `ui/pages/` 下写 `camera_page.py`
+1. 在 `ui/pages/` 下写对应页面（例如 `laser_page.py`）
 2. 在 `devicegui/base.py` 的 `create_device_window` 里加一个分支
-3. 把 `DEVICE_APPS["camera"].implemented` 改成 `True`（去掉 placeholder 标记）
-4. 在 `core/devices.py` 的 `DEVICES["camera"]` 里填上真实型号
+3. 把 `DEVICE_APPS["laser"].implemented` 改成 `True`（去掉 placeholder 标记）
+4. 在 `core/devices.py` 的 `DEVICES["laser"]` 里填上真实型号
 
 ---
 

@@ -46,11 +46,11 @@ HOME_CARDS = [
      "Standalone analysis tools, each in its own window. Currently a "
      "single-Lorentzian fitting workbench for CSV data."),
     ("device", "⚙", "Device Interface",
-     "Launch the laboratory instruments. Stage (ASI LX-4000), filter "
-     "wheel (Thorlabs FW102C) and NI-DAQ (analog outputs, photon "
-     "counting, pulse generator) are implemented; camera, laser and "
-     "oscilloscope are placeholders. Each opens in its own window and "
-     "can also run standalone from a terminal."),
+     "Launch the laboratory instruments. Stage (ASI LX-4000), NI-DAQ "
+     "(analog outputs, photon counting, pulse generator), filter wheel "
+     "(Thorlabs FW102C), PM100D, AFG3102 and Heliotis C4 camera are "
+     "implemented; laser and oscilloscope are placeholders. Each opens "
+     "in its own window and can also run standalone from a terminal."),
 ]
 
 

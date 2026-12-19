@@ -34,9 +34,12 @@ echo.
 echo   stage   - Stage Controller  (ASI LX-4000)
 echo   camera  - Camera
 echo   laser   - Laser
-echo   scope   - Oscilloscope
-echo   daq     - Data Acquisition (NI-DAQmx)
-echo   others  - Other instruments
+  echo   scope   - Oscilloscope
+  echo   daq     - Data Acquisition (NI-DAQmx)
+  echo   filterwheel - Thorlabs FW102C filter wheel
+  echo   pm100d  - Thorlabs PM100D power meter
+  echo   afg3102 - Tektronix AFG3102 function generator
+  echo   others  - Other instruments
 echo.
 pause
 exit /b 1

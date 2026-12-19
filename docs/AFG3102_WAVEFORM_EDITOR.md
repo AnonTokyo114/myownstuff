@@ -7,7 +7,8 @@ AFG3102)** 的 **Arbitrary waveform** 区域里，可以直接把常用波形画
 操作路径：
 
 > 选 **Custom / Piecewise** → 编辑分段 → **Build preview** → **Upload**
-> → **Use on CH** → 核对参数 → 自己点 **Output ON**
+> → **Use on CH** → 核对参数；默认输出保持 OFF，需要时勾选
+> **Turn output ON after a successful apply** 或随后自己点 **Output ON**
 
 未连接仪器时也能编辑、预览、保存和加载配置。
 
@@ -131,13 +132,20 @@ Offset = (Vmax + Vmin) / 2
 |---|---|
 | **Build preview** | 纯计算，不碰仪器。画出一个周期的绝对电压、标出段边界 |
 | **Upload** | 重新构建当前草稿，写进目标 USER 槽并逐点回读验证。**不选通道波形、不改频率/幅度、不开输出** |
-| **Use on CH** | 用**已经上传成功且与当前草稿一致**的那份数据：关输出并确认 → 选 USER → 写频率/Vpp/Offset/Load → 查错 → 回读 |
-| **Output ON** | 始终由你自己点 |
+| **Use on CH** | Custom/Piecewise：用**已经上传成功且与当前草稿一致**的那份数据：关输出并确认 → 选 USER → 写频率/Vpp/Offset/Load → 查错 → 回读。模板/导入路径：只选 USER 槽并回读确认，不重写频率/幅度 |
+| **Output ON** | 手动打开当前通道输出；也可以在 Use on CH 前勾选“成功后开输出” |
 
 Upload 不要求先点 Build preview —— 它会自己构建并校验。
 
-**Use on CH 之后输出仍然是 OFF**。回读值与请求不符时界面会列出差异，
-不会只因为命令发出就宣称成功。
+**“Turn output ON after a successful apply” 默认不勾选。**
+
+- **勾选时**：只有整套参数写入成功、回读值与请求一致后，才会打开目标通道输出并回读确认。
+  任意一步失败、回读不一致，或操作被 Cancel / All Outputs OFF 取代，输出保持 OFF 并显示原因。
+- **未勾选时**：Custom/Piecewise 的 Use on CH 会让输出保持 OFF；模板/导入路径只切换 USER
+  槽，**保持通道原有输出状态**。
+- 无论是否勾选，**Output ON / Output OFF** 仍可手动操作；最终状态以界面回读为准。
+
+回读值与请求不符时界面会列出差异，不会只因为命令发出就宣称成功。
 
 ## 8. 编辑后要重新上传
 
@@ -157,14 +165,16 @@ Upload 不要求先点 Build preview —— 它会自己构建并校验。
 USER1–USER4 属于整台仪器，不是每个通道一份。
 
 **覆盖一个正在被另一通道使用的槽**会先关掉那个通道的输出 —— 界面上
-会看到它被关掉了。**不会自动恢复任何通道的 ON 状态**。
+会看到它被关掉了。**Upload 不会自动恢复任何通道的 ON 状态**；之后是否打开
+输出由 Use on CH 的“成功后开输出”复选框或手动 **Output ON** 决定。
 
 ## 10. 手动改通道参数后
 
 用 **Use on CH** 应用之后再手动改通道的 Frequency、Amplitude、Offset
 或 Load，实际输出就不再对应编辑器里的时长和电压了。界面会提示
 `Channel settings differ from editor`。**编辑器不会去改你保存的分段配置**，
-也不会继续把预览称为已经核实的实际输出。
+也不会继续把预览称为已经核实的实际输出。若当时勾选了自动开输出且输出处于 ON，
+手动改参数后输出可能仍保持 ON；需要时用 **Output OFF** / **All Outputs OFF** 关闭。
 
 ## 11. 保存 / 加载配置
 
@@ -172,18 +182,20 @@ USER1–USER4 属于整台仪器，不是每个通道一份。
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "kind": "afg3102_piecewise",
   "points": 1000,
   "display_time_unit": "us",
   "segments": [
-    {"duration_s": 0.0001, "start_v": 0.0, "end_v": 0.0, "mode": "hold"},
-    {"duration_s": 0.0002, "start_v": 1.0, "end_v": 1.0, "mode": "hold"},
-    {"duration_s": 0.0007, "start_v": 0.0, "end_v": 0.0, "mode": "hold"}
+    {"mode": "hold", "duration_s": 0.0001, "level_v": 0.0},
+    {"mode": "sine", "duration_s": 0.0002, "low_v": 0.0,
+     "high_v": 1.0, "cycles": 2, "phase_deg": -90.0},
+    {"mode": "hold", "duration_s": 0.0007, "level_v": 0.0}
   ]
 }
 ```
 
+上面是 v2 示例；旧 v1 的 Hold/Ramp 文件仍然可以加载（见第 14 节）。
 **文件里固定用秒和伏特**。加载会先完整校验，失败时保留原草稿。
 加载**不会**连接仪器、上传或打开输出。
 
@@ -214,12 +226,13 @@ Custom 路径不同：数组直接带**绝对电压标定**，不会被归一化
 离线测试只验证数学和界面流程。接上仪器后请用示波器核对：
 
 - 默认 0–1 V 例子的电平、100/200/700 µs 时段、1 ms 周期；
-- 一个连续 Ramp；
-- 一个首尾跳变的波形；
-- 第 6 节那个双 Ramp 反例的**未满量程电平**（0.20–0.84 V），
-  确认绝对电压标定正确；
-- USER 槽覆盖时另一通道确实被关掉；
-- 断开、关窗和 **All Outputs OFF** 的实际效果。
+  - 一个连续 Ramp；
+  - 一个首尾跳变的波形；
+  - 第 6 节那个双 Ramp 反例的**未满量程电平**（0.20–0.84 V），
+    确认绝对电压标定正确；
+  - USER 槽覆盖时另一通道确实被关掉；
+  - “成功后开输出”未勾选/勾选时，成功、回读不符、Cancel 和 All Outputs OFF 的输出状态；
+  - 断开、关窗和 **All Outputs OFF** 的实际效果。
 
 输出带宽和有限上升时间属于仪器响应，不是编辑器能补偿的。
 

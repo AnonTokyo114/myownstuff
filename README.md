@@ -23,9 +23,12 @@
 只想开一个设备（不启动主界面）：
 
 ```bat
-device.bat stage      等价于  python -m devicegui.stage_app
-device.bat daq        等价于  python -m devicegui.daq_app
+device.bat stage       等价于  python -m devicegui.stage_app
+device.bat camera      等价于  python -m devicegui.camera_app
+device.bat daq         等价于  python -m devicegui.daq_app
 device.bat filterwheel 等价于  python -m devicegui.filterwheel_app
+device.bat pm100d      等价于  python -m devicegui.pm100d_app
+device.bat afg3102     等价于  python -m devicegui.afg3102_app
 ```
 
 ### 搬到另一台机器（比如实验室电脑）
@@ -188,13 +191,16 @@ serial\baudrate=115200
 `python -m unittest discover -s tests` 把 `test_*.py` 当顶层模块导入，
 不会执行 `tests/__init__.py`，所以那里打开捕获的调用不会生效。
 
-`tests/` 里是历次代码审查确认过的缺陷的回归用例（394 个），覆盖：
+`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1103 个），覆盖：
 
 | 文件 | 覆盖 |
 |---|---|
 | `test_devices.py` | HALT 中断整段序列、HALT 后仍能读位置、DAQ 归零失败保持 UNKNOWN、FW102C 协议与长超时、占位设备不碰硬件 |
 | `test_calculus.py` | 边界解析拒绝执行代码、小数边界不截断、幅值不等于发散、复值积分、自定义变量名、log10/log2 映射 |
 | `test_gui.py` | `/proc` 僵尸状态解析、滤光片轮会话切换与连接锁定、Others 收编滤光片轮 |
+| `test_afg_auto_output.py` / `test_afg_legacy_user_reply.py` | AFG3102 成功后可选开输出、失败/取消保持 OFF、旧固件 `USER` 回读兼容 |
+| `test_heliotis_backend.py` / `test_heliotis_lockin.py` / `test_heliotis_check.py` | Heliotis C4 解码、会话生命周期、lock-in/offset、诊断脚本 |
+| `test_heliotis_page.py` / `test_heliotis_lockin_gui.py` / `test_heliotis_file_gui.py` / `test_heliotis_files.py` | 相机 GUI、模式切换、offset 采集/校正、JSON 设置、TIFF/NPZ 导出 |
 
 只用标准库的 `unittest`，不需要额外装包。GUI 部分用 Qt 的 offscreen
 平台跑，没有图形环境也能过。
@@ -250,13 +256,16 @@ research-gui/
 │   ├── nidaq.py             NI-DAQ 模拟输出（DC 电压）
 │   ├── filterwheel.py       Thorlabs FW102C 滤光片轮
 │   └── stage.py             ASI LX-4000 位移台
-├── devicegui/             各设备 GUI（每个都能独立运行）
-│   ├── base.py             设备清单 + 窗口构造 + 独立运行入口
-│   ├── stage_app.py        python -m devicegui.stage_app
-│   ├── daq_app.py          python -m devicegui.daq_app
-│   ├── filterwheel_app.py  python -m devicegui.filterwheel_app
-│   ├── camera_app.py / laser_app.py / scope_app.py / others_app.py
-│   └── ...
+  ├── devicegui/             各设备 GUI（每个都能独立运行）
+  │   ├── base.py             设备清单 + 窗口构造 + 独立运行入口
+  │   ├── stage_app.py        python -m devicegui.stage_app
+  │   ├── daq_app.py          python -m devicegui.daq_app
+  │   ├── camera_app.py       python -m devicegui.camera_app
+  │   ├── filterwheel_app.py  python -m devicegui.filterwheel_app
+  │   ├── pm100d_app.py       python -m devicegui.pm100d_app
+  │   ├── afg3102_app.py      python -m devicegui.afg3102_app
+  │   ├── others_app.py / laser_app.py / scope_app.py（后两者仍为占位页）
+  │   └── ...
 │
 ├── device.bat              单独启动某个设备 GUI
 │
@@ -308,7 +317,7 @@ research-gui/
 | └ Stage Controller | **已完成**（ASI LX-4000） |
 | └ Data Acquisition | **已完成**（NI PCI-6229 / BNC-2120） |
 | └ Other instruments | **已完成**（收纳类入口：滤光片轮、PM100D 功率计、AFG3102 函数发生器）|
-| └ └ AFG3102 | [分段波形编辑器](docs/AFG3102_WAVEFORM_EDITOR.md)：Hold / Ramp、绝对电压标定、USER 槽共享 |
+  | └ └ AFG3102 | [分段波形编辑器](docs/AFG3102_WAVEFORM_EDITOR.md)：Hold / Ramp / Square / Triangle / Sine、绝对电压标定、USER 槽共享、成功后可选开输出 |
 | └ Camera | Heliotis C4 intensity/lock-in；[JSON 设置与 TIFF/NPZ 单 burst 导出](docs/HELIOTIS_FILES.en.md) |
 | └ Laser / Oscilloscope | **占位**，等确定仪器型号与命令集 |
 

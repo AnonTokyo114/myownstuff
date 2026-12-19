@@ -237,8 +237,8 @@ Start/End are derived boundary values. JSON v2 supports Hold, Ramp, Square,
 Triangle and Sine; older v1 Hold/Ramp files remain readable.
 
 The longer [waveform guide](docs/AFG3102_WAVEFORM_EDITOR.md) is currently in
-Chinese and still contains older manual-only output instructions. Use the
-behavior above and the current UI for the automatic-output option.
+Chinese and covers the same current behavior, including periodic segments and
+the optional output-on-after-successful-apply checkbox.
 
 ### Scientific interpretation
 
