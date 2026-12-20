@@ -159,7 +159,12 @@ class ExperimentHubPage(QWidget):
             "parameters": experiment.default_parameters,
             "results": {"directory": None},
         })
-        self._open_window(config)
+        try:
+            self._open_window(config)
+        except Exception as exc:                     # noqa: BLE001
+            message = f"Cannot open experiment window: {exc}"
+            QMessageBox.warning(self, "Cannot open experiment", message)
+            self.status.setText(message)
 
     def import_file(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(
@@ -179,9 +184,15 @@ class ExperimentHubPage(QWidget):
             QMessageBox.warning(self, "Import failed", str(exc))
             self.status.setText(f"Import failed: {exc}")
             return
+        try:
+            self._open_window(config)
+        except Exception as exc:                     # noqa: BLE001
+            message = f"Import failed: could not open window: {exc}"
+            QMessageBox.warning(self, "Import failed", message)
+            self.status.setText(message)
+            return
         self.status.setText(
             f"Imported {Path(path).name} ({config.mode})")
-        self._open_window(config)
 
     def _open_window(self, config) -> None:
         if config.experiment_type == "wetlab_laser_power_trim":

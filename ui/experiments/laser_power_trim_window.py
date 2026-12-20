@@ -102,10 +102,13 @@ class LaserPowerTrimWindow(LaserPowerWindow):
         for name, _label in _FIELDS:
             self.parameter_edits[name].setText(str(values[name]))
         instruments = self.config.instruments or {}
-        channel = instruments.get("daq", {}).get("channel")
+        channel = self._role_binding(instruments, "daq").get("channel")
         if channel:
             self.channel_edit.setText(str(channel))
-        wavelength = instruments.get("power_meter", {}).get("wavelength_nm", 532.0)
+        meter_binding = self._role_binding(instruments, "power_meter")
+        wavelength = self._optional_wavelength(meter_binding)
+        if wavelength is None:
+            wavelength = 532.0
         self._wavelength_nm = float(wavelength)
         self.wavelength_edit.setText(str(wavelength))
 

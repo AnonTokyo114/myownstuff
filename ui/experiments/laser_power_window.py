@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import copy
+import math
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, Signal
@@ -75,6 +77,7 @@ class LaserPowerWindow(QWidget):
         self._requested_wavelength: float | None = None
         self._applied_channel: str | None = None
         self._applied_wavelength: float | None = None
+        self._applied_instruments: dict | None = None
         self._run_config: dict | None = None
         self._bridge = _Bridge()
         self._bridge.status.connect(self._on_status)
@@ -318,16 +321,140 @@ class LaserPowerWindow(QWidget):
             edit.textChanged.connect(self._update_sweep_preview)
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _role_binding(instruments, role: str) -> dict:
+        """Return one role binding; null means unset, non-objects are errors."""
+        raw = (instruments or {}).get(role)
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"Instruments binding {role!r} must be a JSON object or "
+                f"null, got {type(raw).__name__}.")
+        return dict(raw)
+
+    @staticmethod
+    def _optional_wavelength(binding: dict) -> float | None:
+        value = binding.get("wavelength_nm")
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError(
+                "power_meter.wavelength_nm must be a positive number or null.")
+        try:
+            wavelength = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "power_meter.wavelength_nm must be a positive number or "
+                "null.") from exc
+        if not math.isfinite(wavelength) or wavelength <= 0:
+            raise ValueError(
+                "power_meter.wavelength_nm must be a positive number or null.")
+        return wavelength
+
+    @staticmethod
+    def _device_resource(device) -> str | None:
+        """Best available actual resource address, without any device I/O."""
+        value = getattr(device, "resource", None)
+        if value is not None and str(value).strip():
+            return str(value)
+        transport = getattr(device, "transport", None)
+        if transport is not None:
+            for name in ("resource", "address"):
+                value = getattr(transport, name, None)
+                if value is not None and str(value).strip():
+                    return str(value)
+            host = getattr(transport, "host", None)
+            port = getattr(transport, "port", None)
+            if host is not None and port is not None:
+                return f"{host}:{port}"
+            baud = getattr(transport, "baudrate", None)
+            if port is not None and baud is not None:
+                return f"{port} @ {baud}"
+            if port is not None:
+                return str(port)
+            description = getattr(transport, "description", None)
+            if isinstance(description, str) and description.strip():
+                return description
+        address = getattr(device, "address", None)
+        if address is not None and str(address).strip():
+            return str(address)
+        return None
+
+    @staticmethod
+    def _device_identity(device) -> dict:
+        """Cached identity fields only; never query VISA/SCPI here."""
+        identity = {}
+        for name in ("idn", "sensor_idn"):
+            value = getattr(device, name, None)
+            if isinstance(value, str) and value.strip():
+                identity[name] = value
+        describe = getattr(device, "describe", None)
+        if callable(describe):
+            try:
+                text = describe()
+            except Exception:                        # noqa: BLE001
+                text = None
+            if isinstance(text, str) and text.strip():
+                identity["identity"] = text
+        return identity
+
+    @staticmethod
+    def _device_model(device, identity: dict) -> str:
+        model = getattr(device, "model", None)
+        if isinstance(model, str) and model.strip():
+            return model
+        idn = identity.get("idn")
+        if idn:
+            parts = [part.strip() for part in idn.split(",")]
+            if len(parts) >= 2 and parts[1]:
+                return parts[1]
+            return idn
+        return type(device).__name__
+
+    def _applied_device_binding(self, device, base) -> dict:
+        binding = dict(base) if isinstance(base, dict) else {}
+        for key in ("resource", "address", "host", "port", "baudrate",
+                    "driver", "model", "identity", "idn", "sensor_idn",
+                    "transport"):
+            binding.pop(key, None)
+        binding["resource"] = self._device_resource(device)
+        binding["driver"] = type(device).__name__
+        identity = self._device_identity(device)
+        binding.update(identity)
+        binding["model"] = self._device_model(device, identity)
+        return binding
+
+    def _collect_applied_instruments(self, daq, meter, channel,
+                                     wavelength) -> dict:
+        """Build the applied binding from connected objects (worker thread)."""
+        base = ((self._run_config or {}).get("instruments")
+                if isinstance(self._run_config, dict) else {})
+        instruments = copy.deepcopy(base) if isinstance(base, dict) else {}
+        daq_binding = self._applied_device_binding(
+            daq, instruments.get("daq"))
+        if channel:
+            daq_binding["channel"] = str(channel)
+        instruments["daq"] = daq_binding
+        meter_binding = self._applied_device_binding(
+            meter, instruments.get("power_meter"))
+        if wavelength is not None:
+            meter_binding["wavelength_nm"] = float(wavelength)
+        instruments["power_meter"] = meter_binding
+        return instruments
+
+    # ------------------------------------------------------------------
     def _load_config_into_form(self) -> None:
         self.mode_label.setText(self.config.mode)
         instruments = self.config.instruments or {}
-        daq_binding = instruments.get("daq") or {}
+        daq_binding = self._role_binding(instruments, "daq")
         channel = daq_binding.get("channel")
         if channel:
             self.channel_edit.setText(str(channel))
-        meter_binding = instruments.get("power_meter") or {}
-        if meter_binding.get("wavelength_nm") is not None:
-            self._wavelength_nm = float(meter_binding["wavelength_nm"])
+        meter_binding = self._role_binding(instruments, "power_meter")
+        wavelength = self._optional_wavelength(meter_binding)
+        if wavelength is not None:
+            self._wavelength_nm = wavelength
 
         params = self.config.parameters or {}
         sweep = params.get("sweep", {})
@@ -570,33 +697,23 @@ class LaserPowerWindow(QWidget):
         只读缓存，**不做任何设备通信** —— 采集期间同一台仪器的 SCPI
         问答必须串行，主线程临时插一次查询会把后台在途的回复清掉。
         """
-        instruments = dict(self.config.instruments or {})
-        daq_binding = dict(instruments.get("daq") or {})
-        if self._applied_channel:
-            daq_binding["channel"] = self._applied_channel
-        elif self._requested_channel:
-            daq_binding["channel"] = self._requested_channel
-        instruments["daq"] = daq_binding
-
-        meter_binding = dict(instruments.get("power_meter") or {})
-        value = (self._applied_wavelength
-                 if self._applied_wavelength is not None
-                 else self._requested_wavelength)
-        if value is not None:
-            meter_binding["wavelength_nm"] = float(value)
-        instruments["power_meter"] = meter_binding
-        return instruments
+        if self._applied_instruments is not None:
+            return copy.deepcopy(self._applied_instruments)
+        if (isinstance(self._run_config, dict)
+                and isinstance(self._run_config.get("instruments"), dict)):
+            return copy.deepcopy(self._run_config["instruments"])
+        return copy.deepcopy(self._requested_instruments())
 
     def _requested_instruments(self) -> dict:
         """用户此刻在表单里请求的绑定；不查设备。"""
         instruments = dict(self.config.instruments or {})
         channel = self.channel_edit.text().strip()
         if channel:
-            daq_binding = dict(instruments.get("daq") or {})
+            daq_binding = self._role_binding(instruments, "daq")
             daq_binding["channel"] = channel
             instruments["daq"] = daq_binding
         if self._wavelength_nm is not None:
-            meter_binding = dict(instruments.get("power_meter") or {})
+            meter_binding = self._role_binding(instruments, "power_meter")
             meter_binding["wavelength_nm"] = float(self._wavelength_nm)
             instruments["power_meter"] = meter_binding
         return instruments
@@ -665,6 +782,7 @@ class LaserPowerWindow(QWidget):
         self._requested_wavelength = wavelength
         self._applied_channel = None
         self._applied_wavelength = None
+        self._applied_instruments = None
 
         directory = self.config.results.get("directory") or str(
             Path.home() / "Documents" / "experiments")
@@ -715,6 +833,11 @@ class LaserPowerWindow(QWidget):
                     self._applied_wavelength = float(getter())
                 except Exception:                    # noqa: BLE001
                     self._applied_wavelength = None
+            self._applied_instruments = self._collect_applied_instruments(
+                daq, meter,
+                self._applied_channel or channel,
+                (self._applied_wavelength
+                 if self._applied_wavelength is not None else wavelength))
             warning = self._rewrite_config()
             if warning is not None:
                 self._bridge.status.emit(warning)

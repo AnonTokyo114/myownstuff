@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import csv
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -55,8 +56,32 @@ class PowerTrimGuiTests(unittest.TestCase):
 
     def make(self, cfg):
         window = LaserPowerTrimWindow(cfg)
-        self.addCleanup(window.close)
+        self.addCleanup(self.dispose, window)
         return window
+
+    def dispose(self, window):
+        """Destroy a Qt window deterministically before later tests' GC."""
+        try:
+            window.cleanup()
+        except Exception:                            # noqa: BLE001
+            pass
+        try:
+            window.close()
+        except Exception:                            # noqa: BLE001
+            pass
+        window.deleteLater()
+        self.app.processEvents()
+
+    def dispose_hub(self, hub):
+        windows = list(hub._windows)
+        try:
+            hub.cleanup()
+        except Exception:                            # noqa: BLE001
+            pass
+        for window in windows:
+            window.deleteLater()
+        hub.deleteLater()
+        self.app.processEvents()
 
     def connect_simulated(self, window):
         daq = PlaceholderDaq(LocalTransport("Dev1")).connect()
@@ -157,10 +182,114 @@ class PowerTrimGuiTests(unittest.TestCase):
 
     def test_hub_routes_new_type_to_new_window(self):
         hub = ExperimentHubPage()
-        self.addCleanup(hub.cleanup)
+        self.addCleanup(self.dispose_hub, hub)
         hub._open_window(config())
         self.assertIsInstance(hub._windows[-1], LaserPowerTrimWindow)
         self.assertIsNone(hub._windows[-1].daq_selector.device)
+
+    def test_import_null_role_bindings_opens_new_window(self):
+        cases = (
+            {"daq": None},
+            {"power_meter": None},
+            {"power_meter": {"wavelength_nm": None}},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, instruments in enumerate(cases):
+                with self.subTest(instruments=instruments):
+                    hub = ExperimentHubPage()
+                    self.addCleanup(self.dispose_hub, hub)
+                    cfg = ExperimentFile.from_dict(dict(
+                        schema_version=1,
+                        experiment_type="wetlab_laser_power_trim",
+                        title="Null binding",
+                        mode="placeholder",
+                        instruments=instruments,
+                        parameters=fast_parameters(),
+                        results={"directory": None}))
+                    path = Path(tmp) / f"null-{index}.experiment.json"
+                    cfg.save(path)
+                    with patch.object(
+                            QFileDialog, "getOpenFileName",
+                            return_value=(str(path), "")), patch(
+                            "ui.pages.experiment_hub_page.QMessageBox.warning"
+                    ) as warning:
+                        hub.import_file()
+                    self.assertFalse(warning.called)
+                    self.assertTrue(hub.status.text().startswith("Imported"))
+                    self.assertEqual(len(hub._windows), 1)
+                    window = hub._windows[-1]
+                    self.assertIsInstance(window, LaserPowerTrimWindow)
+                    self.assertIsNone(window.daq_selector.device)
+                    self.assertIsNone(window.meter_selector.device)
+                    self.assertEqual(window._wavelength_nm, 532.0)
+                    self.assertEqual(window.wavelength_edit.text(), "532.0")
+
+    def test_import_non_object_binding_reports_import_failed(self):
+        cases = ({"daq": "Dev1"}, {"power_meter": []})
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, instruments in enumerate(cases):
+                with self.subTest(instruments=instruments):
+                    hub = ExperimentHubPage()
+                    self.addCleanup(self.dispose_hub, hub)
+                    cfg = ExperimentFile.from_dict(dict(
+                        schema_version=1,
+                        experiment_type="wetlab_laser_power_trim",
+                        title="Bad binding",
+                        mode="placeholder",
+                        instruments=instruments,
+                        parameters=fast_parameters(),
+                        results={"directory": None}))
+                    path = Path(tmp) / f"bad-{index}.experiment.json"
+                    cfg.save(path)
+                    with patch.object(
+                            QFileDialog, "getOpenFileName",
+                            return_value=(str(path), "")), patch(
+                            "ui.pages.experiment_hub_page.QMessageBox.warning"
+                    ) as warning:
+                        hub.import_file()
+                    self.assertTrue(warning.called)
+                    args = warning.call_args.args
+                    self.assertEqual(args[1], "Import failed")
+                    self.assertIn("must be a JSON object", args[2])
+                    self.assertEqual(hub._windows, [])
+                    self.assertIn("Import failed", hub.status.text())
+
+    def test_run_snapshot_records_actual_resources_not_stale_import(self):
+        class MeterWithTransport(PlaceholderPowerMeter):
+            def __init__(self):
+                super().__init__(noise_w=0)
+                self.transport = LocalTransport("ACTUAL_METER")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(fast_parameters(), tmp)
+            cfg.instruments = {
+                "daq": {"driver": "old_driver", "resource": "STALE_DAQ",
+                        "channel": "Dev1/ao0"},
+                "power_meter": {"model": "old_model",
+                                "resource": "STALE_METER",
+                                "wavelength_nm": 532.0},
+            }
+            window = self.make(cfg)
+            daq = PlaceholderDaq(LocalTransport("Dev1")).connect()
+            meter = MeterWithTransport()
+            window.daq_selector._device = daq
+            window.meter_selector._device = meter
+            with patch.object(window, "_confirm_laser_safety", return_value=True):
+                window.start()
+            paths = window._writer.paths
+            self.assertTrue(self.wait(lambda: window._runner is None))
+            config_text = paths.config.read_text()
+            data = json.loads(config_text)
+        instruments = data["instruments"]
+        self.assertEqual(instruments["daq"]["resource"], "Dev1")
+        self.assertEqual(instruments["daq"]["channel"], "Dev1/ao0")
+        self.assertEqual(instruments["daq"]["driver"], "PlaceholderDaq")
+        self.assertEqual(instruments["power_meter"]["resource"], "ACTUAL_METER")
+        self.assertEqual(instruments["power_meter"]["driver"],
+                         "MeterWithTransport")
+        self.assertEqual(instruments["power_meter"]["wavelength_nm"], 532.0)
+        self.assertNotIn("STALE_DAQ", config_text)
+        self.assertNotIn("STALE_METER", config_text)
 
     def test_old_voltage_sweep_gui_still_runs_and_keeps_original_csv_columns(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,7 +301,7 @@ class PowerTrimGuiTests(unittest.TestCase):
                                     "relative_drift_tolerance":1,"absolute_drift_tolerance_w":.001,
                                     "timeout_s":2})
             window = LaserPowerWindow(config(params,tmp,key="wetlab_laser_power_vs_voltage"))
-            self.addCleanup(window.close)
+            self.addCleanup(self.dispose, window)
             daq, meter = self.connect_simulated(window)
             with patch.object(window, "_confirm_laser_safety", return_value=True):
                 window.start()

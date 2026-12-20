@@ -191,7 +191,7 @@ serial\baudrate=115200
 `python -m unittest discover -s tests` 把 `test_*.py` 当顶层模块导入，
 不会执行 `tests/__init__.py`，所以那里打开捕获的调用不会生效。
 
-`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1137 个），覆盖：
+`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1140 个），覆盖：
 
 | 文件 | 覆盖 |
 |---|---|
@@ -201,6 +201,7 @@ serial\baudrate=115200
 | `test_afg_auto_output.py` / `test_afg_legacy_user_reply.py` | AFG3102 成功后可选开输出、失败/取消保持 OFF、旧固件 `USER` 回读兼容 |
 | `test_heliotis_backend.py` / `test_heliotis_lockin.py` / `test_heliotis_check.py` | Heliotis C4 解码、会话生命周期、lock-in/offset、诊断脚本 |
 | `test_heliotis_page.py` / `test_heliotis_lockin_gui.py` / `test_heliotis_file_gui.py` / `test_heliotis_files.py` | 相机 GUI、模式切换、offset 采集/校正、JSON 设置、TIFF/NPZ 导出 |
+| `test_laser_power_trim.py` / `test_laser_power_trim_gui.py` | 目标功率反馈微调、校准反算、Stop/Pause/超时、CSV、GUI 与设备地址快照 |
 
 只用标准库的 `unittest`，不需要额外装包。GUI 部分用 Qt 的 offscreen
 平台跑，没有图形环境也能过。

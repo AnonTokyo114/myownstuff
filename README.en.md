@@ -291,7 +291,7 @@ timestamped subdirectory; collisions get a suffix. The run log shows its path.
 
 | Output | Interpretation |
 | --- | --- |
-| `config.json` | Configuration used for the run, including form overrides |
+| `config.json` | Configuration used for the run, including form overrides and the actual connected instruments' resources/driver/model/identity (imported bindings remain requests) |
 | `raw.csv` | Individual readings, including stability/acquisition phases and attempts |
 | `summary.csv` | Per-point mean, sample SD, valid count, status and duration |
 | `events.log` | Settings, operations, errors and cleanup outcomes |
