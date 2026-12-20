@@ -74,6 +74,9 @@ class ResultWriter:
     每个 ``summary()`` 之后都会 flush，保证中途停止也有数据。
     """
 
+    raw_header = RAW_HEADER
+    summary_header = SUMMARY_HEADER
+
     def __init__(self, paths: RunPaths) -> None:
         self.paths = paths
         self._raw_file: TextIO | None = None
@@ -115,8 +118,8 @@ class ResultWriter:
 
         writer._raw_writer = csv.writer(writer._raw_file)
         writer._summary_writer = csv.writer(writer._summary_file)
-        writer._raw_writer.writerow(RAW_HEADER)
-        writer._summary_writer.writerow(SUMMARY_HEADER)
+        writer._raw_writer.writerow(writer.raw_header)
+        writer._summary_writer.writerow(writer.summary_header)
         writer._raw_file.flush()
         writer._summary_file.flush()
         return writer

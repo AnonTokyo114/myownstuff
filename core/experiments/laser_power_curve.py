@@ -271,19 +271,22 @@ class LaserPowerRunner:
                 self.results.append(result)
                 if self.on_point is not None:
                     self.on_point(result)
-                if self.writer is not None:
-                    self.writer.summary(
-                        point=result.index, voltage=result.voltage_v,
-                        mean=result.mean_power_w, sd=result.sd_power_w,
-                        n=result.valid_n, status=result.status,
-                        duration=result.duration_s,
-                        attempt=result.restarts)
+                self._write_summary(result)
                 if result.status not in ("ok",):
                     self._status(f"Point {index} failed: {result.message}")
                     break
         finally:
             self._zero_and_report()
         return self.results
+
+    def _write_summary(self, result) -> None:
+        if self.writer is not None:
+            self.writer.summary(
+                point=result.index, voltage=result.voltage_v,
+                mean=result.mean_power_w, sd=result.sd_power_w,
+                n=result.valid_n, status=result.status,
+                duration=result.duration_s,
+                attempt=result.restarts)
 
     # ------------------------------------------------------------------
     def _run_point_with_pause(self, index: int, voltage: float

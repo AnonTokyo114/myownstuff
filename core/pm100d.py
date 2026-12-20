@@ -333,6 +333,12 @@ class PlaceholderPowerMeter(PowerMeter):
         self.overload = False
         self.closed = False
 
+    def set_simulation_curve(self, curve) -> None:
+        """Explicitly choose the simulated P(V) model for an experiment."""
+        if not callable(curve):
+            raise ValueError("The simulated power curve must be callable.")
+        self._curve = curve
+
     # ------------------------------------------------------------------
     def measure(self) -> PowerReading:
         now = time.monotonic()

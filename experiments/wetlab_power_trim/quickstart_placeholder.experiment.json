@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "experiment_type": "wetlab_laser_power_trim",
+  "title": "Target Power Trim — quick simulation",
+  "mode": "placeholder",
+  "instruments": {
+    "daq": {
+      "channel": "Dev1/ao0"
+    },
+    "power_meter": {
+      "wavelength_nm": 532.0
+    }
+  },
+  "parameters": {
+    "calibration_id": "wetlab-user-piecewise-v1",
+    "targets_w": [
+      1.0
+    ],
+    "rest_period_s": 0,
+    "rest_after_trim_s": 0,
+    "readings_per_pass": 5,
+    "read_interval_s": 0.01,
+    "relative_power_tolerance": 0.01,
+    "absolute_power_tolerance_w": 0.001,
+    "relative_std_tolerance": 0.02,
+    "absolute_std_tolerance_w": 1e-05,
+    "relative_drift_tolerance": 0.02,
+    "absolute_drift_tolerance_w": 1e-05,
+    "gain": 0.5,
+    "max_iterations": 5,
+    "max_voltage_step_v": 0.01,
+    "max_voltage_trim_v": 0.05,
+    "min_voltage_v": 0.95,
+    "max_voltage_v": 4.664,
+    "timeout_s": 300.0
+  },
+  "results": {
+    "directory": null
+  }
+}

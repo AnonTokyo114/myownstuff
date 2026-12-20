@@ -187,8 +187,8 @@ from core.experiments import voltage_sweep  # noqa: F401  (registers on import)
 ```
 
 Then add the window branch. `ExperimentHubPage._open_window()` currently
-constructs `LaserPowerWindow` for every type — registration alone does **not**
-give you a generic execution window:
+explicitly dispatches voltage sweeps and target-power trim to their respective
+windows. Registration alone does **not** give you a generic execution window:
 
 `_open_window(self, config)` receives the **loaded configuration object**, not
 a key. Branch on `config.experiment_type` and pass `config` through:
@@ -199,9 +199,14 @@ def _open_window(self, config) -> None:
     if config.experiment_type == "voltage_sweep":
         from ui.experiments.voltage_sweep_window import VoltageSweepWindow
         window = VoltageSweepWindow(config)
-    else:
+    elif config.experiment_type == "wetlab_laser_power_vs_voltage":
         from ui.experiments.laser_power_window import LaserPowerWindow
         window = LaserPowerWindow(config)
+    elif config.experiment_type == "wetlab_laser_power_trim":
+        from ui.experiments.laser_power_trim_window import LaserPowerTrimWindow
+        window = LaserPowerTrimWindow(config)
+    else:
+        raise ValueError(f"No window for {config.experiment_type!r}")
     window.show()
     self._windows.append(window)
     window.destroyed.connect(

@@ -18,6 +18,7 @@ from core.experiments.config import (
 )
 # 导入即注册 —— 新增实验时在这里加一行
 from core.experiments import wetlab_laser  # noqa: F401
+from core.experiments import laser_power_trim  # noqa: F401
 from core.experiments.registry import (
     ExperimentType,
     InstrumentRole,

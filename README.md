@@ -191,7 +191,7 @@ serial\baudrate=115200
 `python -m unittest discover -s tests` 把 `test_*.py` 当顶层模块导入，
 不会执行 `tests/__init__.py`，所以那里打开捕获的调用不会生效。
 
-`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1103 个），覆盖：
+`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1137 个），覆盖：
 
 | 文件 | 覆盖 |
 |---|---|
@@ -210,7 +210,8 @@ serial\baudrate=115200
 多仪器、多步骤的实验有自己的入口和说明：
 
 - 通用格式与菜单：[`experiments/README.md`](experiments/README.md)
-- 第一个实验（激光功率 vs 电压）：[`experiments/wetlab_laser/README.md`](experiments/wetlab_laser/README.md)
+- 激光功率 vs 电压扫描：[`experiments/wetlab_laser/README.md`](experiments/wetlab_laser/README.md)
+- 目标激光功率反馈微调：[`experiments/wetlab_power_trim/README.md`](experiments/wetlab_power_trim/README.md)
 
 ## 依赖
 

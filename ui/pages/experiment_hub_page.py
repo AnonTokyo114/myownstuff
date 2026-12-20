@@ -184,8 +184,16 @@ class ExperimentHubPage(QWidget):
         self._open_window(config)
 
     def _open_window(self, config) -> None:
-        from ui.experiments.laser_power_window import LaserPowerWindow
-        window = LaserPowerWindow(config)
+        if config.experiment_type == "wetlab_laser_power_trim":
+            from ui.experiments.laser_power_trim_window import LaserPowerTrimWindow
+            window = LaserPowerTrimWindow(config)
+        elif config.experiment_type == "wetlab_laser_power_vs_voltage":
+            from ui.experiments.laser_power_window import LaserPowerWindow
+            window = LaserPowerWindow(config)
+        else:
+            QMessageBox.warning(self, "No experiment window",
+                                f"No window is implemented for {config.experiment_type!r}.")
+            return
         window.show()
         self._windows.append(window)
         window.destroyed.connect(

@@ -148,7 +148,7 @@ The main navigation is **Home**, **Calculus**, **Formula Renderer**, **Optics**,
 | Optics | Ideal paraxial/thin-lens and spherical-surface ray tracing, in separate windows; Fourier Optics is a placeholder |
 | Matrix Calculator | Matrix operations, eigenvalues, a 1D finite-difference eigenproblem and parameter scans |
 | Plotter | CSV/TSV plotting and fitting, including single-peak Lorentzian and Gaussian models |
-| Experiment | Registered experiment configurations; currently Wetlab Laser power versus voltage |
+| Experiment | Registered experiments: Wetlab Laser voltage sweep and target-power feedback trim |
 | Device Interface | Launches individual device applications in separate processes |
 
 The implemented device windows are ASI LX-4000 stage control, NI analog output,
@@ -270,7 +270,7 @@ not an executable Python script or an arbitrary sequence of SCPI commands.
 | Field | Meaning |
 | --- | --- |
 | `schema_version` | Experiment-file format version; currently 1 |
-| `experiment_type` | Registry key, currently `wetlab_laser_power_vs_voltage` |
+| `experiment_type` | Registry key: `wetlab_laser_power_vs_voltage` or `wetlab_laser_power_trim` |
 | `title` | Run/window label |
 | `mode` | `placeholder` or `hardware`, consistent with selected instruments |
 | `instruments` | Logical roles and requested settings; bind/connect devices in the window |
@@ -458,11 +458,17 @@ For a different sequence or set of instruments, the current extension route is:
 4. Add the experiment's form/window under `ui/experiments/`, including device
    binding, mode checks, background execution and result display.
 5. Update `ExperimentHubPage._open_window()` in
-   `ui/pages/experiment_hub_page.py` to construct that type's window. **Currently
-   it always constructs `LaserPowerWindow`; registration alone does not provide
-   a generic execution window.** Preserve its window-reference/lifecycle code.
+   `ui/pages/experiment_hub_page.py` to construct that type's window. The hub
+   explicitly routes voltage sweeps and target-power trim to their respective
+   windows; registration alone does not provide a generic execution window.
+   Preserve its window-reference/lifecycle code.
 6. Add an example configuration, a type-specific README and simulated runner
    and GUI tests. Check raw/summary correspondence, stop and cleanup failures.
+
+The [target-power trim guide](experiments/wetlab_power_trim/README.en.md) describes
+calibration-based initial output, rest/measurement/correction iterations, bounded
+voltage steps, independent stability/target tolerances, and per-iteration CSV.
+Completion attempts 0 V; it does not hold output after convergence.
 
 The existing complete implementation spans
 `core/experiments/wetlab_laser.py`, `core/experiments/laser_power_curve.py`,

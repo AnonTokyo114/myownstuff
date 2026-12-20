@@ -9,7 +9,8 @@ Wetlab Laser 是第一个已实现的实验（见
 [wetlab_laser/README.md](wetlab_laser/README.md)）。其它实验以后按同一套
 约定接入，各自带自己的说明。
 
-> 当前状态：只有一个注册实验 `wetlab_laser_power_vs_voltage`。
+> 当前支持电压扫描 `wetlab_laser_power_vs_voltage` 和目标功率反馈微调
+> `wetlab_laser_power_trim`（见 [功率微调说明](wetlab_power_trim/README.md)）。
 > 模板和界面已可用；真实仪器需要你在表单里绑定，默认走模拟设备。
 
 ---
@@ -168,6 +169,8 @@ register(ExperimentType(
 ```
 
 然后在 `core/experiments/__init__.py` 里 import 一次，注册就生效。
+在 `ui/pages/experiment_hub_page.py` 的 `_open_window()` 中加入该类型的窗口分派；
+注册提供菜单、默认值和校验，不会自动生成执行界面。
 **菜单和配置解析器都不用改** —— 它们从注册表读。
 
 执行器的约定：
@@ -181,6 +184,9 @@ register(ExperimentType(
 ---
 
 ## 6. 结果文件
+
+下列列名和匹配规则描述原有电压扫描。目标功率微调另有逐轮 summary 与
+`(point_index, attempt, iteration)` 匹配规则，见其专属说明。
 
 每次运行生成一个目录：
 

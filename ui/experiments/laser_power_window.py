@@ -123,6 +123,78 @@ class LaserPowerWindow(QWidget):
         left_layout.addWidget(self.daq_selector)
         left_layout.addWidget(self.meter_selector)
 
+        self._build_parameters(left_layout)
+
+        buttons = QHBoxLayout()
+        self.start_btn = QPushButton("Start")
+        self.start_btn.setObjectName("primary")
+        self.start_btn.setFixedWidth(100)
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setFixedWidth(90)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setObjectName("danger")
+        self.stop_btn.setFixedWidth(90)
+        buttons.addWidget(self.start_btn)
+        buttons.addWidget(self.pause_btn)
+        buttons.addWidget(self.stop_btn)
+        buttons.addStretch(1)
+        left_layout.addLayout(buttons)
+        left_layout.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setWidget(left)
+        scroll.setMinimumWidth(430)
+        splitter.addWidget(scroll)
+
+        # ---- 右侧 ----
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(6)
+
+        live = QLabel("Ready")
+        live.setObjectName("mirrorish")
+        live.setWordWrap(True)
+        self.live_label = live
+        right_layout.addWidget(live)
+
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        self.figure = Figure(figsize=(6.4, 3.2), layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        right_layout.addWidget(self.canvas, 2)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["#", "Voltage (V)", "Mean (mW)", "SD (mW)", "N", "Status"])
+        self._configure_table()
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch)
+        right_layout.addWidget(self.table, 1)
+
+        self.log = LogPane()
+        right_layout.addWidget(self.log, 1)
+
+        splitter.addWidget(right)
+        splitter.setSizes([440, 700])
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        outer.addWidget(splitter, 1)
+
+        self.start_btn.clicked.connect(self.start)
+        self.pause_btn.clicked.connect(self.toggle_pause)
+        self.stop_btn.clicked.connect(self.stop)
+        apply_theme(self)
+        self._update_controls()
+
+    def _build_parameters(self, left_layout) -> None:
         params = QFrame()
         params.setObjectName("formBox")
         grid = QGridLayout(params)
@@ -238,79 +310,12 @@ class LaserPowerWindow(QWidget):
 
         left_layout.addWidget(params)
 
-        buttons = QHBoxLayout()
-        self.start_btn = QPushButton("Start")
-        self.start_btn.setObjectName("primary")
-        self.start_btn.setFixedWidth(100)
-        self.pause_btn = QPushButton("Pause")
-        self.pause_btn.setFixedWidth(90)
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setObjectName("danger")
-        self.stop_btn.setFixedWidth(90)
-        buttons.addWidget(self.start_btn)
-        buttons.addWidget(self.pause_btn)
-        buttons.addWidget(self.stop_btn)
-        buttons.addStretch(1)
-        left_layout.addLayout(buttons)
-        left_layout.addStretch(1)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        scroll.setWidget(left)
-        scroll.setMinimumWidth(430)
-        splitter.addWidget(scroll)
-
-        # ---- 右侧 ----
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(6)
-
-        live = QLabel("Ready")
-        live.setObjectName("mirrorish")
-        live.setWordWrap(True)
-        self.live_label = live
-        right_layout.addWidget(live)
-
-        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-        from matplotlib.figure import Figure
-        self.figure = Figure(figsize=(6.4, 3.2), layout="constrained")
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        right_layout.addWidget(self.canvas, 2)
-
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(
-            ["#", "Voltage (V)", "Mean (mW)", "SD (mW)", "N", "Status"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Stretch)
-        right_layout.addWidget(self.table, 1)
-
-        self.log = LogPane()
-        right_layout.addWidget(self.log, 1)
-
-        splitter.addWidget(right)
-        splitter.setSizes([440, 700])
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        outer.addWidget(splitter, 1)
-
-        self.start_btn.clicked.connect(self.start)
-        self.pause_btn.clicked.connect(self.toggle_pause)
-        self.stop_btn.clicked.connect(self.stop)
         self.abs_std_none.toggled.connect(
             lambda on: self.abs_std_spin.setEnabled(not on))
         self.sweep_mode.currentIndexChanged.connect(self._on_sweep_mode_changed)
         for edit in (self.sweep_start_edit, self.sweep_stop_edit,
                      self.sweep_step_edit, self.voltage_edit):
             edit.textChanged.connect(self._update_sweep_preview)
-        apply_theme(self)
-        self._update_controls()
 
     # ------------------------------------------------------------------
     def _load_config_into_form(self) -> None:
@@ -634,11 +639,11 @@ class LaserPowerWindow(QWidget):
             params = self._collect_parameters()
             experiment = ex.get_type(self.config.experiment_type)
             experiment.validate_parameters(params)
-            plan = sweep_from(params)
+            plan = self._plan_from_parameters(params)
         except (ValueError, ex.RegistryError) as exc:
             QMessageBox.warning(self, "Invalid parameters", str(exc))
             return
-        points = plan.voltages
+        points = self._plan_voltages(plan)
         problem = self._range_problem(daq, points)
         if problem is not None:
             QMessageBox.warning(self, "Voltage out of range", problem)
@@ -671,7 +676,7 @@ class LaserPowerWindow(QWidget):
         self.config.instruments = run_config["instruments"]
         self._run_config = run_config
         try:
-            self._writer = ResultWriter.open(directory, run_config)
+            self._writer = self._open_writer(directory, run_config)
         except Exception as exc:                     # noqa: BLE001
             QMessageBox.critical(self, "Cannot start", str(exc))
             return
@@ -679,13 +684,7 @@ class LaserPowerWindow(QWidget):
         self.live_label.setText("Preparing instruments…")
         self.log.append(f"Results directory: {self._writer.paths.directory}")
 
-        runner = LaserPowerRunner(
-            daq=daq, meter=meter, writer=self._writer,
-            plan=plan, stability=stability_from(params),
-            on_reading=lambda r, v, ph: self._bridge.reading.emit(r, v, ph),
-            on_point=lambda p: self._bridge.point.emit(p),
-            on_status=lambda m: self._bridge.status.emit(m),
-        )
+        runner = self._make_runner(daq, meter, plan, params)
         self._runner = runner
         self._update_controls()
 
@@ -728,6 +727,27 @@ class LaserPowerWindow(QWidget):
                     [], f"{type(exc).__name__}: {exc}")
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _open_writer(self, directory, run_config):
+        return ResultWriter.open(directory, run_config)
+
+    def _configure_table(self) -> None:
+        """Subclass hook for an experiment with a different result schema."""
+
+    def _plan_from_parameters(self, params):
+        return sweep_from(params)
+
+    def _plan_voltages(self, plan) -> list[float]:
+        return plan.voltages
+
+    def _make_runner(self, daq, meter, plan, params):
+        return LaserPowerRunner(
+            daq=daq, meter=meter, writer=self._writer,
+            plan=plan, stability=stability_from(params),
+            on_reading=lambda r, v, ph: self._bridge.reading.emit(r, v, ph),
+            on_point=lambda p: self._bridge.point.emit(p),
+            on_status=lambda m: self._bridge.status.emit(m),
+        )
 
     def toggle_pause(self) -> None:
         runner = self._runner
