@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+import contextlib
+import io
 import sys
 import unittest
 from pathlib import Path
@@ -40,6 +42,39 @@ class FormulaParsingTests(unittest.TestCase):
             ep.propagate("V/I", [ep.InputVariable("V", 5.0, 0.1)])
         with self.assertRaises(ep.ErrorPropagationError):
             ep.propagate("", [ep.InputVariable("x", 1.0, 0.1)])
+
+    def test_formula_language_rejects_python_constructs_without_side_effects(self):
+        formula = '(log10.__globals__["print"]) ("SIDE_EFFECT_MARKER")'
+        names = ep.formula_variable_names(formula)
+        variables = [ep.InputVariable(name, 1.0, 0.1) for name in names]
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            with self.assertRaises(ep.ErrorPropagationError):
+                ep.propagate(formula, variables)
+        self.assertEqual(stdout.getvalue(), "",
+                         "formula parsing must never execute Python code")
+        for bad in ("x.__class__", "x[0]", "lambda: x", "(x, y)"):
+            with self.subTest(formula=bad):
+                with self.assertRaises(ep.ErrorPropagationError):
+                    ep.parse_formula(bad, ["x", "y"])
+
+    def test_abs_supports_real_points_and_rejects_the_kink(self):
+        for formula in ("abs(x)", "Abs(x)"):
+            for value, derivative in ((2.5, 1.0), (-2.5, -1.0)):
+                with self.subTest(formula=formula, value=value):
+                    result = ep.propagate(
+                        formula, [ep.InputVariable("x", value, 0.01)])
+                    self.assertAlmostEqual(result.value, abs(value))
+                    self.assertAlmostEqual(result.uncertainty, 0.01)
+                    self.assertEqual(result.contributions[0].sensitivity,
+                                     derivative)
+        with self.assertRaises(ep.ErrorPropagationError):
+            ep.propagate("abs(x)", [ep.InputVariable("x", 0.0, 0.01)])
+        for formula in ("floor(x)", "ceil(x)"):
+            with self.subTest(formula=formula):
+                with self.assertRaises(ep.ErrorPropagationError):
+                    ep.propagate(
+                        formula, [ep.InputVariable("x", 2.5, 0.01)])
 
     def test_invalid_inputs_are_rejected(self):
         with self.assertRaises(ep.ErrorPropagationError):
@@ -115,6 +150,38 @@ class PropagationTests(unittest.TestCase):
                                1.0, places=12)
         self.assertAlmostEqual(negative.covariance_term, -1.0, places=12)
 
+    def test_correlation_consistency_is_dimensionless_and_scale_independent(self):
+        correlations = {
+            ("x", "y"): 0.9, ("x", "z"): 0.9, ("y", "z"): -0.9,
+        }
+        bad = [ep.InputVariable("x", 2e6, 1e6),
+               ep.InputVariable("y", 3.0, 1.0),
+               ep.InputVariable("z", 4.0, 1.0)]
+        with self.assertRaises(ep.ErrorPropagationError):
+            ep.propagate("-1.8e-6*x+y+z", bad, correlations)
+        scaled = [ep.InputVariable("x", 2.0, 1.0),
+                  ep.InputVariable("y", 3.0, 1.0),
+                  ep.InputVariable("z", 4.0, 1.0)]
+        with self.assertRaises(ep.ErrorPropagationError):
+            ep.propagate("-1.8*x+y+z", scaled, correlations)
+
+        # Large uncertainty spans remain valid when the correlations are valid.
+        span = [ep.InputVariable("a", 1.0, 1e6),
+                ep.InputVariable("b", 2.0, 1.0)]
+        independent = ep.propagate("a+b", span)
+        self.assertAlmostEqual(independent.uncertainty,
+                               math.hypot(1e6, 1.0), places=3)
+        correlated = ep.propagate("a+b", span, {("a", "b"): 0.5})
+        expected = math.sqrt(1e12 + 1.0 + 1e6)
+        self.assertAlmostEqual(correlated.uncertainty, expected, delta=0.01)
+
+    def test_zero_uncertainty_input_is_ignored_in_correlation_consistency(self):
+        variables = [ep.InputVariable("a", 0.0, 0.0),
+                     ep.InputVariable("b", 2.0, 1.0)]
+        result = ep.propagate("a+b", variables, {("a", "b"): 1.0})
+        self.assertAlmostEqual(result.value, 2.0)
+        self.assertAlmostEqual(result.uncertainty, 1.0)
+
     def test_correlation_validation(self):
         variables = [ep.InputVariable("a", 1.0, 1.0),
                      ep.InputVariable("b", 2.0, 1.0),
@@ -177,6 +244,16 @@ class WeightedMeanTests(unittest.TestCase):
             ep.weighted_mean(
                 [ep.InputVariable("a", 1.0, 1.0),
                  ep.InputVariable("b", 2.0, 1.0)], {("a", "b"): 1.0})
+
+    def test_weighted_mean_handles_large_uncertainty_span(self):
+        result = ep.weighted_mean([
+            ep.InputVariable("a", 1.0, 1.0),
+            ep.InputVariable("b", 2.0, 1e6),
+        ])
+        self.assertAlmostEqual(result.value, 1.0, places=9)
+        self.assertAlmostEqual(result.uncertainty, 1.0, places=9)
+        self.assertGreater(result.weights[0], 0.999999)
+        self.assertLess(result.weights[1], 1e-9)
 
 
 class CorrelationTextAndFormattingTests(unittest.TestCase):

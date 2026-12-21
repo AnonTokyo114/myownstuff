@@ -16,7 +16,7 @@ The calculator converts the standard uncertainty (1σ) of measured inputs into t
 4. Leave correlations blank for independent inputs, or fill pairwise `r` values in Advanced settings.
 5. Click **Calculate** to see the result ± total uncertainty, contributions and notes.
 
-Formulas accept `+ - * / **` (and `^`), `sqrt`, `exp`, `log`/`ln`, `log10`, `log2`, `sin`/`cos`/`tan`, hyperbolic functions, `abs`, `floor`/`ceil`, and constants `pi`, `E`, `tau`. Every variable in a formula needs a matching row (names are case-sensitive).
+Formulas accept `+ - * / **` (and `^`), `sqrt`, `exp`, `log`/`ln`, `log10`, `log2`, `sin`/`cos`/`tan`, hyperbolic functions, `abs` (away from its non-differentiable zero point), and constants `pi`, `E`, `tau`. Non-smooth functions such as `floor`/`ceil` are rejected. Every variable in a formula needs a matching row (names are case-sensitive).
 
 ## Formulas
 
@@ -62,7 +62,7 @@ r(A, gamma) = -0.3
 A, sigma = 0.2
 ```
 
-Blank means independent. Correlations must lie in \([-1,1]\) and the covariance matrix must be positive semidefinite. If a fit reports covariance, convert with \(r_{ij}=C_{ij}/(u_i u_j)\). Peak-fit amplitude and width are often correlated; entering that correlation improves the peak-area uncertainty. The calculator does not currently import Plotter fits automatically.
+Blank means independent. Correlations must lie in \([-1,1]\) and the covariance matrix must be positive semidefinite. Consistency is checked on the dimensionless correlation matrix, so unit/uncertainty scale changes cannot hide an inconsistent setting; zero-uncertainty inputs are excluded from that check. If a fit reports covariance, convert with \(r_{ij}=C_{ij}/(u_i u_j)\). Peak-fit amplitude and width are often correlated; entering that correlation improves the peak-area uncertainty. The calculator does not currently import Plotter fits automatically.
 
 ## Weighted mean
 

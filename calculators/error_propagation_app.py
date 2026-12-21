@@ -466,7 +466,8 @@ class App:
         lines.append("")
         lines.append("Contributions: Var. contribution is the diagonal "
                      "(∂f/∂x)²u²; Share includes covariance terms and can be "
-                     "negative; Diagonal u is sqrt(diagonal variance).")
+                     "negative; Diagonal u is sqrt(diagonal variance); "
+                     "independent contributions combine in quadrature.")
         lines.extend(result.notes)
         self._set_text(self.details_text, "\n".join(lines))
 

@@ -7,6 +7,7 @@ propagation and generalized weighted means. No GUI toolkit is imported here.
 
 from __future__ import annotations
 
+import ast
 import math
 import re
 from dataclasses import dataclass
@@ -14,11 +15,6 @@ from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 import sympy as sp
-from sympy.parsing.sympy_parser import (
-    convert_xor,
-    parse_expr,
-    standard_transformations,
-)
 
 
 class ErrorPropagationError(ValueError):
@@ -126,28 +122,11 @@ _FUNCTIONS = {
     "sqrt": sp.sqrt,
     "abs": sp.Abs,
     "Abs": sp.Abs,
-    "floor": sp.floor,
-    "ceil": sp.ceiling,
-    "ceiling": sp.ceiling,
 }
 _CONSTANTS = {"pi": sp.pi, "E": sp.E, "tau": 2 * sp.pi}
 _ALLOWED_FUNCTION_NAMES = set(_FUNCTIONS) - {"pi", "E", "tau"}
 _IDENTIFIER_NAMES = _ALLOWED_FUNCTION_NAMES | set(_CONSTANTS)
 
-# Minimal global namespace for parse_expr; avoids SymPy exposing names such as
-# beta/gamma/Q as built-in objects instead of ordinary variables.
-_PARSE_GLOBALS = {
-    "Integer": sp.Integer,
-    "Float": sp.Float,
-    "Rational": sp.Rational,
-    "Symbol": sp.Symbol,
-    "Function": sp.Function,
-    "Lambda": sp.Lambda,
-    "factorial": sp.factorial,
-    "factorial2": sp.factorial2,
-}
-
-_TRANSFORMS = standard_transformations + (convert_xor,)
 _TOKEN_RE = re.compile(
     r"(?P<ident>[A-Za-z_]\w*)"
     r"|(?P<number>(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
@@ -188,9 +167,93 @@ def formula_variable_names(formula: str) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _build_expression(node: ast.AST, symbols: Mapping[str, sp.Symbol]
+                      ) -> sp.Expr:
+    """Convert a restricted numeric AST directly into SymPy (never eval)."""
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool) or not isinstance(node.value,
+                                                           (int, float)):
+            raise ErrorPropagationError(
+                "Only numeric constants are allowed in formulas.")
+        return sp.sympify(node.value)
+    if isinstance(node, ast.Name):
+        if node.id in _CONSTANTS:
+            return _CONSTANTS[node.id]
+        if node.id in symbols:
+            return symbols[node.id]
+        if node.id in _ALLOWED_FUNCTION_NAMES:
+            raise ErrorPropagationError(
+                f"Function '{node.id}' must be called with parentheses.")
+        raise ErrorPropagationError(f"Unknown variable: {node.id}")
+    if isinstance(node, ast.UnaryOp):
+        operand = _build_expression(node.operand, symbols)
+        if isinstance(node.op, ast.UAdd):
+            return operand
+        if isinstance(node.op, ast.USub):
+            return -operand
+        raise ErrorPropagationError(
+            f"Unsupported unary operator: {type(node.op).__name__}")
+    if isinstance(node, ast.BinOp):
+        left = _build_expression(node.left, symbols)
+        right = _build_expression(node.right, symbols)
+        op = node.op
+        if isinstance(op, ast.Add):
+            return left + right
+        if isinstance(op, ast.Sub):
+            return left - right
+        if isinstance(op, ast.Mult):
+            return left * right
+        if isinstance(op, ast.Div):
+            return left / right
+        if isinstance(op, ast.Pow):
+            if right.is_number:
+                try:
+                    if abs(float(right)) > 1000:
+                        raise ErrorPropagationError(
+                            "Exponent is too large (limit 1000).")
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            return left ** right
+        if isinstance(op, ast.Mod):
+            return left % right
+        raise ErrorPropagationError(
+            f"Unsupported operator: {type(op).__name__}")
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name):
+            raise ErrorPropagationError(
+                "Only direct calls to supported math functions are allowed.")
+        name = node.func.id
+        if name not in _FUNCTIONS:
+            raise ErrorPropagationError(f"Unsupported function: {name}")
+        if node.keywords:
+            raise ErrorPropagationError(
+                f"Keyword arguments are not supported for {name}().")
+        if any(isinstance(arg, ast.Starred) for arg in node.args):
+            raise ErrorPropagationError(
+                f"Starred arguments are not supported for {name}().")
+        args = [_build_expression(arg, symbols) for arg in node.args]
+        try:
+            result = _FUNCTIONS[name](*args)
+        except Exception as exc:                # noqa: BLE001
+            raise ErrorPropagationError(
+                f"Invalid arguments for {name}(): {exc}") from exc
+        if not isinstance(result, sp.Expr):
+            raise ErrorPropagationError(
+                f"{name}() did not produce a scalar expression.")
+        return result
+    raise ErrorPropagationError(
+        f"Unsupported formula syntax: {type(node).__name__}")
+
+
 def parse_formula(formula: str, variable_names: Iterable[str] | None = None
                   ) -> ParsedFormula:
-    """Safely parse a scalar formula into a SymPy expression."""
+    """Safely parse a scalar formula into a SymPy expression via a whitelist.
+
+    The formula is first parsed as Python syntax only to inspect its AST; it is
+    never passed to ``eval``/``parse_expr``. Only numeric literals, declared
+    variables, supported constants, arithmetic operators and direct calls to
+    whitelisted math functions are converted to SymPy nodes.
+    """
     text = (formula or "").strip()
     required = formula_variable_names(text)
     if variable_names is not None:
@@ -200,15 +263,15 @@ def parse_formula(formula: str, variable_names: Iterable[str] | None = None
             raise ErrorPropagationError(
                 "Missing input value(s) for: " + ", ".join(missing))
 
-    local: dict[str, object] = {}
-    local.update(_FUNCTIONS)
-    local.update(_CONSTANTS)
-    for name in required:
-        local[name] = sp.Symbol(name)
+    symbols = {name: sp.Symbol(name, real=True) for name in required}
     try:
-        expression = parse_expr(
-            text, transformations=_TRANSFORMS, local_dict=local,
-            global_dict=dict(_PARSE_GLOBALS))
+        tree = ast.parse(text.replace("^", "**"), mode="eval")
+    except SyntaxError as exc:
+        raise ErrorPropagationError(f"Invalid formula: {exc}") from exc
+    try:
+        expression = _build_expression(tree.body, symbols)
+    except ErrorPropagationError:
+        raise
     except Exception as exc:                    # noqa: BLE001
         raise ErrorPropagationError(f"Invalid formula: {exc}") from exc
     if not isinstance(expression, sp.Expr):
@@ -291,9 +354,7 @@ def _normalize_correlations(variables: Sequence[InputVariable], correlations
     n = len(variables)
     names = [var.name for var in variables]
     index = {name: i for i, name in enumerate(names)}
-    values = np.array([var.uncertainty for var in variables], dtype=float)
-    covariance = np.zeros((n, n), dtype=float)
-    np.fill_diagonal(covariance, values * values)
+    correlation = np.eye(n, dtype=float)
 
     pair_values: dict[tuple[str, str], float] = {}
     for raw_a, raw_b, raw_r in _iter_correlation_items(correlations):
@@ -325,22 +386,29 @@ def _normalize_correlations(variables: Sequence[InputVariable], correlations
 
     for (a, b), r in pair_values.items():
         i, j = index[a], index[b]
-        covariance[i, j] = covariance[j, i] = r * values[i] * values[j]
+        correlation[i, j] = correlation[j, i] = r
 
     normalized = tuple((a, b, r) for (a, b), r in sorted(pair_values.items()))
-    if n:
+    # Consistency must be checked on the dimensionless correlation matrix.
+    # A covariance matrix inherits unit-dependent scales and can hide a clearly
+    # negative eigenvalue when one input has a much larger unit/uncertainty.
+    # Zero-uncertainty inputs have zero covariance rows/columns, so correlations
+    # touching them are irrelevant and excluded from the check.
+    active = [i for i, var in enumerate(variables) if var.uncertainty > 0]
+    if active:
+        active_corr = correlation[np.ix_(active, active)]
         try:
-            eigenvalues = np.linalg.eigvalsh(covariance)
+            eigenvalues = np.linalg.eigvalsh(active_corr)
         except np.linalg.LinAlgError as exc:
             raise ErrorPropagationError(
-                "The covariance matrix could not be evaluated.") from exc
-        scale = max(float(np.max(np.abs(covariance))), 1e-300)
-        if float(eigenvalues.min()) < -1e-10 * scale:
+                "The correlation matrix could not be evaluated.") from exc
+        if float(eigenvalues.min()) < -1e-10:
             raise ErrorPropagationError(
-                "The correlation settings make the covariance matrix not "
-                "positive semidefinite. Check the correlations (for example, "
-                "three inputs cannot all be strongly anti-correlated).")
-    return covariance, normalized
+                "The correlation settings are not consistent: the correlation "
+                "matrix is not positive semidefinite. Check the correlations "
+                "(for example, three inputs cannot all be strongly "
+                "anti-correlated).")
+    return correlation, normalized
 
 
 def _scalar(value, what: str) -> float:
@@ -382,12 +450,33 @@ def _evaluate(expression: sp.Expr, symbols: Sequence[sp.Symbol],
             f"Could not evaluate {what.lower()}: {exc}") from exc
 
 
+def _check_abs_differentiable(expression: sp.Expr,
+                              symbols: Sequence[sp.Symbol],
+                              values: Mapping[str, float]) -> None:
+    """Reject ``abs(...)`` exactly at its non-differentiable kink."""
+    for node in expression.atoms(sp.Abs):
+        try:
+            argument = _evaluate(
+                node.args[0], symbols, values, "abs(...) argument")
+        except ErrorPropagationError:
+            continue
+        if argument == 0.0:
+            raise ErrorPropagationError(
+                "The formula is not differentiable at abs(...) = 0; choose "
+                "input values away from the kink for uncertainty propagation.")
+
+
 def _make_contributions(variables: Sequence[InputVariable],
-                        gradient: np.ndarray, covariance: np.ndarray,
+                        gradient: np.ndarray, correlation: np.ndarray,
                         variance: float) -> tuple[tuple[Contribution, ...], float]:
-    diagonal = np.maximum(np.asarray(gradient, dtype=float) ** 2
-                          * np.diag(covariance), 0.0)
-    full = np.asarray(gradient, dtype=float) * (covariance @ gradient)
+    uncertainties = np.array([var.uncertainty for var in variables],
+                             dtype=float)
+    # Work with q_i = (∂f/∂x_i) u_i and the dimensionless correlation matrix:
+    # variance = qᵀ R q. This avoids unit/scale-dependent rounding when inputs
+    # have very different magnitudes.
+    q = np.asarray(gradient, dtype=float) * uncertainties
+    diagonal = np.maximum(q * q, 0.0)
+    full = q * (correlation @ q)
     diag_unc = np.sqrt(diagonal)
     covariance_term = float(variance - float(np.sum(diagonal)))
     if variance > 0:
@@ -432,12 +521,16 @@ def propagate(formula: str, variables: Iterable[InputVariable],
             "Missing input value(s) for: " + ", ".join(missing))
 
     values = {var.name: var.value for var in vars_}
-    symbols_by_name = {name: sp.Symbol(name) for name in parsed.variables}
-    symbols = tuple(symbols_by_name[name] for name in parsed.variables)
     expression = parsed.expression
+    symbols_by_name = {sym.name: sym for sym in expression.free_symbols}
+    symbols = tuple(
+        symbols_by_name[name] for name in parsed.variables
+        if name in symbols_by_name)
 
     value = _evaluate(expression, symbols, values, "The formula")
-    covariance, normalized = _normalize_correlations(vars_, correlations)
+    _check_abs_differentiable(expression, symbols, values)
+    correlation, normalized = _normalize_correlations(vars_, correlations)
+    uncertainties = np.array([var.uncertainty for var in vars_], dtype=float)
     gradient = np.zeros(len(vars_), dtype=float)
     for i, var in enumerate(vars_):
         sym = symbols_by_name.get(var.name)
@@ -447,16 +540,20 @@ def propagate(formula: str, variables: Iterable[InputVariable],
         gradient[i] = _evaluate(
             derivative, symbols, values, f"∂f/∂{var.name}")
 
-    total_variance = float(gradient @ covariance @ gradient)
-    scale = max(float(np.max(np.abs(covariance))) if len(vars_) else 0.0, 1e-300)
-    if total_variance < -1e-10 * scale:
+    q = gradient * uncertainties
+    correlated_q = correlation @ q
+    total_variance = float(q @ correlated_q)
+    # Rounding tolerance is based on the propagated terms themselves, not on
+    # the raw covariance matrix's (possibly very large/small) unit scale.
+    term_scale = float(np.sum(np.abs(q * correlated_q)))
+    if total_variance < -1e-12 * max(term_scale, 0.0):
         raise ErrorPropagationError(
             "The propagated variance is negative; check the correlation "
             "settings and input uncertainties.")
     total_variance = max(total_variance, 0.0)
     uncertainty = math.sqrt(total_variance)
     contributions, covariance_term = _make_contributions(
-        vars_, gradient, covariance, total_variance)
+        vars_, gradient, correlation, total_variance)
     if not normalized:
         covariance_term = 0.0
     notes: list[str] = []
@@ -496,41 +593,43 @@ def weighted_mean(variables: Iterable[InputVariable], correlations=None
             "Weighted mean requires a positive standard uncertainty for each "
             "measurement (got 0 for: " + ", ".join(zero) + ").")
 
-    covariance, normalized = _normalize_correlations(vars_, correlations)
+    correlation, normalized = _normalize_correlations(vars_, correlations)
     try:
-        eigenvalues = np.linalg.eigvalsh(covariance)
+        eigenvalues = np.linalg.eigvalsh(correlation)
     except np.linalg.LinAlgError as exc:
         raise ErrorPropagationError(
-            "The covariance matrix could not be evaluated.") from exc
-    scale = max(float(np.max(np.abs(covariance))), 1e-300)
-    if float(eigenvalues.min()) <= 1e-12 * scale:
+            "The correlation matrix could not be evaluated.") from exc
+    if float(eigenvalues.min()) <= 1e-12:
         raise ErrorPropagationError(
             "The covariance matrix is singular or not positive definite; "
             "check the correlations for the weighted mean.")
 
     values = np.array([var.value for var in vars_], dtype=float)
-    ones = np.ones(len(vars_), dtype=float)
+    uncertainties = np.array([var.uncertainty for var in vars_], dtype=float)
+    inverse_u = 1.0 / uncertainties
     try:
-        raw_weights = np.linalg.solve(covariance, ones)
+        z = np.linalg.solve(correlation, inverse_u)
     except np.linalg.LinAlgError as exc:
         raise ErrorPropagationError(
             "Could not compute weighted-mean weights from the covariance "
             "matrix.") from exc
-    denominator = float(ones @ raw_weights)
+    denominator = float(inverse_u @ z)
     if not math.isfinite(denominator) or denominator <= 0:
         raise ErrorPropagationError(
             "Could not compute a stable weighted mean from the covariance "
             "matrix.")
-    value = float(raw_weights @ values / denominator)
-    weights = raw_weights / denominator
+    weights = z / (uncertainties * denominator)
+    value = float(weights @ values)
     variance = 1.0 / denominator
     if not math.isfinite(value) or not math.isfinite(variance) or variance < 0:
         raise ErrorPropagationError("Weighted mean evaluated to a non-finite value.")
     uncertainty = math.sqrt(max(variance, 0.0))
 
     residuals = values - value
+    scaled_residuals = residuals / uncertainties
     try:
-        chi2 = float(residuals @ np.linalg.solve(covariance, residuals))
+        chi2 = float(scaled_residuals
+                     @ np.linalg.solve(correlation, scaled_residuals))
     except np.linalg.LinAlgError as exc:
         raise ErrorPropagationError(
             "Could not evaluate chi-square for the weighted mean.") from exc
@@ -539,7 +638,7 @@ def weighted_mean(variables: Iterable[InputVariable], correlations=None
     reduced = chi2 / dof if dof > 0 else None
     gradient = weights
     contributions, covariance_term = _make_contributions(
-        vars_, gradient, covariance, variance)
+        vars_, gradient, correlation, variance)
     if not normalized:
         covariance_term = 0.0
     notes = ["Weights use each measurement's 1σ standard uncertainty and the "
