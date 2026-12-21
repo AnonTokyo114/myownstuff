@@ -1,4 +1,4 @@
-"""Interactive box selection, X-range fitting and Plotter lifecycle tests."""
+"""X selection without view changes; explicit zoom, fitting and lifecycle."""
 from __future__ import annotations
 
 import sys
@@ -123,13 +123,16 @@ class PlotterSelectionGuiTests(unittest.TestCase):
         self.drag_pixels(page, p0, p1)
         return ax
 
-    def test_default_box_zoom_records_range_and_invalid_drags_do_nothing(self):
+    def test_default_x_selection_preserves_view_and_invalid_drags_do_nothing(self):
         x = np.linspace(0, 10, 101)
         page = self.make_page(pd.DataFrame({"x": x, "y": 2 * x + 1}))
         self.plot(page)
+        self.assertTrue(page.toolbar.selecting_x)
+        self.assertTrue(page.select_x_btn.isChecked())
         self.assertEqual(
             str(getattr(page.toolbar.mode, "name", page.toolbar.mode)).lower(),
-            "zoom")
+            "none")
+        initial_view = (page._data_axes[0].get_xlim(), page._data_axes[0].get_ylim())
         self.assertIn("No selection", page.selection_label.text())
         self.assertFalse(page.fit_selected_btn.isEnabled())
 
@@ -139,8 +142,7 @@ class PlotterSelectionGuiTests(unittest.TestCase):
         self.assertEqual(selection.axes_index, 0)
         self.assertAlmostEqual(selection.xmin, 2, places=1)
         self.assertAlmostEqual(selection.xmax, 5, places=1)
-        self.assertAlmostEqual(ax.get_xlim()[0], selection.xmin, places=1)
-        self.assertAlmostEqual(ax.get_xlim()[1], selection.xmax, places=1)
+        self.assertEqual((ax.get_xlim(), ax.get_ylim()), initial_view)
         self.assertTrue(page._selection_overlay)
         self.assertIn("Selected X range:", page.selection_label.text())
         _xf, _yf, count, distinct = fit_mod.select_x_range(
@@ -165,20 +167,28 @@ class PlotterSelectionGuiTests(unittest.TestCase):
         self.assertEqual(page._selection, before[0])
         self.assertEqual(tuple(ax.get_xlim()), before[1])
 
-        # Pan mode takes left drags; switching back to zoom restores box mode.
+        # Navigation is explicit and must not create/replace a fit selection.
         page.toolbar.pan()
         self.assertEqual(
             str(getattr(page.toolbar.mode, "name", page.toolbar.mode)).lower(),
             "pan")
+        self.assertFalse(page.select_x_btn.isChecked())
         page.toolbar.zoom()
         self.assertEqual(
             str(getattr(page.toolbar.mode, "name", page.toolbar.mode)).lower(),
             "zoom")
+        self.box(page, 6, 8)
+        self.assertEqual(page._selection, selection)
+        self.assertNotEqual(ax.get_xlim(), initial_view[0])
+        self.assertFalse(page.select_x_btn.isChecked())
         page.toolbar.home()
         self.app.processEvents()
+        self.assertEqual((ax.get_xlim(), ax.get_ylim()), initial_view)
+        page.select_x_btn.click()
+        self.assertTrue(page.toolbar.selecting_x)
         self.box(page, 6, 8)
         self.assertAlmostEqual(page._selection.xmin, 6, places=1)
-        self.assertAlmostEqual(page._selection.xmax, 8, places=1)
+        self.assertEqual((ax.get_xlim(), ax.get_ylim()), initial_view)
 
     def test_fit_full_and_selected_use_different_data_and_y_is_display_only(self):
         x = np.linspace(0, 10, 101)
@@ -194,8 +204,8 @@ class PlotterSelectionGuiTests(unittest.TestCase):
         self.assertEqual(full_result.points, 101)
         self.assertGreater(abs(full_result.coefficients[0] - 1.0), 0.2)
 
-        # Y range excludes almost all data in the selected X range; the fit
-        # must still use every finite point with 1 <= x <= 4.
+        # Dragging at a Y level away from the data still selects only by X;
+        # the view and the full set of Y values remain unchanged.
         self.box(page, 1, 4, y_frac=(.75, .95))
         selection = page._selection
         _xf, _yf, count, distinct = fit_mod.select_x_range(
@@ -233,8 +243,8 @@ class PlotterSelectionGuiTests(unittest.TestCase):
         self.assertEqual(page._active_fit["mode"], "selection")
         self.assertFalse(page._active_fit["stale"])
 
-        # The fit re-render preserves the zoomed view (1..4), so select inside
-        # that view to exercise selection-change invalidation.
+        # A second X selection invalidates the previous selected fit without
+        # modifying the viewport.
         ax = self.box(page, 2, 3)
         self.assertTrue(page._active_fit["stale"])
         self.assertIn("STALE", page.fit_status_label.text())
@@ -491,6 +501,70 @@ class PlotterSelectionGuiTests(unittest.TestCase):
         self.assertFalse(any(
             text.get_gid() == "plotter-fit-note"
             for ax in page.figure.axes for text in ax.texts))
+
+    def test_horizontal_selection_and_margin_overlay_do_not_autoscale(self):
+        x = np.linspace(0, 10, 101)
+        page = self.make_page(pd.DataFrame({"x": x, "y": x*x}))
+        self.plot(page)
+        ax = page._data_axes[0]
+        initial = (tuple(ax.get_xlim()), tuple(ax.get_ylim()))
+        y = sum(ax.get_ylim())/2
+        # Select into the autoscale margin, beyond the actual minimum X.
+        p0 = ax.transData.transform((-.3, y))
+        p1 = ax.transData.transform((3., y))
+        self.drag_pixels(page, p0, p1)
+        self.assertIsNotNone(page._selection)
+        self.assertLess(page._selection.xmin, 0)
+        self.assertEqual((tuple(ax.get_xlim()), tuple(ax.get_ylim())), initial)
+        self.assertIsNone(page.toolbar._selection_drag)
+        self.assertFalse(page.canvas.widgetlock.locked())
+
+    def test_explicit_zoom_keeps_selection_and_pending_selected_fit(self):
+        x = np.linspace(0, 10, 101)
+        page = self.make_page(pd.DataFrame({"x": x, "y": 2*x+1}))
+        self.plot(page)
+        page.fit_box.setCurrentIndex(page.fit_box.findData("linear"))
+        self.box(page, 1, 8)
+        selection = page._selection
+        jobs = []
+        with patch("ui.pages.plotter_page.run_async", lambda *args: jobs.append(args)):
+            page._start_fit("selection")
+        token = page._fit_job_token
+        self.assertTrue(page._fit_busy)
+        page.toolbar.zoom()
+        self.box(page, 3, 6)
+        view = (page._data_axes[0].get_xlim(), page._data_axes[0].get_ylim())
+        self.assertEqual(page._selection, selection)
+        self.assertEqual(page._fit_job_token, token)
+        self.assertTrue(page._fit_busy)
+        work, done, failed = jobs.pop()
+        done(work())
+        self.app.processEvents()
+        self.assertEqual(page._active_fit["outcome"], "ok")
+        self.assertEqual(page._active_fit["range"], (selection.xmin, selection.xmax))
+        self.assertEqual((page._data_axes[0].get_xlim(), page._data_axes[0].get_ylim()), view)
+        self.assertEqual(page._selection, selection)
+
+    def test_mode_switch_and_replot_cancel_an_unfinished_selection(self):
+        x = np.linspace(0, 10, 101)
+        page = self.make_page(pd.DataFrame({"x": x, "y": x}))
+        self.plot(page)
+        _ax, p0, p1 = self.box_pixels(page, 1, 5)
+        press = MouseEvent("button_press_event", page.canvas, *p0, button=1)
+        page.toolbar._zoom_pan_handler(press)
+        self.assertIsNotNone(page.toolbar._selection_drag)
+        page.toolbar.zoom()
+        self.assertIsNone(page.toolbar._selection_drag)
+        page.select_x_btn.click()
+        self.assertFalse(page.canvas.widgetlock.locked())
+        page.toolbar._zoom_pan_handler(press)
+        self.assertIsNotNone(page.toolbar._selection_drag)
+        self.plot(page)
+        self.assertIsNone(page.toolbar._selection_drag)
+        self.assertFalse(page.canvas.widgetlock.locked())
+        release = MouseEvent("button_release_event", page.canvas, *p1, button=1)
+        page.toolbar._zoom_pan_handler(release)
+        self.assertIsNone(page._selection)
 
     def test_legacy_plot_peak_fit_is_discarded_on_model_or_x_change(self):
         x = np.linspace(0, 10, 101)

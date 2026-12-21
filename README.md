@@ -191,7 +191,7 @@ serial\baudrate=115200
 `python -m unittest discover -s tests` 把 `test_*.py` 当顶层模块导入，
 不会执行 `tests/__init__.py`，所以那里打开捕获的调用不会生效。
 
-`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1154 个），覆盖：
+`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1157 个），覆盖：
 
 | 文件 | 覆盖 |
 |---|---|
@@ -202,7 +202,7 @@ serial\baudrate=115200
 | `test_heliotis_backend.py` / `test_heliotis_lockin.py` / `test_heliotis_check.py` | Heliotis C4 解码、会话生命周期、lock-in/offset、诊断脚本 |
 | `test_heliotis_page.py` / `test_heliotis_lockin_gui.py` / `test_heliotis_file_gui.py` / `test_heliotis_files.py` | 相机 GUI、模式切换、offset 采集/校正、JSON 设置、TIFF/NPZ 导出 |
 | `test_laser_power_trim.py` / `test_laser_power_trim_gui.py` | 目标功率反馈微调、校准反算、Stop/Pause/超时、CSV、GUI 与设备地址快照 |
-| `test_plotter_selection.py` | Plotter 鼠标框选聚焦、显式 X 区间拟合、Y 仅显示、多 axes、点位检查与后台结果失效 |
+| `test_plotter_selection.py` | Plotter 鼠标选择 X 区间、显式 X 区间拟合、Y 仅显示、多 axes、点位检查与后台结果失效 |
 
 只用标准库的 `unittest`，不需要额外装包。GUI 部分用 Qt 的 offscreen
 平台跑，没有图形环境也能过。
@@ -315,7 +315,7 @@ research-gui/
 | Formula Renderer | 已完成 |
 | Ray Tracer | 已完成 |
 | Matrix Calculator | 已完成（4 个标签页） |
-| Plotter | CSV/TSV 绘图、基本回归、鼠标框选聚焦、Fit selected X range、[Lorentzian / Gaussian 单峰拟合](docs/PLOTTER_PEAK_FITS.md)（参数误差、FWHM、残差） |
+| Plotter | CSV/TSV 绘图、基本回归、鼠标选择 X 区间、Fit selected X range、[Lorentzian / Gaussian 单峰拟合](docs/PLOTTER_PEAK_FITS.md)（参数误差、FWHM、残差） |
 | Device Interface | 分组节点，显示概览 |
 | └ Stage Controller | **已完成**（ASI LX-4000） |
 | └ Data Acquisition | **已完成**（NI PCI-6229 / BNC-2120） |
@@ -377,19 +377,18 @@ on-axis spot RMS 177.11 µm / PV 727.32 µm
 
 ### Plotter
 
-绘图完成后，Matplotlib 工具栏默认是 **Zoom（框选）** 模式：
+绘图完成后默认启用 **Select X**，选择数据与改变视图分开：
 
-1. **鼠标框选聚焦**：在某个数据 axes 上按住左键拖出矩形，松开后该 axes 放大到
-   框内 X/Y 范围，并记录原始数据 X 区间（图上用淡蓝色区间标出）。点击、过小
-   拖动、axes 外松开、跨 axes 拖动都不改变视图/选区；切到 **Pan** 后左键平移，
-   切回 **Zoom** 恢复框选。
-2. **Fit selected X range**：只拟合当前 **Fit series**，使用原始有效数据中
-   `xmin <= x <= xmax` 的点；矩形 Y 范围只影响显示，不截断拟合数据，也不自动
-   拟合其他曲线。没有选区时显示 `No selection` 并禁用按钮；当前 series 不在
-   选区 axes 时禁用并说明原因。pairs/separate 模式下选区只属于拖动所在 axes。
-3. **Clear selection**：清除选区并禁用选区拟合，**保留当前视图**；旧选区拟合
+1. **Select X**：在某个数据 axes 上按住左键水平拖动，松开后只记录并高亮原始
+   数据 X 区间，**X/Y 显示范围均不改变**。点击、过短的 X 拖动、axes 外松开、
+   跨 axes 拖动都不改变选区；可以水平拖动，不要求拖出有高度的矩形。
+2. **Zoom / Pan**：只有显式点击工具栏 Zoom 后拖框才缩放；Pan 用于平移。
+   两者只改变视图，不创建或替换拟合选区。点击选区面板的 **Select X** 返回选择模式。
+3. **Fit selected X range**：只拟合当前 **Fit series** 中 `xmin <= x <= xmax`
+   的原始有效点；Y 不参与筛选。没有选区或当前 series 不属于选区 axes 时禁用按钮。
+4. **Clear selection**：清除选区并禁用选区拟合，**保留当前视图**；旧选区拟合
    结果标记为 STALE。
-4. **Home**：恢复本次绘图初始视图，**保留选区** 和已提交的拟合结果。
+5. **Home**：恢复本次绘图初始视图，**保留选区** 和已提交的拟合结果。
 
 状态区显示 `Series:`、`Selected X range:`、`Valid points:`、`Distinct X:`。
 **Fit full data** 仍使用所有所选 series 的完整有效数据。框选/缩放/平移本身不会

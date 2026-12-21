@@ -147,7 +147,7 @@ The main navigation is **Home**, **Calculus**, **Formula Renderer**, **Optics**,
 | Formula Renderer | LaTeX preview and image export |
 | Optics | Ideal paraxial/thin-lens and spherical-surface ray tracing, in separate windows; Fourier Optics is a placeholder |
 | Matrix Calculator | Matrix operations, eigenvalues, a 1D finite-difference eigenproblem and parameter scans |
-| Plotter | CSV/TSV plotting, box-zoom selection, selected-X fitting and single-peak Lorentzian/Gaussian models |
+| Plotter | CSV/TSV plotting, X selection without zoom, selected-X fitting and single-peak Lorentzian/Gaussian models |
 | Experiment | Registered experiments: Wetlab Laser voltage sweep and target-power feedback trim |
 | Device Interface | Launches individual device applications in separate processes |
 
@@ -179,25 +179,23 @@ physical output state.
 
 ### Plotter selection and fitting
 
-After a plot is drawn, the Matplotlib toolbar is in **Zoom (box)** mode by default:
+After drawing a plot, **Select X** is the default interaction. Selection and
+navigation are independent:
 
-1. **Box zoom**: hold the left mouse button and drag a rectangle on a data axes;
-   releasing zooms that axes to the rectangle's X/Y range and records the raw-data
-   X interval, highlighted with a pale X band. A click, a tiny rectangle, an
-   outside-axes release or a cross-axes drag leaves the view and selection
-   unchanged. **Pan** turns left-drag into panning; switch back to **Zoom** to
-   resume box selection.
-2. **Fit selected X range**: fits only the current **Fit series** using raw valid
-   points with `xmin <= x <= xmax`. The rectangle's Y range is display-only and
-   never truncates fit data; other curves are not fitted automatically. With no
-   selection the status says `No selection` and the button is disabled. If the
-   current Fit series is not on the selected axes, the button is disabled with a
-   reason. In pairs/separate layouts a selection belongs only to the axes where
-   it was dragged.
-3. **Clear selection**: removes the selection and disables selected-range fitting
-   while keeping the current view. An old selected-range fit is marked stale.
-4. **Home**: restores this plot's initial view and keeps the selection and any
-   committed fit result.
+1. **Select X**: left-drag horizontally on a data axes to record and highlight a
+   raw-data X interval. **Neither X nor Y limits change.** A click, a too-short
+   X drag, release outside the axes or cross-axes drag leaves the selection
+   unchanged. A horizontal gesture is sufficient; rectangle height is irrelevant.
+2. **Zoom / Pan**: explicitly click the toolbar Zoom tool before dragging a
+   rectangle to zoom. Pan moves the view. Neither action creates or replaces a
+   fit selection. Click **Select X** in the selection panel to return to selection.
+3. **Fit selected X range**: fits only the current **Fit series**, using finite
+   raw points with `xmin <= x <= xmax`; Y is not a filter. The button is disabled
+   without a selection or when the series is on another axes.
+4. **Clear selection**: removes the selection while keeping the view. An old
+   selected-range fit is marked stale.
+5. **Home**: restores the plot's initial view and keeps the selection and committed
+   fit result.
 
 The selection panel shows `Series:`, `Selected X range:`, `Valid points:` and
 `Distinct X:`. **Fit full data** and **Fit selected X range** are separate from

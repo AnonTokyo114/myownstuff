@@ -87,90 +87,118 @@ class _Selection:
 
 
 class _PlotToolbar(NavigationToolbar):
-    """Reuse Matplotlib zoom/pan, capturing valid left-drag box selections."""
+    """Default X selection is independent of Matplotlib's zoom/pan modes."""
 
     def __init__(self, canvas, parent=None, *, on_selection=None,
-                 on_home=None, valid_axes=None):
+                 on_home=None, valid_axes=None, on_mode_changed=None):
         self._on_selection = on_selection
         self._on_home = on_home
         self._valid_axes = valid_axes
-        # Matplotlib 3.10's _ZoomInfo has no ``button`` attribute; record the
-        # actual press button here and use it on release.
-        self._selection_button = None
+        self._on_mode_changed = on_mode_changed
+        self._select_x_active = False
+        self._selection_drag = None
         super().__init__(canvas, parent)
 
-    def _cancel_zoom(self) -> None:
-        self._selection_button = None
-        cleanup = getattr(self, "_cleanup_post_zoom", None)
-        if callable(cleanup):
-            cleanup()
+    @property
+    def selecting_x(self):
+        return self._select_x_active
+
+    def _notify_mode(self):
+        if self._on_mode_changed is not None:
+            self._on_mode_changed(self._select_x_active)
+
+    def select_x(self):
+        """Leave navigation modes and explicitly select an X interval."""
+        self.cancel_selection_drag()
+        # Cancel an unfinished native zoom before leaving that tool.
+        if getattr(self, "_zoom_info", None) is not None:
+            cleanup = getattr(self, "_cleanup_post_zoom", None)
+            if callable(cleanup):
+                cleanup()
+            else:
+                self.canvas.mpl_disconnect(self._zoom_info.cid)
+                self.remove_rubberband()
+                self._zoom_info = None
+        mode = getattr(self.mode, "name", str(self.mode)).lower()
+        if mode == "pan":
+            super().pan()
+        elif mode == "zoom":
+            super().zoom()
+        self._select_x_active = True
+        self._notify_mode()
+
+    def pan(self, *args):
+        self.cancel_selection_drag()
+        self._select_x_active = False
+        super().pan(*args)
+        self._notify_mode()
+
+    def zoom(self, *args):
+        self.cancel_selection_drag()
+        self._select_x_active = False
+        super().zoom(*args)
+        self._notify_mode()
+
+    def _zoom_pan_handler(self, event):
+        if not self._select_x_active:
+            return super()._zoom_pan_handler(event)
+        if event.name == "button_press_event":
+            self._press_selection(event)
+        elif event.name == "button_release_event":
+            self._release_selection(event)
+
+    def _press_selection(self, event):
+        self.cancel_selection_drag()
+        button = getattr(event.button, "value", event.button)
+        ax = event.inaxes
+        if (button != MouseButton.LEFT.value or ax is None
+                or event.x is None or event.y is None
+                or not self.canvas.widgetlock.available(self)
+                or (self._valid_axes is not None and not self._valid_axes(ax))):
             return
-        info = getattr(self, "_zoom_info", None)
-        if info is None:
+        self.canvas.widgetlock(self)
+        cid = self.canvas.mpl_connect("motion_notify_event", self._drag_selection)
+        self._selection_drag = (ax, float(event.x), float(event.y), cid)
+
+    def _drag_selection(self, event):
+        if self._selection_drag is None or event.x is None:
             return
-        try:
-            self.canvas.mpl_disconnect(info.cid)
-        except Exception:                            # noqa: BLE001
-            pass
+        ax, x0, _y0, _cid = self._selection_drag
+        x1 = min(max(float(event.x), ax.bbox.x0), ax.bbox.x1)
+        # Draw an X band: Y is deliberately not a selection criterion.
+        self.draw_rubberband(event, x0, ax.bbox.y0, x1, ax.bbox.y1)
+
+    def cancel_selection_drag(self):
+        drag, self._selection_drag = self._selection_drag, None
+        if drag is None:
+            return
+        self.canvas.mpl_disconnect(drag[3])
+        if self.canvas.widgetlock.isowner(self):
+            self.canvas.widgetlock.release(self)
         self.remove_rubberband()
         self.canvas.draw_idle()
-        self._zoom_info = None
 
-    def press_zoom(self, event):
-        self._selection_button = getattr(event, "button", None)
-        return super().press_zoom(event)
-
-    def _valid_selection(self, event, info) -> bool:
-        if info is None or event.x is None or event.y is None:
-            return False
-        axes = getattr(info, "axes", ())
-        if len(axes) != 1:
-            return False
-        ax = axes[0]
-        if self._valid_axes is not None and not self._valid_axes(ax):
-            return False
-        start = info.start_xy
-        try:
-            if not ax.bbox.contains(*start):
-                return False
-            if not ax.bbox.contains(event.x, event.y):
-                return False
-        except Exception:                            # noqa: BLE001
-            return False
-        # A click or a too-small rectangle must not change any state.
-        if abs(event.x - start[0]) < 5 or abs(event.y - start[1]) < 5:
-            return False
-        return True
-
-    def release_zoom(self, event):
-        info = getattr(self, "_zoom_info", None)
-        if info is None:
-            self._selection_button = None
-            return super().release_zoom(event)
-        if not self._valid_selection(event, info):
-            # Matplotlib would otherwise zoom to a clipped/partial rectangle;
-            # cancel instead so outside/cross-axes drags leave state untouched.
-            self._cancel_zoom()
+    def _release_selection(self, event):
+        drag = self._selection_drag
+        self.cancel_selection_drag()
+        if drag is None or event.x is None or event.y is None:
             return
-        ax = info.axes[0]
-        inv = ax.transData.inverted()
-        try:
-            x0, y0 = inv.transform(info.start_xy)
-            x1, y1 = inv.transform((event.x, event.y))
-        except Exception:                            # noqa: BLE001
-            self._cancel_zoom()
+        ax, x0, y0, _cid = drag
+        button = getattr(event.button, "value", event.button)
+        if (button != MouseButton.LEFT.value
+                or event.inaxes is not ax
+                or not ax.bbox.contains(x0, y0)
+                or not ax.bbox.contains(event.x, event.y)
+                or abs(float(event.x)-x0) < 5
+                or (self._valid_axes is not None and not self._valid_axes(ax))):
             return
-        if (not math.isfinite(float(x0))
-                or not math.isfinite(float(x1))
-                or float(x0) == float(x1)):
-            self._cancel_zoom()
+        inverse = ax.transData.inverted()
+        xmin = float(inverse.transform((x0, y0))[0])
+        xmax = float(inverse.transform((event.x, event.y))[0])
+        if not (math.isfinite(xmin) and math.isfinite(xmax)) or xmin == xmax:
             return
-        super().release_zoom(event)
-        button = self._selection_button
-        self._selection_button = None
-        button = getattr(button, "value", button)
-        if button == MouseButton.LEFT.value and self._on_selection is not None:
-            self._on_selection(ax, min(x0, x1), max(x0, x1))
+        if self._on_selection is not None:
+            self._on_selection(ax, min(xmin, xmax), max(xmin, xmax))
 
     def home(self, *args):
         if self._on_home is not None:
@@ -326,6 +354,12 @@ class PlotterPage(QWidget):
             "Valid points: 0\nDistinct X: 0")
         self.selection_label.setWordWrap(True)
         top_row.addWidget(self.selection_label, 1)
+        self.select_x_btn = QPushButton("Select X")
+        self.select_x_btn.setCheckable(True)
+        self.select_x_btn.setToolTip(
+            "Left-drag to select an X interval without changing the view. "
+            "Use the toolbar Zoom or Pan tools explicitly to change the view.")
+        top_row.addWidget(self.select_x_btn, 0, Qt.AlignmentFlag.AlignTop)
         self.clear_selection_btn = QPushButton("Clear selection")
         self.clear_selection_btn.setObjectName("ghost")
         self.clear_selection_btn.setToolTip(
@@ -343,7 +377,8 @@ class PlotterPage(QWidget):
             self.canvas, right,
             on_selection=self._on_box_selected,
             on_home=self._home_view,
-            valid_axes=self._is_data_axes)
+            valid_axes=self._is_data_axes,
+            on_mode_changed=self._on_selection_mode_changed)
         right_layout.addWidget(self.toolbar)
 
         splitter.addWidget(right)
@@ -368,6 +403,7 @@ class PlotterPage(QWidget):
         self.fit_selected_btn.clicked.connect(
             lambda: self._start_fit("selection"))
         self.clear_selection_btn.clicked.connect(self._clear_selection)
+        self.select_x_btn.clicked.connect(self._activate_selection_mode)
         self.fit_series_box.currentIndexChanged.connect(
             self._on_fit_series_changed)
         self._update_selection_display()
@@ -630,7 +666,8 @@ class PlotterPage(QWidget):
         self.fit_hint = QLabel(
             "Fit full data uses the complete valid data of all plotted series. "
             "Fit selected X range uses only the current Fit series inside the "
-            "selected raw X interval; the dragged Y range is display-only. "
+            "selected raw X interval. Select X never changes the view; "
+            "Zoom/Pan are explicit navigation tools. "
             "A dashed fit line and the equation/R² note are shown on the plot.")
         self.fit_hint.setObjectName("pageSubtitle")
         self.fit_hint.setWordWrap(True)
@@ -652,8 +689,8 @@ class PlotterPage(QWidget):
             "this fit.")
         self.fit_selected_btn.setToolTip(
             "Fit only the current Fit series using raw data with "
-            "xmin <= x <= xmax from the box selection. The dragged Y range is "
-            "display-only and does not truncate peaks or baselines.")
+            "xmin <= x <= xmax from Select X. Selection does not zoom; "
+            "Y is not used to truncate peaks or baselines.")
         fit_buttons.addWidget(self.fit_full_btn)
         fit_buttons.addWidget(self.fit_selected_btn)
         fit_buttons.addStretch(1)
@@ -770,11 +807,11 @@ class PlotterPage(QWidget):
             self._restore_views(self._initial_views)
             self.canvas.draw_idle()
 
-    def _activate_box_mode(self) -> None:
-        mode = getattr(self.toolbar, "mode", None)
-        name = getattr(mode, "name", str(mode)).lower()
-        if name != "zoom":
-            self.toolbar.zoom()
+    def _activate_selection_mode(self, *_args) -> None:
+        self.toolbar.select_x()
+
+    def _on_selection_mode_changed(self, active) -> None:
+        self.select_x_btn.setChecked(active)
 
     @staticmethod
     def _fmt_num(value: float) -> str:
@@ -850,7 +887,7 @@ class PlotterPage(QWidget):
         elif model in ("", "none"):
             reason = "Choose a fit model."
         elif selection is None:
-            reason = "No selection: drag a box on the plot to select an X range."
+            reason = "No selection: choose Select X and left-drag on the plot."
         elif fit_index is None:
             reason = "No Fit series is selected."
         elif self._series_axes_index(fit_index) != selection.axes_index:
@@ -873,6 +910,7 @@ class PlotterPage(QWidget):
         self.fit_full_btn.setEnabled(full_enabled)
         self.fit_selected_btn.setEnabled(selected_enabled)
         self.clear_selection_btn.setEnabled(selection is not None)
+        self.select_x_btn.setEnabled(has_plot)
 
         self.fit_full_btn.setText(
             "Fitting…" if self._fit_busy_mode == "full" else "Fit full data")
@@ -885,8 +923,8 @@ class PlotterPage(QWidget):
             full_tip = "Choose a fit model."
         else:
             full_tip = ("Fit all currently plotted series using their complete "
-                        "valid data. Display zoom, box selection and the "
-                        "dragged Y range do not restrict this fit.")
+                        "valid data. Selection, display zoom and pan do not "
+                        "restrict this fit.")
         self.fit_full_btn.setToolTip(full_tip)
 
         if not has_plot:
@@ -894,7 +932,7 @@ class PlotterPage(QWidget):
         elif model in ("", "none"):
             selected_tip = "Choose a fit model."
         elif selection is None:
-            selected_tip = ("No selection. Drag a box on the plot to select "
+            selected_tip = ("No selection. Choose Select X and left-drag to select "
                             "an X range.")
         elif fit_index is None:
             selected_tip = "No Fit series is selected."
@@ -906,8 +944,8 @@ class PlotterPage(QWidget):
             selected_tip = (
                 f"Fit {series_label} only using raw data with "
                 f"{self._fmt_num(selection.xmin)} <= x <= "
-                f"{self._fmt_num(selection.xmax)}. The dragged Y range is "
-                f"display-only and does not truncate data.")
+                f"{self._fmt_num(selection.xmax)}. Selection does not zoom "
+                f"and Y is not a data filter.")
         self.fit_selected_btn.setToolTip(selected_tip)
 
         if self._fit_busy_mode:
@@ -1007,6 +1045,7 @@ class PlotterPage(QWidget):
         ax = self._data_axes[index]
         if ax not in self.figure.axes:
             return
+        views = self._capture_views()
         try:
             span = ax.axvspan(
                 self._selection.xmin, self._selection.xmax,
@@ -1020,6 +1059,7 @@ class PlotterPage(QWidget):
                 self._selection_overlay.append(line)
         except Exception:                            # noqa: BLE001
             pass
+        self._restore_views(views)
         self.canvas.draw_idle()
 
     def _on_box_selected(self, ax, xmin: float, xmax: float) -> None:
@@ -1087,8 +1127,8 @@ class PlotterPage(QWidget):
             if selection is None:
                 QMessageBox.warning(
                     self, "Cannot fit",
-                    "No selection. Drag a box on the plot to select an X "
-                    "range.")
+                    "No selection. Choose Select X and left-drag to select "
+                    "an X range.")
                 return
             if fit_index is None:
                 QMessageBox.warning(
@@ -1474,6 +1514,7 @@ class PlotterPage(QWidget):
 
     def _render_plot(self, series, spec, *, fit_results=None,
                      preserve_view=False, new_plot=True, fit_state=None):
+        self.toolbar.cancel_selection_drag()
         previous_views = self._capture_views() if preserve_view else []
         self._selection_overlay = []
         try:
@@ -1512,12 +1553,13 @@ class PlotterPage(QWidget):
             self._selection = None
         self.toolbar.update()
         if new_plot:
-            self._activate_box_mode()
+            self._activate_selection_mode()
         self._draw_selection_overlay()
         self.canvas.draw_idle()
         self._update_selection_display()
 
     def clear_plot(self) -> None:
+        self.toolbar.cancel_selection_drag()
         self._cancel_fit()
         self._selection = None
         self._selection_overlay = []
@@ -1542,6 +1584,7 @@ class PlotterPage(QWidget):
         self._invalidate_fit_job()
 
     def cleanup(self) -> None:
+        self.toolbar.cancel_selection_drag()
         self._plot_request += 1
         self._load_request = getattr(self, "_load_request", 0) + 1
         self._fit_job_token += 1
