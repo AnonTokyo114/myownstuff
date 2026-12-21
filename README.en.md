@@ -139,7 +139,8 @@ loaded into a window. Re-import it, or change the form and use **Save config as�
 ## Tools and instrument controls
 
 The main navigation is **Home**, **Calculus**, **Formula Renderer**, **Optics**,
-**Experiment**, **Matrix Calculator**, **Plotter**, and **Device Interface**.
+**Experiment**, **Matrix Calculator**, **Plotter**, **Other Calculators**, and
+**Device Interface**.
 
 | Tool | Current scope |
 | --- | --- |
@@ -148,6 +149,7 @@ The main navigation is **Home**, **Calculus**, **Formula Renderer**, **Optics**,
 | Optics | Ideal paraxial/thin-lens and spherical-surface ray tracing, in separate windows; Fourier Optics is a placeholder |
 | Matrix Calculator | Matrix operations, eigenvalues, a 1D finite-difference eigenproblem and parameter scans |
 | Plotter | CSV/TSV plotting, X selection without zoom, selected-X fitting and single-peak Lorentzian/Gaussian models |
+| Other Calculators | Standalone Error Propagation (formula uncertainty, correlations, weighted mean) and Lorentzian Fit tools |
 | Experiment | Registered experiments: Wetlab Laser voltage sweep and target-power feedback trim |
 | Device Interface | Launches individual device applications in separate processes |
 
@@ -207,6 +209,22 @@ model, X range and actual N, and the fit curve is drawn only inside that range.
 Changing selection, Fit series, model, data or file marks or discards old
 selected-range results; background tasks freeze their data/model/selection and
 stale tasks cannot overwrite newer state. Saved images include the annotations.
+
+### Other Calculators
+
+**Other Calculators** launches standalone calculator processes:
+
+- **Error Propagation**: enter a formula, measured values and standard
+  uncertainties (1σ); get the result ± total uncertainty, relative uncertainty
+  and each input's contribution. Inputs are independent by default; pairwise
+  correlations can be added under **Advanced settings** to include covariance
+  terms. A **Weighted mean** mode uses \(1/u_i^2\) weights (or generalized
+  least squares with correlations) and reports \(\chi^2\). Built-in examples
+  include Gaussian beam power density, resistance, density, Lorentzian/Gaussian
+  peak area, Q factor, lifetime, transmission/magnification and a weighted
+  mean. See the [Error Propagation guide](docs/ERROR_PROPAGATION.en.md).
+- **Lorentzian Fit Calculator**: standalone single-peak Lorentzian fitting
+  workbench.
 
 ### Connections and output states
 
@@ -537,6 +555,7 @@ Choose focused regressions for the code being changed:
 | Device occupancy and connection lifecycle | `python -m unittest tests.test_device_lease tests.test_connect_lifecycle -v` |
 | Optical models | `python -m unittest tests.test_optics_analytic tests.test_optics_thin -v` |
 | Peak fitting and Plotter selection | `python -m unittest tests.test_peak_fitting tests.test_plotter_selection -v` |
+| Error Propagation calculator | `python -m unittest tests.test_error_propagation tests.test_calculators -v` |
 
 Offline tests exercise logic, fake protocol replies, concurrency and GUI state.
 They do not establish physical voltage, optical power, mechanical motion or

@@ -191,7 +191,7 @@ serial\baudrate=115200
 `python -m unittest discover -s tests` 把 `test_*.py` 当顶层模块导入，
 不会执行 `tests/__init__.py`，所以那里打开捕获的调用不会生效。
 
-`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1160 个），覆盖：
+`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1181 个），覆盖：
 
 | 文件 | 覆盖 |
 |---|---|
@@ -203,6 +203,7 @@ serial\baudrate=115200
 | `test_heliotis_page.py` / `test_heliotis_lockin_gui.py` / `test_heliotis_file_gui.py` / `test_heliotis_files.py` | 相机 GUI、模式切换、offset 采集/校正、JSON 设置、TIFF/NPZ 导出 |
 | `test_laser_power_trim.py` / `test_laser_power_trim_gui.py` | 目标功率反馈微调、校准反算、Stop/Pause/超时、CSV、GUI 与设备地址快照 |
 | `test_plotter_selection.py` | Plotter 鼠标选择 X 区间、显式 X 区间拟合、Y 仅显示、多 axes、点位检查与后台结果失效 |
+| `test_error_propagation.py` | 误差传播公式解析、偏导与贡献、相关性协方差、加权平均、示例和输入校验 |
 
 只用标准库的 `unittest`，不需要额外装包。GUI 部分用 Qt 的 offscreen
 平台跑，没有图形环境也能过。
@@ -316,6 +317,7 @@ research-gui/
 | Ray Tracer | 已完成 |
 | Matrix Calculator | 已完成（4 个标签页） |
 | Plotter | CSV/TSV 绘图、基本回归、鼠标选择 X 区间、Fit selected X range、[Lorentzian / Gaussian 单峰拟合](docs/PLOTTER_PEAK_FITS.md)（参数误差、FWHM、残差） |
+| Other Calculators | 独立进程计算器：**Error Propagation**（误差传播、相关性、加权平均）与 Lorentzian Fit Calculator |
 | Device Interface | 分组节点，显示概览 |
 | └ Stage Controller | **已完成**（ASI LX-4000） |
 | └ Data Acquisition | **已完成**（NI PCI-6229 / BNC-2120） |
@@ -397,6 +399,19 @@ on-axis spot RMS 177.11 µm / PV 727.32 µm
 拟合注记包含 series、模型、X 区间和实际 N，曲线只画在选区内；换选区、series、
 模型、数据或文件会使旧结果失效，后台任务冻结当次数据/模型/选区，旧结果不会覆盖
 新状态。保存图片会一并保存这些注记。详见 [Plotter 拟合说明](docs/PLOTTER_PEAK_FITS.md)。
+
+### Other Calculators
+
+主窗口的 **Other Calculators** 入口以独立进程启动分析工具：
+
+- **Error Propagation**：输入公式、各变量的测量值和标准不确定度（1σ），
+  输出结果 ± 总不确定度、相对不确定度和各变量贡献。默认输入相互独立；
+  在 **Advanced settings** 中可按对输入相关系数并计算协方差项；同时支持
+  **Weighted mean**（独立时为 \(1/u_i^2\) 权重，相关时用广义最小二乘）。
+  内置 Gaussian 光束功率密度、电阻、密度、Lorentzian/Gaussian 峰面积、
+  Q 值、寿命、透过率/倍率、加权平均等示例。详见
+  [Error Propagation 指南](docs/ERROR_PROPAGATION.md)。
+- **Lorentzian Fit Calculator**：单峰 Lorentzian 拟合工作台。
 
   ### Device Interface：分类入口，而不是内嵌面板
 

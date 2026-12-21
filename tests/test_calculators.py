@@ -184,7 +184,17 @@ class RegistryTests(unittest.TestCase):
         entry = CALCULATORS["lorentzian_fit"]
         self.assertEqual(entry.module, "calculators.lorentzian_fit_app")
         self.assertTrue(entry.implemented)
-        self.assertEqual([e.key for e in all_calculators()], ["lorentzian_fit"])
+        self.assertEqual([e.key for e in all_calculators()],
+                         ["error_propagation", "lorentzian_fit"])
+
+    def test_registry_has_the_error_propagation_calculator(self):
+        from calculators import CALCULATORS, all_calculators
+        self.assertIn("error_propagation", CALCULATORS)
+        entry = CALCULATORS["error_propagation"]
+        self.assertEqual(entry.title, "Error Propagation")
+        self.assertEqual(entry.module, "calculators.error_propagation_app")
+        self.assertTrue(entry.implemented)
+        self.assertEqual(all_calculators()[0].key, "error_propagation")
 
     def test_module_declares_main(self):
         self.assertTrue(callable(L.main))
@@ -207,12 +217,15 @@ class HubPageTests(unittest.TestCase):
 
     def test_hub_lists_the_registered_calculators(self):
         from ui.pages.calculators_hub_page import CalculatorsHubPage
-        from calculators import CALCULATORS
+        from calculators import CALCULATORS, all_calculators
         page = CalculatorsHubPage()
         try:
             self.assertEqual(len(page._cards), len(CALCULATORS))
-            self.assertEqual(page._cards[0]._entry.key, "lorentzian_fit")
+            self.assertEqual(page._cards[0]._entry.key, "error_propagation")
             self.assertTrue(page._cards[0].button.isEnabled())
+            self.assertEqual(
+                [card._entry.key for card in page._cards],
+                [entry.key for entry in all_calculators()])
         finally:
             page.deleteLater()
 

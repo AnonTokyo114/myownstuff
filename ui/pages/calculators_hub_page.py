@@ -1,8 +1,8 @@
 """Other Calculators：独立计算工具的集成入口。
 
 这里只做**引导**：列出已注册的计算器，点击后以独立进程启动。计算器本身
-不嵌进 Qt —— Lorentzian 拟合工作台是 Tkinter 写的，在 Qt 应用里跑第二个
-事件循环不是一个受支持的用法。
+不嵌进 Qt —— Lorentzian 拟合工作台与 Error Propagation 都是 Tkinter 写的，
+在 Qt 应用里跑第二个事件循环不是一个受支持的用法。
 
 和 ``Device Interface`` 的做法一致（``QProcess.startDetached``），所以
 关掉主窗口不会带走正在用的计算器，计算器也不会因为主窗口忙碌而卡住。
@@ -115,8 +115,8 @@ class CalculatorsHubPage(QWidget):
             return
         if card is not None:
             card.status.setText(
-                f"Started {entry.title} (pid {pid}). Use that window to load "
-                f"a CSV; it is independent of this one.")
+                f"Started {entry.title} (pid {pid}). Use that window; it is "
+                f"independent of this one.")
 
     # ------------------------------------------------------------------
     def cleanup(self) -> None:

@@ -24,6 +24,18 @@ class CalculatorApp:
 
 
 CALCULATORS: dict[str, CalculatorApp] = {
+    "error_propagation": CalculatorApp(
+        key="error_propagation",
+        title="Error Propagation",
+        icon="±",
+        summary=(
+            "Propagate 1σ uncertainty through a formula or weighted mean, see "
+            "each input's contribution, add correlations under Advanced "
+            "settings, and start from built-in examples such as power density, "
+            "resistance, density, peak area, Q factor and lifetime."
+        ),
+        module="calculators.error_propagation_app",
+    ),
     "lorentzian_fit": CalculatorApp(
         key="lorentzian_fit",
         title="Lorentzian Fit Calculator",
