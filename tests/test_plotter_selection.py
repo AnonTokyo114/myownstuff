@@ -492,6 +492,57 @@ class PlotterSelectionGuiTests(unittest.TestCase):
             text.get_gid() == "plotter-fit-note"
             for ax in page.figure.axes for text in ax.texts))
 
+    def test_legacy_plot_peak_fit_is_discarded_on_model_or_x_change(self):
+        x = np.linspace(0, 10, 101)
+        y = np.exp(-0.5 * ((x - 5.0) / 1.2) ** 2) + 0.01
+        for change in ("model", "x"):
+            with self.subTest(change=change):
+                page = self.make_page(pd.DataFrame({
+                    "x": x, "x2": x + 100.0, "y": y}))
+                page.y_list.clearSelection()
+                for index in range(page.y_list.count()):
+                    item = page.y_list.item(index)
+                    item.setSelected(item.text() == "y")
+                self.app.processEvents()
+                page.fit_box.setCurrentIndex(
+                    page.fit_box.findData("gaussian"))
+                entered, release = threading.Event(), threading.Event()
+                original = fit_mod.fit
+
+                def held(*args, **kwargs):
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("fit gate timed out")
+                    return original(*args, **kwargs)
+
+                try:
+                    with patch("core.fitting.fit", held):
+                        page.plot_data()
+                        self.assertTrue(self.wait(entered.is_set))
+                        before = page._plot_request
+                        if change == "model":
+                            page.fit_box.setCurrentIndex(
+                                page.fit_box.findData("quadratic"))
+                        else:
+                            page.x_combo.setCurrentText("x2")
+                        self.app.processEvents()
+                        self.assertGreater(page._plot_request, before)
+                        self.assertFalse(page._plot_fit_busy)
+                        self.assertTrue(page.plot_btn.isEnabled())
+                        self.assertEqual(page.plot_btn.text(), "Plot")
+                        release.set()
+                        from tests import wait_idle
+                        self.assertTrue(wait_idle())
+                finally:
+                    release.set()
+                self.assertIsNone(page._active_fit)
+                self.assertFalse(any(
+                    text.get_gid() == "plotter-fit-note"
+                    for ax in page.figure.axes for text in ax.texts))
+                self.assertFalse(any(
+                    line.get_gid() == "plotter-fit-line"
+                    for ax in page.figure.axes for line in ax.lines))
+
 
 if __name__ == "__main__":
     unittest.main()

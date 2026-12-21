@@ -191,7 +191,7 @@ serial\baudrate=115200
 `python -m unittest discover -s tests` 把 `test_*.py` 当顶层模块导入，
 不会执行 `tests/__init__.py`，所以那里打开捕获的调用不会生效。
 
-`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1153 个），覆盖：
+`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1154 个），覆盖：
 
 | 文件 | 覆盖 |
 |---|---|

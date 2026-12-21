@@ -94,9 +94,13 @@ class _PlotToolbar(NavigationToolbar):
         self._on_selection = on_selection
         self._on_home = on_home
         self._valid_axes = valid_axes
+        # Matplotlib 3.10's _ZoomInfo has no ``button`` attribute; record the
+        # actual press button here and use it on release.
+        self._selection_button = None
         super().__init__(canvas, parent)
 
     def _cancel_zoom(self) -> None:
+        self._selection_button = None
         cleanup = getattr(self, "_cleanup_post_zoom", None)
         if callable(cleanup):
             cleanup()
@@ -111,6 +115,10 @@ class _PlotToolbar(NavigationToolbar):
         self.remove_rubberband()
         self.canvas.draw_idle()
         self._zoom_info = None
+
+    def press_zoom(self, event):
+        self._selection_button = getattr(event, "button", None)
+        return super().press_zoom(event)
 
     def _valid_selection(self, event, info) -> bool:
         if info is None or event.x is None or event.y is None:
@@ -137,6 +145,7 @@ class _PlotToolbar(NavigationToolbar):
     def release_zoom(self, event):
         info = getattr(self, "_zoom_info", None)
         if info is None:
+            self._selection_button = None
             return super().release_zoom(event)
         if not self._valid_selection(event, info):
             # Matplotlib would otherwise zoom to a clipped/partial rectangle;
@@ -157,7 +166,9 @@ class _PlotToolbar(NavigationToolbar):
             self._cancel_zoom()
             return
         super().release_zoom(event)
-        button = getattr(info.button, "value", info.button)
+        button = self._selection_button
+        self._selection_button = None
+        button = getattr(button, "value", button)
         if button == MouseButton.LEFT.value and self._on_selection is not None:
             self._on_selection(ax, min(x0, x1), max(x0, x1))
 
@@ -713,6 +724,25 @@ class PlotterPage(QWidget):
                 raise ValueError("Initial width must be positive.")
         return kind, initial or None
 
+    def _fit_signature(self):
+        """Identity of the data/model/plot inputs a background fit froze."""
+        kind = self.fit_box.currentData() or "none"
+        initial = ()
+        if kind in fit_mod.PEAK_KINDS:
+            initial = tuple((name, edit.text().strip())
+                            for name, edit in self.fit_initial_edits.items())
+        pairs = tuple(row.values() for row in self._pair_rows)
+        y_cols = (tuple(item.text() for item in self.y_list.selectedItems())
+                  if self.mode_one_x.isChecked() else ())
+        df_state = None
+        if self.df is not None:
+            df_state = (id(self.df), tuple(self.columns),
+                        tuple(self.df.shape))
+        return (df_state, kind, initial, self.fit_residuals_cb.isChecked(),
+                self.mode_one_x.isChecked(), self.x_combo.currentText(),
+                y_cols, pairs, self.layout_separate.isChecked(),
+                self.sharex_cb.isChecked())
+
     # ------------------------------------------------------------------ 选区
     def _is_data_axes(self, ax) -> bool:
         return ax in self._data_axes
@@ -939,7 +969,9 @@ class PlotterPage(QWidget):
         self._update_selection_display()
 
     def _on_fit_config_changed(self, *_args) -> None:
-        self._invalidate_fit_job()
+        # Cancel both explicit fits and the legacy Plot peak-fit job: model,
+        # initial values and residuals are inputs to both paths.
+        self._cancel_fit()
         self._mark_selection_fit_stale("fit model or initial settings changed")
         self._update_selection_display()
 
@@ -949,7 +981,8 @@ class PlotterPage(QWidget):
         self._update_selection_display()
 
     def _on_series_definition_changed(self, *_args) -> None:
-        self._invalidate_fit_job()
+        # Data/X/Y/mode/layout changes invalidate the Plot background fit too.
+        self._cancel_fit()
         if self._selection is not None:
             self._selection = None
             self._mark_selection_fit_stale("plotted series/data changed")
@@ -1108,6 +1141,7 @@ class PlotterPage(QWidget):
             spec.fit_x_range = None
             selection_snapshot = None
         series_snapshot = self._copy_series_snapshot(self._plot_series)
+        signature = self._fit_signature()
 
         # Cancel any plot-background fit or previous explicit fit before the
         # new token is issued.  Results from older tokens are ignored.
@@ -1139,6 +1173,12 @@ class PlotterPage(QWidget):
 
         def done(results):
             if token != self._fit_job_token or not isValid(self):
+                return
+            if signature != self._fit_signature():
+                self._fit_job = None
+                self._fit_busy = False
+                self._fit_busy_mode = None
+                self._update_selection_display()
                 return
             self._fit_job = None
             self._fit_busy = False
@@ -1363,6 +1403,7 @@ class PlotterPage(QWidget):
         if spec.fit in fit_mod.PEAK_KINDS:
             # 只把数组和参数送到后台；所有 Matplotlib / Qt 更新仍在主线程。
             series = [(x.copy(), y.copy(), *rest) for x, y, *rest in series]
+            signature = self._fit_signature()
             self.plot_btn.setEnabled(False)
             self.plot_btn.setText("Fitting…")
             self._plot_fit_busy = True
@@ -1380,6 +1421,12 @@ class PlotterPage(QWidget):
             def done(results):
                 if request != self._plot_request or not isValid(self):
                     return
+                if signature != self._fit_signature():
+                    self._plot_fit_busy = False
+                    self.plot_btn.setEnabled(True)
+                    self.plot_btn.setText("Plot")
+                    self._update_selection_display()
+                    return
                 self._plot_fit_busy = False
                 self.plot_btn.setEnabled(True)
                 self.plot_btn.setText("Plot")
@@ -1389,6 +1436,12 @@ class PlotterPage(QWidget):
 
             def failed(message):
                 if request != self._plot_request or not isValid(self):
+                    return
+                if signature != self._fit_signature():
+                    self._plot_fit_busy = False
+                    self.plot_btn.setEnabled(True)
+                    self.plot_btn.setText("Plot")
+                    self._update_selection_display()
                     return
                 self._plot_fit_busy = False
                 self.plot_btn.setEnabled(True)
