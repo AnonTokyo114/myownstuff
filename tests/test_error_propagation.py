@@ -44,7 +44,11 @@ class FormulaParsingTests(unittest.TestCase):
             ep.propagate("", [ep.InputVariable("x", 1.0, 0.1)])
 
     def test_formula_language_rejects_python_constructs_without_side_effects(self):
-        formula = '(log10.__globals__["print"]) ("SIDE_EFFECT_MARKER")'
+        # This exact formula printed SIDE_EFFECT_MARKER through the old
+        # parse_expr implementation and still returned 1.0 ± 0.1.
+        formula = (
+            'x + 0*log10(1 + (log10.__globals__["__builtins__"]["print"]'
+            '("SIDE_EFFECT_MARKER") or 0))')
         names = ep.formula_variable_names(formula)
         variables = [ep.InputVariable(name, 1.0, 0.1) for name in names]
         stdout = io.StringIO()
@@ -57,6 +61,13 @@ class FormulaParsingTests(unittest.TestCase):
             with self.subTest(formula=bad):
                 with self.assertRaises(ep.ErrorPropagationError):
                     ep.parse_formula(bad, ["x", "y"])
+
+    def test_power_exponent_limit_is_enforced(self):
+        ep.parse_formula("2**1000")
+        for formula in ("2**1001", "2^1001", "2**(-1001)"):
+            with self.subTest(formula=formula):
+                with self.assertRaises(ep.ErrorPropagationError):
+                    ep.parse_formula(formula)
 
     def test_abs_supports_real_points_and_rejects_the_kink(self):
         for formula in ("abs(x)", "Abs(x)"):
@@ -181,6 +192,24 @@ class PropagationTests(unittest.TestCase):
         result = ep.propagate("a+b", variables, {("a", "b"): 1.0})
         self.assertAlmostEqual(result.value, 2.0)
         self.assertAlmostEqual(result.uncertainty, 1.0)
+
+    def test_rank_deficient_valid_correlation_exact_cancellation(self):
+        correlations = {
+            ("x", "y"): 0.4, ("x", "z"): 0.4, ("y", "z"): -0.68,
+        }
+        variables = [ep.InputVariable(name, 1.0, 1.0)
+                     for name in ("x", "y", "z")]
+        result = ep.propagate("-.8*x+y+z", variables, correlations)
+        self.assertAlmostEqual(result.value, 1.2, places=12)
+        self.assertEqual(result.uncertainty, 0.0)
+
+        # The same cancellation with equivalent input/unit scaling.
+        scaled = [ep.InputVariable("x", 1e6, 1e6),
+                  ep.InputVariable("y", 1.0, 1.0),
+                  ep.InputVariable("z", 1.0, 1.0)]
+        result = ep.propagate("-.8e-6*x+y+z", scaled, correlations)
+        self.assertAlmostEqual(result.value, 1.2, places=12)
+        self.assertEqual(result.uncertainty, 0.0)
 
     def test_correlation_validation(self):
         variables = [ep.InputVariable("a", 1.0, 1.0),

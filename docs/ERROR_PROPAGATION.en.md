@@ -17,6 +17,7 @@ The calculator converts the standard uncertainty (1σ) of measured inputs into t
 5. Click **Calculate** to see the result ± total uncertainty, contributions and notes.
 
 Formulas accept `+ - * / **` (and `^`), `sqrt`, `exp`, `log`/`ln`, `log10`, `log2`, `sin`/`cos`/`tan`, hyperbolic functions, `abs` (away from its non-differentiable zero point), and constants `pi`, `E`, `tau`. Non-smooth functions such as `floor`/`ceil` are rejected. Every variable in a formula needs a matching row (names are case-sensitive).
+Exponents are limited to an absolute value of 1000 to keep accidental inputs from hanging symbolic evaluation.
 
 ## Formulas
 

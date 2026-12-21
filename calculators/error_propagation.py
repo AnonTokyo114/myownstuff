@@ -208,11 +208,13 @@ def _build_expression(node: ast.AST, symbols: Mapping[str, sp.Symbol]
         if isinstance(op, ast.Pow):
             if right.is_number:
                 try:
-                    if abs(float(right)) > 1000:
-                        raise ErrorPropagationError(
-                            "Exponent is too large (limit 1000).")
+                    exponent_value = float(right)
                 except (TypeError, ValueError, OverflowError):
-                    pass
+                    exponent_value = None
+                if (exponent_value is not None
+                        and abs(exponent_value) > 1000):
+                    raise ErrorPropagationError(
+                        "Exponent is too large (limit 1000).")
             return left ** right
         if isinstance(op, ast.Mod):
             return left % right
@@ -545,7 +547,9 @@ def propagate(formula: str, variables: Iterable[InputVariable],
     total_variance = float(q @ correlated_q)
     # Rounding tolerance is based on the propagated terms themselves, not on
     # the raw covariance matrix's (possibly very large/small) unit scale.
-    term_scale = float(np.sum(np.abs(q * correlated_q)))
+    # Scale by the pre-cancellation terms; R@q can itself cancel to nearly
+    # zero even when q@(R@q) is a legitimate PSD quadratic form.
+    term_scale = float(np.abs(q) @ np.abs(correlation) @ np.abs(q))
     if total_variance < -1e-12 * max(term_scale, 0.0):
         raise ErrorPropagationError(
             "The propagated variance is negative; check the correlation "
