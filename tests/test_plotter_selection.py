@@ -117,6 +117,13 @@ class PlotterSelectionGuiTests(unittest.TestCase):
         page.toolbar._zoom_pan_handler(release)
         self.app.processEvents()
 
+    def motion(self, page, p, buttons=None):
+        event = MouseEvent(
+            "motion_notify_event", page.canvas, float(p[0]), float(p[1]),
+            buttons=buttons)
+        page.canvas.callbacks.process("motion_notify_event", event)
+        self.app.processEvents()
+
     def box(self, page, x0, x1, ax_index=0, y_frac=(.2, .8)):
         ax, p0, p1 = self.box_pixels(
             page, x0, x1, ax_index=ax_index, y_frac=y_frac)
@@ -564,6 +571,116 @@ class PlotterSelectionGuiTests(unittest.TestCase):
         self.assertFalse(page.canvas.widgetlock.locked())
         release = MouseEvent("button_release_event", page.canvas, *p1, button=1)
         page.toolbar._zoom_pan_handler(release)
+        self.assertIsNone(page._selection)
+
+    def test_pan_switch_to_select_x_finishes_native_pan_drag(self):
+        x = np.linspace(0, 10, 101)
+        page = self.make_page(pd.DataFrame({"x": x, "y": 2 * x}))
+        self.plot(page)
+        ax = page._data_axes[0]
+        p0 = ax.transData.transform((4.0, 10.0))
+        p1 = ax.transData.transform((6.0, 14.0))
+        initial_xlim = ax.get_xlim()
+        page.toolbar.pan()
+        page.toolbar._zoom_pan_handler(MouseEvent(
+            "button_press_event", page.canvas, *p0, button=1))
+        self.assertIsNotNone(page.toolbar._pan_info)
+        self.motion(page, p1, buttons={1})
+        self.assertNotEqual(ax.get_xlim(), initial_xlim)
+
+        page.select_x_btn.click()
+        self.app.processEvents()
+        self.assertTrue(page.toolbar.selecting_x)
+        self.assertIsNone(page.toolbar._pan_info)
+        self.assertFalse(page.canvas.widgetlock.locked())
+        stable = (ax.get_xlim(), ax.get_ylim())
+
+        page.toolbar._zoom_pan_handler(MouseEvent(
+            "button_release_event", page.canvas, *p1, button=1))
+        for buttons in ({1}, set()):
+            self.motion(page, ax.transData.transform((8.0, 16.0)),
+                        buttons=buttons)
+        self.assertEqual((ax.get_xlim(), ax.get_ylim()), stable)
+
+        # Selection and explicit navigation still work after the cleanup.
+        self.box(page, 2, 4)
+        self.assertIsNotNone(page._selection)
+        self.assertEqual((ax.get_xlim(), ax.get_ylim()), stable)
+        selection = page._selection
+        page.toolbar.home()
+        initial_view = (ax.get_xlim(), ax.get_ylim())
+        page.toolbar.zoom()
+        self.assertFalse(page.toolbar.selecting_x)
+        self.box(page, 5, 7)
+        self.assertEqual(page._selection, selection)
+        self.assertNotEqual((ax.get_xlim(), ax.get_ylim()), initial_view)
+
+    def test_pan_drag_is_cancelled_by_replot(self):
+        x = np.linspace(0, 10, 101)
+        page = self.make_page(pd.DataFrame({"x": x, "y": 2 * x}))
+        self.plot(page)
+        ax = page._data_axes[0]
+        p0 = ax.transData.transform((4.0, 10.0))
+        p1 = ax.transData.transform((6.0, 14.0))
+        page.toolbar.pan()
+        page.toolbar._zoom_pan_handler(MouseEvent(
+            "button_press_event", page.canvas, *p0, button=1))
+        self.assertIsNotNone(page.toolbar._pan_info)
+
+        page.plot_data()
+        self.app.processEvents()
+        page.canvas.draw()
+        new_ax = page._data_axes[0]
+        self.assertTrue(page.toolbar.selecting_x)
+        self.assertIsNone(page.toolbar._pan_info)
+        self.assertFalse(page.canvas.widgetlock.locked())
+        stable = (new_ax.get_xlim(), new_ax.get_ylim())
+
+        page.toolbar._zoom_pan_handler(MouseEvent(
+            "button_release_event", page.canvas, *p1, button=1))
+        for buttons in ({1}, set()):
+            self.motion(page, new_ax.transData.transform((8.0, 16.0)),
+                        buttons=buttons)
+        self.assertEqual((new_ax.get_xlim(), new_ax.get_ylim()), stable)
+
+        # Native panning is usable again after the cancelled drag.
+        page.toolbar.pan()
+        q0 = new_ax.transData.transform((5.0, 10.0))
+        q1 = new_ax.transData.transform((7.0, 13.0))
+        page.toolbar._zoom_pan_handler(MouseEvent(
+            "button_press_event", page.canvas, *q0, button=1))
+        self.assertIsNotNone(page.toolbar._pan_info)
+        page.toolbar._zoom_pan_handler(MouseEvent(
+            "button_release_event", page.canvas, *q1, button=1))
+        self.assertIsNone(page.toolbar._pan_info)
+
+    def test_native_zoom_drag_is_cancelled_by_replot(self):
+        x = np.linspace(0, 10, 101)
+        page = self.make_page(pd.DataFrame({"x": x, "y": x}))
+        self.plot(page)
+        ax = page._data_axes[0]
+        p0 = ax.transData.transform((2.0, 4.0))
+        p1 = ax.transData.transform((6.0, 9.0))
+        page.toolbar.zoom()
+        page.toolbar._zoom_pan_handler(MouseEvent(
+            "button_press_event", page.canvas, *p0, button=1))
+        self.assertIsNotNone(page.toolbar._zoom_info)
+
+        page.plot_data()
+        self.app.processEvents()
+        page.canvas.draw()
+        new_ax = page._data_axes[0]
+        self.assertTrue(page.toolbar.selecting_x)
+        self.assertIsNone(page.toolbar._zoom_info)
+        self.assertFalse(page.canvas.widgetlock.locked())
+        stable = (new_ax.get_xlim(), new_ax.get_ylim())
+
+        page.toolbar._zoom_pan_handler(MouseEvent(
+            "button_release_event", page.canvas, *p1, button=1))
+        for buttons in ({1}, set()):
+            self.motion(page, new_ax.transData.transform((8.0, 8.0)),
+                        buttons=buttons)
+        self.assertEqual((new_ax.get_xlim(), new_ax.get_ylim()), stable)
         self.assertIsNone(page._selection)
 
     def test_legacy_plot_peak_fit_is_discarded_on_model_or_x_change(self):

@@ -109,16 +109,7 @@ class _PlotToolbar(NavigationToolbar):
 
     def select_x(self):
         """Leave navigation modes and explicitly select an X interval."""
-        self.cancel_selection_drag()
-        # Cancel an unfinished native zoom before leaving that tool.
-        if getattr(self, "_zoom_info", None) is not None:
-            cleanup = getattr(self, "_cleanup_post_zoom", None)
-            if callable(cleanup):
-                cleanup()
-            else:
-                self.canvas.mpl_disconnect(self._zoom_info.cid)
-                self.remove_rubberband()
-                self._zoom_info = None
+        self.cancel_pending_interactions()
         mode = getattr(self.mode, "name", str(self.mode)).lower()
         if mode == "pan":
             super().pan()
@@ -128,13 +119,13 @@ class _PlotToolbar(NavigationToolbar):
         self._notify_mode()
 
     def pan(self, *args):
-        self.cancel_selection_drag()
+        self.cancel_pending_interactions()
         self._select_x_active = False
         super().pan(*args)
         self._notify_mode()
 
     def zoom(self, *args):
-        self.cancel_selection_drag()
+        self.cancel_pending_interactions()
         self._select_x_active = False
         super().zoom(*args)
         self._notify_mode()
@@ -177,6 +168,70 @@ class _PlotToolbar(NavigationToolbar):
             self.canvas.widgetlock.release(self)
         self.remove_rubberband()
         self.canvas.draw_idle()
+
+    def _finish_pan_fallback(self, info) -> None:
+        """Disconnect and reset a native pan drag if release_pan is absent."""
+        try:
+            self.canvas.mpl_disconnect(info.cid)
+        except Exception:                            # noqa: BLE001
+            pass
+        mouse_move = getattr(self, "mouse_move", None)
+        if callable(mouse_move):
+            try:
+                self._id_drag = self.canvas.mpl_connect(
+                    "motion_notify_event", mouse_move)
+            except Exception:                        # noqa: BLE001
+                pass
+        for ax in getattr(info, "axes", ()):
+            try:
+                ax.end_pan()
+            except Exception:                        # noqa: BLE001
+                pass
+        self._pan_info = None
+        self.canvas.draw_idle()
+        push_current = getattr(self, "push_current", None)
+        if callable(push_current):
+            try:
+                push_current()
+            except Exception:                        # noqa: BLE001
+                pass
+
+    def cancel_native_navigation(self) -> None:
+        """Finish in-progress native Pan/Zoom drags, keeping the active tool."""
+        pan_info = getattr(self, "_pan_info", None)
+        if pan_info is not None:
+            # release_pan() does not use the event argument. Calling it also
+            # disconnects drag_pan, restores mouse_move, calls ax.end_pan(),
+            # clears _pan_info and pushes the final view.
+            release_pan = getattr(self, "release_pan", None)
+            if callable(release_pan):
+                try:
+                    release_pan(None)
+                except Exception:                    # noqa: BLE001
+                    pass
+            if getattr(self, "_pan_info", None) is not None:
+                self._finish_pan_fallback(pan_info)
+
+        zoom_info = getattr(self, "_zoom_info", None)
+        if zoom_info is not None:
+            cleanup = getattr(self, "_cleanup_post_zoom", None)
+            if callable(cleanup):
+                try:
+                    cleanup()
+                except Exception:                    # noqa: BLE001
+                    pass
+            if getattr(self, "_zoom_info", None) is not None:
+                try:
+                    self.canvas.mpl_disconnect(zoom_info.cid)
+                except Exception:                    # noqa: BLE001
+                    pass
+                self.remove_rubberband()
+                self._zoom_info = None
+                self.canvas.draw_idle()
+
+    def cancel_pending_interactions(self) -> None:
+        self.cancel_selection_drag()
+        self.cancel_native_navigation()
 
     def _release_selection(self, event):
         drag = self._selection_drag
@@ -803,6 +858,7 @@ class PlotterPage(QWidget):
 
     def _home_view(self) -> None:
         """Restore this plot's initial view; selection/fit state is untouched."""
+        self.toolbar.cancel_pending_interactions()
         if self._initial_views and len(self._initial_views) == len(self._data_axes):
             self._restore_views(self._initial_views)
             self.canvas.draw_idle()
@@ -1514,7 +1570,7 @@ class PlotterPage(QWidget):
 
     def _render_plot(self, series, spec, *, fit_results=None,
                      preserve_view=False, new_plot=True, fit_state=None):
-        self.toolbar.cancel_selection_drag()
+        self.toolbar.cancel_pending_interactions()
         previous_views = self._capture_views() if preserve_view else []
         self._selection_overlay = []
         try:
@@ -1559,7 +1615,7 @@ class PlotterPage(QWidget):
         self._update_selection_display()
 
     def clear_plot(self) -> None:
-        self.toolbar.cancel_selection_drag()
+        self.toolbar.cancel_pending_interactions()
         self._cancel_fit()
         self._selection = None
         self._selection_overlay = []
@@ -1584,7 +1640,7 @@ class PlotterPage(QWidget):
         self._invalidate_fit_job()
 
     def cleanup(self) -> None:
-        self.toolbar.cancel_selection_drag()
+        self.toolbar.cancel_pending_interactions()
         self._plot_request += 1
         self._load_request = getattr(self, "_load_request", 0) + 1
         self._fit_job_token += 1
