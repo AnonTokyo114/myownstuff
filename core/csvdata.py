@@ -222,6 +222,10 @@ class PlotSpec:
     fit: str = "none"
     fit_initial: dict[str, float] | None = None
     fit_residuals: bool = False
+    #: Selected-range fit: target series index / closed raw-X interval.
+    #: ``None`` keeps the original all-series/full-data fit behavior.
+    fit_series_index: int | None = None
+    fit_x_range: tuple[float, float] | None = None
 
 
 #: 一条曲线：(x 数据, y 数据, 图例文字, x 列名, y 列名)
@@ -295,7 +299,7 @@ def draw_series(ax, x, y, label: str, plot_type: str,
 
 def _draw_fit(ax, x, y, kind: str, label: str,
               collected: list[str], *, initial=None, residual_ax=None,
-              prepared=None) -> None:
+              prepared=None, fit_range=None, fit_meta=None) -> None:
     """画一条拟合曲线并把 "label: 方程, R²" 记进 collected。
 
     数据点画在图上之后调用；拟合失败不影响其它系列，只记一条说明。
@@ -308,29 +312,63 @@ def _draw_fit(ax, x, y, kind: str, label: str,
             raise prepared
         result = prepared if prepared is not None else fit_mod.fit(x, y, kind, initial=initial)
     except fit_mod.FitError as exc:
-        collected.append(f"{label}: {exc}")
+        collected.append(f"{fit_meta}\n{exc}" if fit_meta
+                         else f"{label}: {exc}")
         return
     import numpy as np
     xs = np.asarray(x, dtype=float)
-    grid = np.linspace(float(xs.min()), float(xs.max()), 200)
-    if kind in fit_mod.PEAK_KINDS:
-        center = result.coefficients[2]
-        # 窄峰可能完全落在均匀预览网格的两个点之间。
-        near = np.linspace(max(float(xs.min()), center-4*result.fwhm),
-                           min(float(xs.max()), center+4*result.fwhm), 301)
-        grid = np.unique(np.r_[grid, near, center])
-    ax.plot(grid, result.predict(grid), linewidth=1.4,
-            linestyle="--", color="#b3261e", alpha=0.85,
-            label=f"{label} ({kind} fit)")
-    if residual_ax is not None:
-        residual_ax.plot(xs, np.asarray(y)-result.predict(xs),
-                         linestyle="None", marker=".", markersize=3, label=label)
+    if xs.size:
+        if fit_range is not None:
+            lo, hi = float(fit_range[0]), float(fit_range[1])
+        else:
+            lo, hi = float(xs.min()), float(xs.max())
+        grid = np.linspace(lo, hi, 200)
+        if kind in fit_mod.PEAK_KINDS:
+            center = result.coefficients[2]
+            # 窄峰可能完全落在均匀预览网格的两个点之间。
+            near = np.linspace(max(lo, center-4*result.fwhm),
+                               min(hi, center+4*result.fwhm), 301)
+            grid = np.unique(np.r_[grid, near, center])
+        line, = ax.plot(grid, result.predict(grid), linewidth=1.4,
+                        linestyle="--", color="#b3261e", alpha=0.85,
+                        label=f"{label} ({kind} fit)")
+        line.set_gid("plotter-fit-line")
+    if residual_ax is not None and xs.size:
+        residual_line, = residual_ax.plot(
+            xs, np.asarray(y)-result.predict(xs),
+            linestyle="None", marker=".", markersize=3, label=label)
+        residual_line.set_gid("plotter-fit-residual")
     # 单系列时不重复系列名，避免文本框比图还宽
-    collected.append(f"{label}: {result.summary()}" if len(label) < 40
-                     else result.summary())
+    if fit_meta:
+        collected.append(f"{fit_meta}\n{result.summary()}")
+    else:
+        collected.append(f"{label}: {result.summary()}" if len(label) < 40
+                         else result.summary())
 
 
-def render(fig, series: list[Series], spec: PlotSpec, *, fit_results=None) -> None:
+def _selection_fit_inputs(x, y, label: str, kind: str, fit_range):
+    """Filter raw series data for a selected-X fit and build its annotation."""
+    from core import fitting as fit_mod
+    if fit_range is None:
+        return x, y, None, None
+    try:
+        lo, hi = float(fit_range[0]), float(fit_range[1])
+    except (TypeError, ValueError, IndexError) as exc:
+        meta = f"Series: {label} | Model: {kind} | X range: invalid | N=0"
+        return None, None, meta, fit_mod.FitError(str(exc))
+    try:
+        x_fit, y_fit, count, distinct = fit_mod.select_x_range(
+            x, y, lo, hi)
+    except fit_mod.FitError as exc:
+        meta = (f"Series: {label} | Model: {kind} | X range: "
+                f"[{lo:.9g}, {hi:.9g}] | N=0 | distinct X=0")
+        return None, None, meta, exc
+    meta = (f"Series: {label} | Model: {kind} | X range: "
+            f"[{lo:.9g}, {hi:.9g}] | N={count} | distinct X={distinct}")
+    return x_fit, y_fit, meta, None
+
+
+def render(fig, series: list[Series], spec: PlotSpec, *, fit_results=None):
     """把 series 画到 fig 上（会先 clear）。
 
     单个系列出错时整体回滚并抛出 —— 半张图比报错更难排查。
@@ -369,15 +407,33 @@ def render(fig, series: list[Series], spec: PlotSpec, *, fit_results=None) -> No
     fit_notes: dict[int, list[str]] = {i: [] for i in range(len(axes))}
 
     try:
+        target_fit = spec.fit_series_index
+        fit_range = spec.fit_x_range
+
+        def fit_target(index: int) -> bool:
+            return (spec.fit not in ("", "none")
+                    and (target_fit is None or target_fit == index))
+
         if separate:
             for index, (ax, (x, y, label, xcol, ycol)) in enumerate(
                     zip(axes, series)):
                 draw_series(ax, x, y, label, spec.plot_type,
                             marker, linestyle, spec.markersize)
-                _draw_fit(ax, x, y, spec.fit, label, fit_notes[index],
-                          initial=spec.fit_initial,
-                          residual_ax=residual_axes[index] if show_residuals else None,
-                          prepared=fit_results[index] if fit_results is not None else None)
+                if fit_target(index):
+                    x_fit, y_fit, meta, filter_error = _selection_fit_inputs(
+                        x, y, label, spec.fit, fit_range)
+                    if filter_error is not None:
+                        fit_notes[index].append(f"{meta}\n{filter_error}")
+                    else:
+                        _draw_fit(
+                            ax, x_fit, y_fit, spec.fit, label,
+                            fit_notes[index],
+                            initial=spec.fit_initial,
+                            residual_ax=(residual_axes[index]
+                                         if show_residuals else None),
+                            prepared=(fit_results[index]
+                                      if fit_results is not None else None),
+                            fit_range=fit_range, fit_meta=meta)
                 ax.set_title(label, fontsize=10)
                 ax.set_xlabel(spec.xlabel or xcol)
                 ax.set_ylabel(spec.ylabel or ycol)
@@ -386,10 +442,20 @@ def render(fig, series: list[Series], spec: PlotSpec, *, fit_results=None) -> No
             for index, (x, y, label, _xcol, _ycol) in enumerate(series):
                 draw_series(ax, x, y, label, spec.plot_type,
                             marker, linestyle, spec.markersize)
-                _draw_fit(ax, x, y, spec.fit, label, fit_notes[0],
-                          initial=spec.fit_initial,
-                          residual_ax=residual_axes[0] if show_residuals else None,
-                          prepared=fit_results[index] if fit_results is not None else None)
+                if fit_target(index):
+                    x_fit, y_fit, meta, filter_error = _selection_fit_inputs(
+                        x, y, label, spec.fit, fit_range)
+                    if filter_error is not None:
+                        fit_notes[0].append(f"{meta}\n{filter_error}")
+                    else:
+                        _draw_fit(
+                            ax, x_fit, y_fit, spec.fit, label, fit_notes[0],
+                            initial=spec.fit_initial,
+                            residual_ax=(residual_axes[0]
+                                         if show_residuals else None),
+                            prepared=(fit_results[index]
+                                      if fit_results is not None else None),
+                            fit_range=fit_range, fit_meta=meta)
             default_ylabel = series[0][4] if len(series) == 1 else ""
             ax.set_xlabel(spec.xlabel or series[0][3])
             ax.set_ylabel(spec.ylabel or default_ylabel)
@@ -400,17 +466,20 @@ def render(fig, series: list[Series], spec: PlotSpec, *, fit_results=None) -> No
             if spec.grid:
                 ax.grid(True, alpha=0.3)
             notes = fit_notes.get(axes.index(ax), [])
-            if notes and (spec.legend or spec.fit in ("lorentzian", "gaussian")):
+            if notes and (spec.legend
+                          or spec.fit in ("lorentzian", "gaussian")
+                          or spec.fit_series_index is not None):
                 # 拟合结果放在**对应**子图的左下：方程 + R²，跟着图
                 # 一起保存。左对齐而不是右对齐 —— 右对齐时文本框的
                 # 左边缘会随内容变长向左长，窄画布上容易被裁掉开头。
-                ax.text(
+                note_artist = ax.text(
                     0.01, 0.02, "\n".join(notes),
                     transform=ax.transAxes, ha="left", va="bottom",
                     fontsize=8, family="monospace",
                     bbox=dict(boxstyle="round,pad=0.3",
                               facecolor="white", alpha=0.75,
                               edgecolor="#c8ccd4"))
+                note_artist.set_gid("plotter-fit-note")
             if spec.logx:
                 ax.set_xscale("log")
             if spec.logy:
@@ -457,3 +526,5 @@ def render(fig, series: list[Series], spec: PlotSpec, *, fit_results=None) -> No
             fig.tight_layout()
     except Exception:
         pass
+
+    return axes

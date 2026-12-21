@@ -191,7 +191,7 @@ serial\baudrate=115200
 `python -m unittest discover -s tests` 把 `test_*.py` 当顶层模块导入，
 不会执行 `tests/__init__.py`，所以那里打开捕获的调用不会生效。
 
-`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1140 个），覆盖：
+`tests/` 里是历次代码审查确认过的缺陷的回归用例（当前 1153 个），覆盖：
 
 | 文件 | 覆盖 |
 |---|---|
@@ -202,6 +202,7 @@ serial\baudrate=115200
 | `test_heliotis_backend.py` / `test_heliotis_lockin.py` / `test_heliotis_check.py` | Heliotis C4 解码、会话生命周期、lock-in/offset、诊断脚本 |
 | `test_heliotis_page.py` / `test_heliotis_lockin_gui.py` / `test_heliotis_file_gui.py` / `test_heliotis_files.py` | 相机 GUI、模式切换、offset 采集/校正、JSON 设置、TIFF/NPZ 导出 |
 | `test_laser_power_trim.py` / `test_laser_power_trim_gui.py` | 目标功率反馈微调、校准反算、Stop/Pause/超时、CSV、GUI 与设备地址快照 |
+| `test_plotter_selection.py` | Plotter 鼠标框选聚焦、显式 X 区间拟合、Y 仅显示、多 axes、点位检查与后台结果失效 |
 
 只用标准库的 `unittest`，不需要额外装包。GUI 部分用 Qt 的 offscreen
 平台跑，没有图形环境也能过。
@@ -314,7 +315,7 @@ research-gui/
 | Formula Renderer | 已完成 |
 | Ray Tracer | 已完成 |
 | Matrix Calculator | 已完成（4 个标签页） |
-| Plotter | CSV/TSV 绘图、基本回归、[Lorentzian / Gaussian 单峰拟合](docs/PLOTTER_PEAK_FITS.md)（参数误差、FWHM、残差） |
+| Plotter | CSV/TSV 绘图、基本回归、鼠标框选聚焦、Fit selected X range、[Lorentzian / Gaussian 单峰拟合](docs/PLOTTER_PEAK_FITS.md)（参数误差、FWHM、残差） |
 | Device Interface | 分组节点，显示概览 |
 | └ Stage Controller | **已完成**（ASI LX-4000） |
 | └ Data Acquisition | **已完成**（NI PCI-6229 / BNC-2120） |
@@ -367,14 +368,38 @@ on-axis spot RMS 177.11 µm / PV 727.32 µm
 - 任意单元格粘贴 Excel 块（`1 2; 3 4` 或制表符分隔）会自动扩展并填充
 
 验证（对解析解）：
-```
-谐振子 V=x²     λ = 0.99997, 2.99987, 4.99967, 6.99937    (解析 1,3,5,7)
-方势井 V=0      λ = 9.8696, 39.47833, 88.82598            (解析 (nπ)²)
-符号特征值      λ₁ = -1, λ₂ = 3
-参数扫描        λ = u∓1
-```
+  ```
+  谐振子 V=x²     λ = 0.99997, 2.99987, 4.99967, 6.99937    (解析 1,3,5,7)
+  方势井 V=0      λ = 9.8696, 39.47833, 88.82598            (解析 (nπ)²)
+  符号特征值      λ₁ = -1, λ₂ = 3
+  参数扫描        λ = u∓1
+  ```
 
-### Device Interface：分类入口，而不是内嵌面板
+### Plotter
+
+绘图完成后，Matplotlib 工具栏默认是 **Zoom（框选）** 模式：
+
+1. **鼠标框选聚焦**：在某个数据 axes 上按住左键拖出矩形，松开后该 axes 放大到
+   框内 X/Y 范围，并记录原始数据 X 区间（图上用淡蓝色区间标出）。点击、过小
+   拖动、axes 外松开、跨 axes 拖动都不改变视图/选区；切到 **Pan** 后左键平移，
+   切回 **Zoom** 恢复框选。
+2. **Fit selected X range**：只拟合当前 **Fit series**，使用原始有效数据中
+   `xmin <= x <= xmax` 的点；矩形 Y 范围只影响显示，不截断拟合数据，也不自动
+   拟合其他曲线。没有选区时显示 `No selection` 并禁用按钮；当前 series 不在
+   选区 axes 时禁用并说明原因。pairs/separate 模式下选区只属于拖动所在 axes。
+3. **Clear selection**：清除选区并禁用选区拟合，**保留当前视图**；旧选区拟合
+   结果标记为 STALE。
+4. **Home**：恢复本次绘图初始视图，**保留选区** 和已提交的拟合结果。
+
+状态区显示 `Series:`、`Selected X range:`、`Valid points:`、`Distinct X:`。
+**Fit full data** 仍使用所有所选 series 的完整有效数据。框选/缩放/平移本身不会
+自动拟合；点数不足时明确报错，不扩大选区、不回退完整数据（linear/exponential
+至少 2 个不同 X，quadratic 至少 3 个，Lorentzian/Gaussian 至少 5 个）。选区
+拟合注记包含 series、模型、X 区间和实际 N，曲线只画在选区内；换选区、series、
+模型、数据或文件会使旧结果失效，后台任务冻结当次数据/模型/选区，旧结果不会覆盖
+新状态。保存图片会一并保存这些注记。详见 [Plotter 拟合说明](docs/PLOTTER_PEAK_FITS.md)。
+
+  ### Device Interface：分类入口，而不是内嵌面板
 
 主 GUI **不内嵌**任何设备界面，只负责分类与启动。每个设备都是一个独立 GUI：
 

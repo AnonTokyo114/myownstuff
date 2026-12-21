@@ -46,6 +46,52 @@ class FitError(RuntimeError):
     """无法拟合（数据形状不对、点数不足、模型不适用）。"""
 
 
+def required_distinct_x(kind: str) -> int:
+    """Minimum number of distinct X values needed by *kind*."""
+    if kind in ("", "none"):
+        return 0
+    if kind in ("linear", "exponential"):
+        return 2
+    if kind == "quadratic":
+        return 3
+    if kind in PEAK_KINDS:
+        return 5
+    raise FitError(
+        f"Unknown fit model {kind!r}; use one of {FIT_KINDS}.")
+
+
+def select_x_range(x, y, xmin: float, xmax: float):
+    """Return finite raw data inside the closed X interval.
+
+    The selection is always expressed in original data coordinates. Invalid
+    (non-finite or non-numeric) X/Y values are excluded before counting; the
+    Y range of a dragged rectangle is deliberately not applied here.
+    """
+    try:
+        xs = np.asarray(x, dtype=float)
+        ys = np.asarray(y, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise FitError(f"Data is not numeric: {exc}") from exc
+    if xs.ndim != 1 or ys.ndim != 1:
+        raise FitError("Fit needs one-dimensional x and y arrays.")
+    if xs.size != ys.size:
+        raise FitError(
+            f"x has {xs.size} points but y has {ys.size}.")
+    try:
+        lo = float(xmin)
+        hi = float(xmax)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise FitError("Selected X range must be finite numbers.") from exc
+    if not math.isfinite(lo) or not math.isfinite(hi) or lo > hi:
+        raise FitError("Selected X range must be finite and ordered.")
+    mask = (np.isfinite(xs) & np.isfinite(ys)
+            & (xs >= lo) & (xs <= hi))
+    selected_x = xs[mask]
+    selected_y = ys[mask]
+    return (selected_x, selected_y, int(selected_x.size),
+            int(np.unique(selected_x).size))
+
+
 @dataclass(frozen=True)
 class FitResult:
     """一次拟合的结果。"""

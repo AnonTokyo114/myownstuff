@@ -147,7 +147,7 @@ The main navigation is **Home**, **Calculus**, **Formula Renderer**, **Optics**,
 | Formula Renderer | LaTeX preview and image export |
 | Optics | Ideal paraxial/thin-lens and spherical-surface ray tracing, in separate windows; Fourier Optics is a placeholder |
 | Matrix Calculator | Matrix operations, eigenvalues, a 1D finite-difference eigenproblem and parameter scans |
-| Plotter | CSV/TSV plotting and fitting, including single-peak Lorentzian and Gaussian models |
+| Plotter | CSV/TSV plotting, box-zoom selection, selected-X fitting and single-peak Lorentzian/Gaussian models |
 | Experiment | Registered experiments: Wetlab Laser voltage sweep and target-power feedback trim |
 | Device Interface | Launches individual device applications in separate processes |
 
@@ -176,6 +176,39 @@ Closing the main launcher does not necessarily close its separate device
 processes. Close the device window itself to invoke its cleanup. The launcher's
 process indicator reports whether a program is running, not the instrument's
 physical output state.
+
+### Plotter selection and fitting
+
+After a plot is drawn, the Matplotlib toolbar is in **Zoom (box)** mode by default:
+
+1. **Box zoom**: hold the left mouse button and drag a rectangle on a data axes;
+   releasing zooms that axes to the rectangle's X/Y range and records the raw-data
+   X interval, highlighted with a pale X band. A click, a tiny rectangle, an
+   outside-axes release or a cross-axes drag leaves the view and selection
+   unchanged. **Pan** turns left-drag into panning; switch back to **Zoom** to
+   resume box selection.
+2. **Fit selected X range**: fits only the current **Fit series** using raw valid
+   points with `xmin <= x <= xmax`. The rectangle's Y range is display-only and
+   never truncates fit data; other curves are not fitted automatically. With no
+   selection the status says `No selection` and the button is disabled. If the
+   current Fit series is not on the selected axes, the button is disabled with a
+   reason. In pairs/separate layouts a selection belongs only to the axes where
+   it was dragged.
+3. **Clear selection**: removes the selection and disables selected-range fitting
+   while keeping the current view. An old selected-range fit is marked stale.
+4. **Home**: restores this plot's initial view and keeps the selection and any
+   committed fit result.
+
+The selection panel shows `Series:`, `Selected X range:`, `Valid points:` and
+`Distinct X:`. **Fit full data** and **Fit selected X range** are separate from
+zoom/pan and never run automatically on selection. Invalid X/Y values are
+excluded before counting; insufficient distinct X values report an error instead
+of expanding the range or falling back to full data (linear/exponential need 2,
+quadratic 3, Lorentzian/Gaussian 5). Selected-range fit notes record the series,
+model, X range and actual N, and the fit curve is drawn only inside that range.
+Changing selection, Fit series, model, data or file marks or discards old
+selected-range results; background tasks freeze their data/model/selection and
+stale tasks cannot overwrite newer state. Saved images include the annotations.
 
 ### Connections and output states
 
@@ -505,7 +538,7 @@ Choose focused regressions for the code being changed:
 | Experiment configuration, acquisition and export | `python -m unittest tests.test_experiments -v` |
 | Device occupancy and connection lifecycle | `python -m unittest tests.test_device_lease tests.test_connect_lifecycle -v` |
 | Optical models | `python -m unittest tests.test_optics_analytic tests.test_optics_thin -v` |
-| Peak fitting | `python -m unittest tests.test_peak_fitting -v` |
+| Peak fitting and Plotter selection | `python -m unittest tests.test_peak_fitting tests.test_plotter_selection -v` |
 
 Offline tests exercise logic, fake protocol replies, concurrency and GUI state.
 They do not establish physical voltage, optical power, mechanical motion or

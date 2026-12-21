@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import copy
+from dataclasses import dataclass
 import os
 import math
 
@@ -16,12 +18,13 @@ import matplotlib
 
 matplotlib.use("QtAgg")
 
+from matplotlib.backend_bases import MouseButton
 from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg as FigureCanvas,
     NavigationToolbar2QT as NavigationToolbar,
 )
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -74,10 +77,103 @@ def _label(text: str) -> QLabel:
     return lab
 
 
+@dataclass(frozen=True)
+class _Selection:
+    """One X-range selection owned by the axes where it was dragged."""
+
+    axes_index: int
+    xmin: float
+    xmax: float
+
+
+class _PlotToolbar(NavigationToolbar):
+    """Reuse Matplotlib zoom/pan, capturing valid left-drag box selections."""
+
+    def __init__(self, canvas, parent=None, *, on_selection=None,
+                 on_home=None, valid_axes=None):
+        self._on_selection = on_selection
+        self._on_home = on_home
+        self._valid_axes = valid_axes
+        super().__init__(canvas, parent)
+
+    def _cancel_zoom(self) -> None:
+        cleanup = getattr(self, "_cleanup_post_zoom", None)
+        if callable(cleanup):
+            cleanup()
+            return
+        info = getattr(self, "_zoom_info", None)
+        if info is None:
+            return
+        try:
+            self.canvas.mpl_disconnect(info.cid)
+        except Exception:                            # noqa: BLE001
+            pass
+        self.remove_rubberband()
+        self.canvas.draw_idle()
+        self._zoom_info = None
+
+    def _valid_selection(self, event, info) -> bool:
+        if info is None or event.x is None or event.y is None:
+            return False
+        axes = getattr(info, "axes", ())
+        if len(axes) != 1:
+            return False
+        ax = axes[0]
+        if self._valid_axes is not None and not self._valid_axes(ax):
+            return False
+        start = info.start_xy
+        try:
+            if not ax.bbox.contains(*start):
+                return False
+            if not ax.bbox.contains(event.x, event.y):
+                return False
+        except Exception:                            # noqa: BLE001
+            return False
+        # A click or a too-small rectangle must not change any state.
+        if abs(event.x - start[0]) < 5 or abs(event.y - start[1]) < 5:
+            return False
+        return True
+
+    def release_zoom(self, event):
+        info = getattr(self, "_zoom_info", None)
+        if info is None:
+            return super().release_zoom(event)
+        if not self._valid_selection(event, info):
+            # Matplotlib would otherwise zoom to a clipped/partial rectangle;
+            # cancel instead so outside/cross-axes drags leave state untouched.
+            self._cancel_zoom()
+            return
+        ax = info.axes[0]
+        inv = ax.transData.inverted()
+        try:
+            x0, y0 = inv.transform(info.start_xy)
+            x1, y1 = inv.transform((event.x, event.y))
+        except Exception:                            # noqa: BLE001
+            self._cancel_zoom()
+            return
+        if (not math.isfinite(float(x0))
+                or not math.isfinite(float(x1))
+                or float(x0) == float(x1)):
+            self._cancel_zoom()
+            return
+        super().release_zoom(event)
+        button = getattr(info.button, "value", info.button)
+        if button == MouseButton.LEFT.value and self._on_selection is not None:
+            self._on_selection(ax, min(x0, x1), max(x0, x1))
+
+    def home(self, *args):
+        if self._on_home is not None:
+            self._on_home()
+            return
+        super().home(*args)
+
+
 # ======================================================================
 # 一行 X/Y 对
 # ======================================================================
 class PairRow(QFrame):
+    changed = Signal()
+
     def __init__(self, columns: list[str], x_default: str, y_default: str,
                  on_remove) -> None:
         super().__init__()
@@ -90,6 +186,8 @@ class PairRow(QFrame):
         self.x_box.addItems(columns)
         if x_default in columns:
             self.x_box.setCurrentText(x_default)
+        self.x_box.currentIndexChanged.connect(
+            lambda *_a: self.changed.emit())
         self.x_box.setFixedWidth(130)
         layout.addWidget(self.x_box)
 
@@ -101,6 +199,8 @@ class PairRow(QFrame):
         self.y_box.addItems(columns)
         if y_default in columns:
             self.y_box.setCurrentText(y_default)
+        self.y_box.currentIndexChanged.connect(
+            lambda *_a: self.changed.emit())
         self.y_box.setFixedWidth(130)
         layout.addWidget(self.y_box)
 
@@ -141,6 +241,18 @@ class PlotterPage(QWidget):
         self.columns: list[str] = []
         self._pair_rows: list[PairRow] = []
         self._plot_request = 0
+        self._plot_series: list = []
+        self._plot_spec: cd.PlotSpec | None = None
+        self._data_axes: list = []
+        self._selection: _Selection | None = None
+        self._selection_overlay: list = []
+        self._initial_views: list = []
+        self._active_fit: dict | None = None
+        self._fit_job: dict | None = None
+        self._fit_job_token = 0
+        self._fit_busy = False
+        self._fit_busy_mode: str | None = None
+        self._plot_fit_busy = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 16, 18, 16)
@@ -192,7 +304,35 @@ class PlotterPage(QWidget):
         self.canvas = FigureCanvas(self.figure)
         right_layout.addWidget(self.canvas, 1)
 
-        self.toolbar = NavigationToolbar(self.canvas, right)
+        selection_box = QFrame()
+        selection_box.setObjectName("formBox")
+        selection_layout = QVBoxLayout(selection_box)
+        selection_layout.setContentsMargins(10, 6, 10, 6)
+        selection_layout.setSpacing(4)
+        top_row = QHBoxLayout()
+        self.selection_label = QLabel(
+            "Series: —\nSelected X range: No selection\n"
+            "Valid points: 0\nDistinct X: 0")
+        self.selection_label.setWordWrap(True)
+        top_row.addWidget(self.selection_label, 1)
+        self.clear_selection_btn = QPushButton("Clear selection")
+        self.clear_selection_btn.setObjectName("ghost")
+        self.clear_selection_btn.setToolTip(
+            "Clear the selected X range and disable Fit selected X range; "
+            "the current plot view is kept.")
+        top_row.addWidget(self.clear_selection_btn, 0, Qt.AlignmentFlag.AlignTop)
+        selection_layout.addLayout(top_row)
+        self.selection_reason_label = QLabel("")
+        self.selection_reason_label.setObjectName("pageSubtitle")
+        self.selection_reason_label.setWordWrap(True)
+        selection_layout.addWidget(self.selection_reason_label)
+        right_layout.addWidget(selection_box)
+
+        self.toolbar = _PlotToolbar(
+            self.canvas, right,
+            on_selection=self._on_box_selected,
+            on_home=self._home_view,
+            valid_axes=self._is_data_axes)
         right_layout.addWidget(self.toolbar)
 
         splitter.addWidget(right)
@@ -209,6 +349,17 @@ class PlotterPage(QWidget):
         self.add_pair_btn.clicked.connect(lambda: self.add_pair_row())
         self.sharex_cb.setEnabled(False)
         self.layout_single.toggled.connect(self._on_layout_change)
+        self.x_combo.currentIndexChanged.connect(
+            self._on_series_definition_changed)
+        self.y_list.itemSelectionChanged.connect(
+            self._on_series_definition_changed)
+        self.fit_full_btn.clicked.connect(lambda: self._start_fit("full"))
+        self.fit_selected_btn.clicked.connect(
+            lambda: self._start_fit("selection"))
+        self.clear_selection_btn.clicked.connect(self._clear_selection)
+        self.fit_series_box.currentIndexChanged.connect(
+            self._on_fit_series_changed)
+        self._update_selection_display()
 
     # ------------------------------------------------------------------ UI
     def _build_data_tab(self) -> QWidget:
@@ -466,12 +617,42 @@ class PlotterPage(QWidget):
         fit_grid.addWidget(self.fit_box, 1, 1, 1, 3)
 
         self.fit_hint = QLabel(
-            "A dashed line is drawn per series, and the equation with R² "
-            "(coefficient of determination) is shown on the plot. R² is "
-            "undefined when y is constant.")
+            "Fit full data uses the complete valid data of all plotted series. "
+            "Fit selected X range uses only the current Fit series inside the "
+            "selected raw X interval; the dragged Y range is display-only. "
+            "A dashed fit line and the equation/R² note are shown on the plot.")
         self.fit_hint.setObjectName("pageSubtitle")
         self.fit_hint.setWordWrap(True)
         fit_grid.addWidget(self.fit_hint, 2, 0, 1, 4)
+
+        fit_grid.addWidget(QLabel("Fit series:"), 3, 0)
+        self.fit_series_box = QComboBox()
+        self.fit_series_box.setToolTip(
+            "Series used by Fit selected X range and shown in the selection "
+            "status.")
+        fit_grid.addWidget(self.fit_series_box, 3, 1, 1, 3)
+
+        fit_buttons = QHBoxLayout()
+        self.fit_full_btn = QPushButton("Fit full data")
+        self.fit_selected_btn = QPushButton("Fit selected X range")
+        self.fit_full_btn.setToolTip(
+            "Fit all currently plotted series using their complete valid data. "
+            "Box selection, zoom, pan and the dragged Y range do not restrict "
+            "this fit.")
+        self.fit_selected_btn.setToolTip(
+            "Fit only the current Fit series using raw data with "
+            "xmin <= x <= xmax from the box selection. The dragged Y range is "
+            "display-only and does not truncate peaks or baselines.")
+        fit_buttons.addWidget(self.fit_full_btn)
+        fit_buttons.addWidget(self.fit_selected_btn)
+        fit_buttons.addStretch(1)
+        fit_grid.addLayout(fit_buttons, 4, 0, 1, 4)
+
+        self.fit_status_label = QLabel("No fit yet.")
+        self.fit_status_label.setObjectName("pageSubtitle")
+        self.fit_status_label.setWordWrap(True)
+        fit_grid.addWidget(self.fit_status_label, 5, 0, 1, 4)
+
         self.peak_options = QFrame()
         peak_grid = QGridLayout(self.peak_options)
         peak_grid.setContentsMargins(0, 4, 0, 0)
@@ -495,8 +676,12 @@ class PlotterPage(QWidget):
         peak_note.setWordWrap(True)
         peak_note.setObjectName("pageSubtitle")
         peak_grid.addWidget(peak_note, 5, 0, 1, 2)
-        fit_grid.addWidget(self.peak_options, 3, 0, 1, 4)
+        fit_grid.addWidget(self.peak_options, 6, 0, 1, 4)
         self.fit_box.currentIndexChanged.connect(self._on_fit_model_change)
+        self.fit_box.currentIndexChanged.connect(self._on_fit_config_changed)
+        self.fit_residuals_cb.toggled.connect(self._on_fit_config_changed)
+        for edit in self.fit_initial_edits.values():
+            edit.textChanged.connect(self._on_fit_config_changed)
         self._on_fit_model_change()
         layout.addWidget(fit_frame)
 
@@ -513,16 +698,504 @@ class PlotterPage(QWidget):
         self.peak_options.setVisible(kind in fit_mod.PEAK_KINDS)
         self.fit_width_label.setText("gamma (HWHM):" if kind == "lorentzian" else "sigma:")
 
+    def _fit_options(self):
+        kind = self.fit_box.currentData() or "none"
+        initial = {}
+        if kind in fit_mod.PEAK_KINDS:
+            for name, edit in self.fit_initial_edits.items():
+                if edit.text().strip():
+                    value = cd.parse_float(edit.text())
+                    if value is None or not math.isfinite(value):
+                        raise ValueError(
+                            f"Initial {name} must be a finite number.")
+                    initial[name] = value
+            if initial.get("width", 1.) <= 0:
+                raise ValueError("Initial width must be positive.")
+        return kind, initial or None
+
+    # ------------------------------------------------------------------ 选区
+    def _is_data_axes(self, ax) -> bool:
+        return ax in self._data_axes
+
+    def _capture_views(self) -> list:
+        views = []
+        for ax in self._data_axes:
+            try:
+                views.append((tuple(ax.get_xlim()), tuple(ax.get_ylim())))
+            except Exception:                        # noqa: BLE001
+                return []
+        return views
+
+    def _restore_views(self, views) -> None:
+        for ax, (xlim, ylim) in zip(self._data_axes, views):
+            try:
+                ax.set_xlim(xlim)
+                ax.set_ylim(ylim)
+            except Exception:                        # noqa: BLE001
+                pass
+
+    def _home_view(self) -> None:
+        """Restore this plot's initial view; selection/fit state is untouched."""
+        if self._initial_views and len(self._initial_views) == len(self._data_axes):
+            self._restore_views(self._initial_views)
+            self.canvas.draw_idle()
+
+    def _activate_box_mode(self) -> None:
+        mode = getattr(self.toolbar, "mode", None)
+        name = getattr(mode, "name", str(mode)).lower()
+        if name != "zoom":
+            self.toolbar.zoom()
+
+    @staticmethod
+    def _fmt_num(value: float) -> str:
+        return f"{float(value):.8g}"
+
+    def _fit_series_index(self) -> int | None:
+        index = self.fit_series_box.currentIndex()
+        if 0 <= index < len(self._plot_series):
+            return index
+        return None
+
+    def _series_axes_index(self, series_index: int) -> int | None:
+        if self._plot_spec is None:
+            return None
+        return series_index if self._plot_spec.separate else 0
+
+    def _axes_label(self, axes_index: int) -> str:
+        if self._plot_spec is not None and self._plot_spec.separate:
+            if 0 <= axes_index < len(self._plot_series):
+                return (f"axes {axes_index + 1}: "
+                        f"{self._plot_series[axes_index][2]}")
+            return f"axes {axes_index + 1}"
+        return "combined axes"
+
+    def _populate_fit_series(self, series) -> None:
+        labels = [item[2] for item in series]
+        current = self.fit_series_box.currentText()
+        self.fit_series_box.blockSignals(True)
+        try:
+            self.fit_series_box.clear()
+            self.fit_series_box.addItems(labels)
+            index = self.fit_series_box.findText(current)
+            if index < 0 and labels:
+                index = 0
+            self.fit_series_box.setCurrentIndex(index)
+        finally:
+            self.fit_series_box.blockSignals(False)
+
+    def _update_selection_display(self) -> None:
+        if not hasattr(self, "selection_label"):
+            return
+        series = self._plot_series
+        fit_index = self._fit_series_index()
+        series_label = series[fit_index][2] if fit_index is not None else "—"
+        selection = self._selection
+        range_text = "No selection"
+        points_text = "Valid points: 0"
+        distinct_text = "Distinct X: 0"
+        point_error = None
+
+        if selection is not None:
+            range_text = (f"{self._fmt_num(selection.xmin)} … "
+                          f"{self._fmt_num(selection.xmax)}")
+            if fit_index is not None:
+                try:
+                    _xf, _yf, count, distinct = fit_mod.select_x_range(
+                        series[fit_index][0], series[fit_index][1],
+                        selection.xmin, selection.xmax)
+                    points_text = f"Valid points: {count}"
+                    distinct_text = f"Distinct X: {distinct}"
+                except fit_mod.FitError as exc:
+                    point_error = str(exc)
+
+        self.selection_label.setText(
+            f"Series: {series_label}\nSelected X range: {range_text}\n"
+            f"{points_text}\n{distinct_text}")
+
+        has_plot = bool(series) and self._plot_spec is not None
+        model = self.fit_box.currentData() or "none"
+        busy = self._fit_busy or self._plot_fit_busy
+        if not has_plot:
+            reason = "Plot data first."
+        elif model in ("", "none"):
+            reason = "Choose a fit model."
+        elif selection is None:
+            reason = "No selection: drag a box on the plot to select an X range."
+        elif fit_index is None:
+            reason = "No Fit series is selected."
+        elif self._series_axes_index(fit_index) != selection.axes_index:
+            reason = (f"Fit series '{series_label}' is not on the selected "
+                      f"axes ({self._axes_label(selection.axes_index)}); "
+                      f"choose a series on that axes or drag a new box.")
+        elif point_error:
+            reason = point_error
+        else:
+            reason = (f"Fit series: {series_label}; selected raw X range "
+                      f"{self._fmt_num(selection.xmin)} … "
+                      f"{self._fmt_num(selection.xmax)}.")
+        self.selection_reason_label.setText(reason)
+
+        full_enabled = (has_plot and model not in ("", "none")
+                        and not busy)
+        selected_enabled = (
+            full_enabled and selection is not None and fit_index is not None
+            and self._series_axes_index(fit_index) == selection.axes_index)
+        self.fit_full_btn.setEnabled(full_enabled)
+        self.fit_selected_btn.setEnabled(selected_enabled)
+        self.clear_selection_btn.setEnabled(selection is not None)
+
+        self.fit_full_btn.setText(
+            "Fitting…" if self._fit_busy_mode == "full" else "Fit full data")
+        self.fit_selected_btn.setText(
+            "Fitting…" if self._fit_busy_mode == "selection"
+            else "Fit selected X range")
+        if not has_plot:
+            full_tip = "Plot data first."
+        elif model in ("", "none"):
+            full_tip = "Choose a fit model."
+        else:
+            full_tip = ("Fit all currently plotted series using their complete "
+                        "valid data. Display zoom, box selection and the "
+                        "dragged Y range do not restrict this fit.")
+        self.fit_full_btn.setToolTip(full_tip)
+
+        if not has_plot:
+            selected_tip = "Plot data first."
+        elif model in ("", "none"):
+            selected_tip = "Choose a fit model."
+        elif selection is None:
+            selected_tip = ("No selection. Drag a box on the plot to select "
+                            "an X range.")
+        elif fit_index is None:
+            selected_tip = "No Fit series is selected."
+        elif self._series_axes_index(fit_index) != selection.axes_index:
+            selected_tip = reason
+        elif point_error:
+            selected_tip = point_error
+        else:
+            selected_tip = (
+                f"Fit {series_label} only using raw data with "
+                f"{self._fmt_num(selection.xmin)} <= x <= "
+                f"{self._fmt_num(selection.xmax)}. The dragged Y range is "
+                f"display-only and does not truncate data.")
+        self.fit_selected_btn.setToolTip(selected_tip)
+
+        if self._fit_busy_mode:
+            status = ("Fitting selected X range…"
+                      if self._fit_busy_mode == "selection"
+                      else "Fitting full data…")
+        elif self._active_fit is None:
+            status = "No fit yet."
+        else:
+            state = self._active_fit
+            prefix = "STALE — " if state.get("stale") else ""
+            if state.get("mode") == "full":
+                labels = state.get("series_labels") or []
+                status = (prefix + f"Full data fit — model: "
+                          f"{state.get('kind', '?')}; series: "
+                          f"{', '.join(labels) if labels else '—'}")
+            else:
+                lo, hi = state.get("range") or (math.nan, math.nan)
+                status = (
+                    prefix + f"Selected X range fit — series: "
+                    f"{state.get('series_label', '?')}; model: "
+                    f"{state.get('kind', '?')}; X: {self._fmt_num(lo)} … "
+                    f"{self._fmt_num(hi)}; N={state.get('n', 0)}; "
+                    f"distinct X={state.get('distinct', 0)}")
+            if state.get("outcome"):
+                status += f"; {state['outcome']}"
+            if state.get("stale") and state.get("stale_reason"):
+                status += f" ({state['stale_reason']})"
+        self.fit_status_label.setText(status)
+
+    def _mark_fit_artists_stale(self) -> None:
+        for ax in self.figure.axes:
+            for text in ax.texts:
+                if text.get_gid() == "plotter-fit-note":
+                    current = text.get_text()
+                    if not current.startswith("[STALE]"):
+                        text.set_text("[STALE] " + current)
+                    text.set_alpha(0.55)
+            for line in ax.lines:
+                if line.get_gid() in ("plotter-fit-line",
+                                      "plotter-fit-residual"):
+                    line.set_alpha(0.3)
+        self.canvas.draw_idle()
+
+    def _mark_selection_fit_stale(self, reason: str) -> None:
+        state = self._active_fit
+        if not state or state.get("mode") != "selection":
+            return
+        state["stale"] = True
+        state["stale_reason"] = reason
+        self._mark_fit_artists_stale()
+        self._update_selection_display()
+
+    def _invalidate_fit_job(self) -> None:
+        self._fit_job_token += 1
+        self._fit_job = None
+        self._fit_busy = False
+        self._fit_busy_mode = None
+        self._update_selection_display()
+
+    def _on_fit_config_changed(self, *_args) -> None:
+        self._invalidate_fit_job()
+        self._mark_selection_fit_stale("fit model or initial settings changed")
+        self._update_selection_display()
+
+    def _on_fit_series_changed(self, *_args) -> None:
+        self._invalidate_fit_job()
+        self._mark_selection_fit_stale("Fit series changed")
+        self._update_selection_display()
+
+    def _on_series_definition_changed(self, *_args) -> None:
+        self._invalidate_fit_job()
+        if self._selection is not None:
+            self._selection = None
+            self._mark_selection_fit_stale("plotted series/data changed")
+            self._remove_selection_overlay()
+        self._update_selection_display()
+
+    def _remove_selection_overlay(self) -> None:
+        for artist in self._selection_overlay:
+            try:
+                if artist.axes is not None:
+                    artist.remove()
+            except Exception:                        # noqa: BLE001
+                pass
+        self._selection_overlay = []
+
+    def _draw_selection_overlay(self) -> None:
+        if self._selection is None or not self._data_axes:
+            return
+        index = self._selection.axes_index
+        if not 0 <= index < len(self._data_axes):
+            return
+        ax = self._data_axes[index]
+        if ax not in self.figure.axes:
+            return
+        try:
+            span = ax.axvspan(
+                self._selection.xmin, self._selection.xmax,
+                color="#4c78a8", alpha=0.12, lw=0, zorder=0,
+                label="_nolegend_")
+            self._selection_overlay.append(span)
+            for bound in (self._selection.xmin, self._selection.xmax):
+                line = ax.axvline(
+                    bound, color="#4c78a8", linestyle="--", linewidth=0.8,
+                    alpha=0.55, zorder=0.5, label="_nolegend_")
+                self._selection_overlay.append(line)
+        except Exception:                            # noqa: BLE001
+            pass
+        self.canvas.draw_idle()
+
+    def _on_box_selected(self, ax, xmin: float, xmax: float) -> None:
+        if ax not in self._data_axes:
+            return
+        if xmin > xmax:
+            xmin, xmax = xmax, xmin
+        if not (math.isfinite(xmin) and math.isfinite(xmax)) or xmin >= xmax:
+            return
+        self._selection = _Selection(
+            self._data_axes.index(ax), float(xmin), float(xmax))
+        self._mark_selection_fit_stale("selection changed")
+        self._invalidate_fit_job()
+        self._remove_selection_overlay()
+        self._draw_selection_overlay()
+        self._update_selection_display()
+
+    def _clear_selection(self) -> None:
+        self._invalidate_fit_job()
+        if self._selection is not None:
+            self._selection = None
+            self._mark_selection_fit_stale("selection cleared")
+            self._remove_selection_overlay()
+        self._update_selection_display()
+
+    def _show_fit_error(self, message: str) -> None:
+        self.fit_status_label.setText(f"Fit selected X range failed: {message}")
+        QMessageBox.warning(self, "Cannot fit", message)
+
+    @staticmethod
+    def _copy_series_snapshot(series):
+        def copy_value(value):
+            copier = getattr(value, "copy", None)
+            if callable(copier):
+                try:
+                    return copier()
+                except Exception:                    # noqa: BLE001
+                    pass
+            return copy.deepcopy(value)
+        return [(copy_value(x), copy_value(y), label, xcol, ycol)
+                for x, y, label, xcol, ycol in series]
+
+    def _start_fit(self, mode: str) -> None:
+        if self._fit_busy or self._plot_fit_busy:
+            return
+        if not self._plot_series or self._plot_spec is None:
+            QMessageBox.warning(self, "Cannot fit", "Plot data first.")
+            return
+        try:
+            kind, initial = self._fit_options()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Cannot fit", str(exc))
+            return
+        if kind in ("", "none"):
+            QMessageBox.warning(self, "Cannot fit", "Choose a fit model first.")
+            return
+
+        selection = self._selection
+        fit_index = self._fit_series_index()
+        target_label = None
+        range_snapshot = None
+        n_snapshot = distinct_snapshot = None
+        x_work = y_work = None
+        if mode == "selection":
+            if selection is None:
+                QMessageBox.warning(
+                    self, "Cannot fit",
+                    "No selection. Drag a box on the plot to select an X "
+                    "range.")
+                return
+            if fit_index is None:
+                QMessageBox.warning(
+                    self, "Cannot fit", "No Fit series is selected.")
+                return
+            if self._series_axes_index(fit_index) != selection.axes_index:
+                QMessageBox.warning(
+                    self, "Cannot fit",
+                    f"Fit series '{self._plot_series[fit_index][2]}' is not on "
+                    f"the selected axes ({self._axes_label(selection.axes_index)}).")
+                return
+            target_label = self._plot_series[fit_index][2]
+            try:
+                x_work, y_work, n_snapshot, distinct_snapshot = (
+                    fit_mod.select_x_range(
+                        self._plot_series[fit_index][0],
+                        self._plot_series[fit_index][1],
+                        selection.xmin, selection.xmax))
+            except fit_mod.FitError as exc:
+                self._show_fit_error(str(exc))
+                return
+            needed = fit_mod.required_distinct_x(kind)
+            if (n_snapshot < needed
+                    or distinct_snapshot < needed):
+                range_text = (f"{self._fmt_num(selection.xmin)} … "
+                              f"{self._fmt_num(selection.xmax)}")
+                self._show_fit_error(
+                    f"Selected X range {range_text} for series "
+                    f"'{target_label}' has {n_snapshot} valid point(s) and "
+                    f"{distinct_snapshot} distinct X value(s); {kind} needs at "
+                    f"least {needed} distinct X values. The range was not "
+                    f"expanded and full data was not used.")
+                return
+            x_work = x_work.copy()
+            y_work = y_work.copy()
+            range_snapshot = (selection.xmin, selection.xmax)
+            selection_snapshot = selection
+
+        spec = copy.deepcopy(self._plot_spec)
+        spec.fit = kind
+        spec.fit_initial = copy.deepcopy(initial)
+        spec.fit_residuals = (
+            kind in fit_mod.PEAK_KINDS
+            and self.fit_residuals_cb.isChecked())
+        if mode == "selection":
+            spec.fit_series_index = fit_index
+            spec.fit_x_range = range_snapshot
+        else:
+            spec.fit_series_index = None
+            spec.fit_x_range = None
+            selection_snapshot = None
+        series_snapshot = self._copy_series_snapshot(self._plot_series)
+
+        # Cancel any plot-background fit or previous explicit fit before the
+        # new token is issued.  Results from older tokens are ignored.
+        self._cancel_fit()
+        self._fit_job_token += 1
+        token = self._fit_job_token
+        self._fit_job = {"token": token, "mode": mode}
+        self._fit_busy = True
+        self._fit_busy_mode = mode
+        self._update_selection_display()
+
+        def work():
+            if mode == "selection":
+                try:
+                    result = fit_mod.fit(
+                        x_work, y_work, kind, initial=initial)
+                except fit_mod.FitError as exc:
+                    result = exc
+                results = [None] * len(series_snapshot)
+                results[fit_index] = result
+                return results
+            results = []
+            for x, y, *_rest in series_snapshot:
+                try:
+                    results.append(fit_mod.fit(x, y, kind, initial=initial))
+                except fit_mod.FitError as exc:
+                    results.append(exc)
+            return results
+
+        def done(results):
+            if token != self._fit_job_token or not isValid(self):
+                return
+            self._fit_job = None
+            self._fit_busy = False
+            self._fit_busy_mode = None
+            if mode == "selection":
+                result = results[fit_index]
+                outcome = ("ok" if not isinstance(result, fit_mod.FitError)
+                           else f"failed: {result}")
+                state = {
+                    "mode": "selection", "kind": kind,
+                    "series_index": fit_index,
+                    "series_label": target_label,
+                    "range": range_snapshot,
+                    "n": n_snapshot, "distinct": distinct_snapshot,
+                    "stale": False, "stale_reason": "",
+                    "outcome": outcome, "result": result,
+                    "selection": selection_snapshot,
+                }
+            else:
+                errors = [r for r in results
+                          if isinstance(r, fit_mod.FitError)]
+                outcome = ("ok" if not errors else
+                           f"{len(errors)} of {len(results)} series failed: "
+                           f"{errors[0]}")
+                state = {
+                    "mode": "full", "kind": kind,
+                    "series_labels": [item[2] for item in series_snapshot],
+                    "stale": False, "stale_reason": "",
+                    "outcome": outcome, "results": results,
+                }
+            self._render_plot(
+                series_snapshot, spec, fit_results=results,
+                preserve_view=True, new_plot=False, fit_state=state)
+
+        def failed(message):
+            if token != self._fit_job_token or not isValid(self):
+                return
+            self._fit_job = None
+            self._fit_busy = False
+            self._fit_busy_mode = None
+            self._update_selection_display()
+            QMessageBox.critical(self, "Fit error", message)
+
+        run_async(work, done, failed)
+
     def _on_mode_change(self, _checked=None) -> None:
         one_x = self.mode_one_x.isChecked()
         self.mode_pairs.setChecked(not one_x)
         self.onex_panel.setVisible(one_x)
         self.pairs_panel.setVisible(not one_x)
+        self._on_series_definition_changed()
 
     def _on_layout_change(self, _checked=None) -> None:
         single = self.layout_single.isChecked()
         self.layout_separate.setChecked(not single)
         self.sharex_cb.setEnabled(not single)
+        self._on_series_definition_changed()
 
     # ------------------------------------------------------------------ 文件
     def browse_file(self) -> None:
@@ -558,10 +1231,16 @@ class PlotterPage(QWidget):
         def done(df) -> None:
             if request != self._load_request:
                 return                     # 又选了别的文件，丢弃这次
+            self._invalidate_fit_job()
+            if self._selection is not None:
+                self._selection = None
+                self._mark_selection_fit_stale("data file changed")
+                self._remove_selection_overlay()
             self.df = df
             self.columns = cd.column_names(df)
             self.info_label.setText(cd.summary(df) + " loaded")
             self._populate_columns()
+            self._update_selection_display()
 
         def failed(msg: str) -> None:
             if request != self._load_request:
@@ -572,6 +1251,7 @@ class PlotterPage(QWidget):
         run_async(work, done, failed)
 
     def _populate_columns(self) -> None:
+        self._on_series_definition_changed()
         cols = self.columns
 
         self.x_combo.blockSignals(True)
@@ -606,15 +1286,18 @@ class PlotterPage(QWidget):
         y_default = y_default or (self.columns[1] if len(self.columns) > 1
                                   else self.columns[0])
         row = PairRow(self.columns, x_default, y_default, self.remove_pair_row)
+        row.changed.connect(self._on_series_definition_changed)
         # 插在末尾的 stretch 之前
         self.pairs_layout.insertWidget(self.pairs_layout.count() - 1, row)
         self._pair_rows.append(row)
+        self._on_series_definition_changed()
 
     def remove_pair_row(self, row: PairRow) -> None:
         if row in self._pair_rows:
             self._pair_rows.remove(row)
         row.setParent(None)
         row.deleteLater()
+        self._on_series_definition_changed()
 
     # ------------------------------------------------------------------ 绘图
     def _collect_series(self):
@@ -633,17 +1316,7 @@ class PlotterPage(QWidget):
             return cd.parse_float(edit.text())
 
         try:
-            kind = self.fit_box.currentData() or "none"
-            initial = {}
-            if kind in fit_mod.PEAK_KINDS:
-                for name, edit in self.fit_initial_edits.items():
-                    if edit.text().strip():
-                        value = f(edit)
-                        if value is None or not math.isfinite(value):
-                            raise ValueError(f"Initial {name} must be a finite number.")
-                        initial[name] = value
-                if initial.get("width", 1.) <= 0:
-                    raise ValueError("Initial width must be positive.")
+            kind, initial = self._fit_options()
             figw = f(self.figw_edit) or 9.0
             figh = f(self.figh_edit) or 6.0
             try:
@@ -692,6 +1365,8 @@ class PlotterPage(QWidget):
             series = [(x.copy(), y.copy(), *rest) for x, y, *rest in series]
             self.plot_btn.setEnabled(False)
             self.plot_btn.setText("Fitting…")
+            self._plot_fit_busy = True
+            self._update_selection_display()
 
             def work():
                 results = []
@@ -705,45 +1380,122 @@ class PlotterPage(QWidget):
             def done(results):
                 if request != self._plot_request or not isValid(self):
                     return
+                self._plot_fit_busy = False
                 self.plot_btn.setEnabled(True)
                 self.plot_btn.setText("Plot")
-                self._render_plot(series, spec, fit_results=results)
+                state = self._full_fit_state(spec.fit, series, results)
+                self._render_plot(series, spec, fit_results=results,
+                                  new_plot=True, fit_state=state)
 
             def failed(message):
                 if request != self._plot_request or not isValid(self):
                     return
+                self._plot_fit_busy = False
                 self.plot_btn.setEnabled(True)
                 self.plot_btn.setText("Plot")
+                self._update_selection_display()
                 QMessageBox.critical(self, "Fit error", message)
 
             run_async(work, done, failed)
             return
-        self._render_plot(series, spec)
+        state = None
+        if spec.fit not in ("", "none"):
+            state = self._full_fit_state(spec.fit, series, None)
+        self._render_plot(series, spec, new_plot=True, fit_state=state)
 
-    def _render_plot(self, series, spec, *, fit_results=None):
+    def _full_fit_state(self, kind, series, results):
+        labels = [item[2] for item in series]
+        if results is None:
+            outcome = ""
+        else:
+            errors = [item for item in results
+                      if isinstance(item, fit_mod.FitError)]
+            outcome = ("ok" if not errors else
+                       f"{len(errors)} of {len(results)} series failed: "
+                       f"{errors[0]}")
+        return {
+            "mode": "full", "kind": kind, "series_labels": labels,
+            "stale": False, "stale_reason": "", "outcome": outcome,
+            "results": results,
+        }
+
+    def _render_plot(self, series, spec, *, fit_results=None,
+                     preserve_view=False, new_plot=True, fit_state=None):
+        previous_views = self._capture_views() if preserve_view else []
+        self._selection_overlay = []
         try:
-            cd.render(self.figure, series, spec, fit_results=fit_results)
+            axes = cd.render(self.figure, series, spec,
+                             fit_results=fit_results)
         except Exception as exc:
             QMessageBox.critical(self, "Plot error",
                                  f"Could not plot the selected data:\n\n{exc}")
             self.figure.clear()
             self.canvas.draw_idle()
+            self._plot_series = []
+            self._plot_spec = None
+            self._data_axes = []
+            self._selection = None
+            self._active_fit = None
+            self._initial_views = []
+            self._selection_overlay = []
+            self._populate_fit_series([])
+            self._update_selection_display()
             return
+        self._data_axes = list(axes or [])
+        self._plot_series = series
+        self._plot_spec = copy.deepcopy(spec)
+        self._active_fit = fit_state
+        if (preserve_view and previous_views
+                and len(previous_views) == len(self._data_axes)):
+            self._restore_views(previous_views)
+        if new_plot:
+            self._initial_views = self._capture_views()
+        elif (not self._initial_views
+              or len(self._initial_views) != len(self._data_axes)):
+            self._initial_views = self._capture_views()
+        self._populate_fit_series(series)
+        if (self._selection is not None
+                and self._selection.axes_index >= len(self._data_axes)):
+            self._selection = None
+        self.toolbar.update()
+        if new_plot:
+            self._activate_box_mode()
+        self._draw_selection_overlay()
         self.canvas.draw_idle()
+        self._update_selection_display()
 
     def clear_plot(self) -> None:
         self._cancel_fit()
+        self._selection = None
+        self._selection_overlay = []
+        self._active_fit = None
+        self._plot_series = []
+        self._plot_spec = None
+        self._data_axes = []
+        self._initial_views = []
+        self.fit_series_box.blockSignals(True)
+        self.fit_series_box.clear()
+        self.fit_series_box.blockSignals(False)
         self.figure.clear()
+        self.toolbar.update()
         self.canvas.draw_idle()
+        self._update_selection_display()
 
     def _cancel_fit(self) -> None:
         self._plot_request += 1
+        self._plot_fit_busy = False
         self.plot_btn.setEnabled(True)
         self.plot_btn.setText("Plot")
+        self._invalidate_fit_job()
 
     def cleanup(self) -> None:
         self._plot_request += 1
         self._load_request = getattr(self, "_load_request", 0) + 1
+        self._fit_job_token += 1
+        self._fit_job = None
+        self._fit_busy = False
+        self._fit_busy_mode = None
+        self._plot_fit_busy = False
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.cleanup()
